@@ -15,6 +15,7 @@ from typing import Any
 
 from tool.chat_agent import (
     DEFAULT_CHAT_AGENT_TIMEOUT,
+    chat_activity,
     chat_features,
     is_session_invalid_error,
     ensure_native_session,
@@ -52,6 +53,7 @@ class ChatAgentService:
         self._turn_guard = threading.Lock()
         self._active_items: dict[tuple[str, str], str] = {}
         self._active_processes: dict[tuple[str, str, str], subprocess.Popen[str]] = {}
+        self._active_native_sessions: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._cancelled_turns: set[tuple[str, str, str]] = set()
         self._ask_resolution_guard = threading.Lock()
         self._ask_resolutions: set[tuple[str, str, str, str]] = set()
@@ -163,8 +165,17 @@ class ChatAgentService:
         pending_ask = self._recover_stale_ask(project, chat, session_id)
         waiting_ask = isinstance(pending_ask, dict) and pending_ask.get("status") == "waiting"
         busy = lock.locked() or waiting_ask
+        dispatching = snapshot["dispatching"]
+        with self._turn_guard:
+            item_id = dispatching["queue_item_id"] if dispatching else ""
+            active_native = self._active_native_sessions.get((*key, item_id))
+        activity = {}
+        if active_native:
+            backend, native_session = active_native
+            activity = chat_activity(backend, project, native_session)
         return {
             **snapshot,
+            "activity": activity,
             "status": "waiting_ask" if waiting_ask else ("busy" if lock.locked() else "idle"),
             "busy": busy,
             "waiting_ask": waiting_ask,
@@ -354,6 +365,8 @@ class ChatAgentService:
                     )
                 used_session = native_session
                 chat.set_agent_session(project, session_id, agent, native_session)
+                with self._turn_guard:
+                    self._active_native_sessions[execution_key] = (agent, native_session)
                 result = self._run_with_native_ask_bridge(
                     project,
                     chat,
@@ -800,6 +813,7 @@ class ChatAgentService:
             if self._active_items.get(session_key) == execution_key[2]:
                 self._active_items.pop(session_key, None)
             self._active_processes.pop(execution_key, None)
+            self._active_native_sessions.pop(execution_key, None)
             self._cancelled_turns.discard(execution_key)
             return cancelled
 

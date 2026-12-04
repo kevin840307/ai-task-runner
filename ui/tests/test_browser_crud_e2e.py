@@ -224,6 +224,7 @@ def _bridge_for(state: UIState):
                         "session_id": session_id,
                         "items": list(queue),
                         "dispatching": None,
+                        "activity": getattr(state, "_browser_chat_activity", {}).get(session_id, {}),
                         "busy": busy,
                         "status": "busy" if busy else "idle",
                     }
@@ -4490,6 +4491,19 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
             assert abs(chat_geometry["inputHeight"] - 44) <= 1
             assert abs(chat_geometry["modeControlHeight"] - 30) <= 1
             assert abs(chat_geometry["modeSelectHeight"] - 26) <= 1
+
+            session = state.chat_service.sessions(root)["active_session_id"]
+            state._browser_chat_busy = {session: True}
+            state._browser_chat_activity = {session: {"text": "Preview reply", "tool": "read"}}
+            # Reopen Chat so the current queue snapshot is loaded as on a reconnect.
+            _load_main_ui_document(page, html)
+            install(page)
+            page.locator("#projectChatLiveReplyText").wait_for(state="visible")
+            assert page.locator("#projectChatLiveReplyText").inner_text() == "Preview reply"
+            assert "read" in page.locator("#projectChatTurnLabel").inner_text()
+            state._browser_chat_busy[session] = False
+            state._browser_chat_activity.clear()
+            page.locator("#projectChatLiveReply").wait_for(state="hidden")
 
             # Build the dynamic Chat surfaces before cycling themes so every
             # palette exercises the real composer / TaskDraft / Ask / Queue.

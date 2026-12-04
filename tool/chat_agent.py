@@ -16,6 +16,7 @@ from runner.config.defaults import DEFAULT_AGENT_TIMEOUT
 
 from runner.agent import (
     BackendError,
+    chat_activity,
     chat_features,
     configure_interaction_args,
     configure_model_args,

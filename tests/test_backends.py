@@ -418,6 +418,10 @@ def test_opencode_models_fall_back_to_config_when_cli_discovery_fails(
 ):
     from runner.runtime.process_runner import ProcessResult
 
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+
     (tmp_path / "opencode.json").write_text(
         json.dumps({
             "model": "lmstudio/default-model",
@@ -1330,6 +1334,7 @@ def test_native_capability_discovery_failures_are_not_replaced_with_fake_entries
 def test_qwen_model_discovery_failure_has_only_bounded_config_fallback(monkeypatch, tmp_path):
     from runner.agent import qwen as qwen_module
 
+    monkeypatch.setenv("QWEN_HOME", str(tmp_path / "qwen-home"))
     monkeypatch.setattr(
         qwen_module,
         "_qwen_native_model_ids",
@@ -1664,12 +1669,36 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
         yield {
             "type": "session_update",
             "data": {
+                "promptId": "prompt-1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "private reasoning"},
+                },
+            },
+        }
+        assert not QwenBackend.chat_activity(tmp_path, session_id).get("text")
+        yield {
+            "type": "session_update",
+            "data": {
+                "promptId": "prompt-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "kind": "read",
+                    "title": "never expose raw tool parameters",
+                },
+            },
+        }
+        assert QwenBackend.chat_activity(tmp_path, session_id) == {"text": "", "tool": "read"}
+        yield {
+            "type": "session_update",
+            "data": {
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "daemon "},
                 },
             },
         }
+        assert QwenBackend.chat_activity(tmp_path, session_id) == {"text": "daemon ", "tool": ""}
         yield {
             "type": "session_update",
             "data": {
@@ -1721,6 +1750,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     assert all(not row[2].endswith("/status") for row in calls if row[0] == "http")
     assert stream[3]["last_event_id"] == 17
     assert stream[3]["event_epoch"] == "epoch-1"
+    assert QwenBackend.chat_activity(tmp_path, session_id) == {}
     assert not qwen_module._qwen_chat_bridge_path(
         tmp_path,
         session_id,

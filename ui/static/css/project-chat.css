@@ -503,6 +503,8 @@
   white-space:pre-wrap
 }
 #projectChatMessages .project-chat-message::before{display:none!important;content:none!important}
+#projectChatLiveReply[hidden]{display:none!important}
+#projectChatLiveReply{align-self:flex-start}
 #projectChatMessages .project-chat-message.user{
   align-self:flex-end;border-color:color-mix(in srgb,var(--accent) 34%,var(--line));
   background:var(--accent-softer)!important;color:var(--text)!important

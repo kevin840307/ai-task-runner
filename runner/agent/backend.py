@@ -274,6 +274,10 @@ class BaseBackend(ABC):
         return str(session_id or "").strip()
 
     @classmethod
+    def chat_activity(cls, root: Path, session_id: str) -> dict[str, str]:
+        return {}
+
+    @classmethod
     def pending_native_ask(cls, root: Path, session_id: str) -> dict[str, Any] | None:
         return None
 
@@ -613,6 +617,10 @@ def ensure_native_session(name: str, root: Path, session_id: str = "") -> str:
     return _backend_type(name).ensure_native_session(root, session_id)
 
 
+def chat_activity(name: str, root: Path, session_id: str) -> dict[str, str]:
+    return _backend_type(name).chat_activity(root, session_id)
+
+
 def pending_native_ask(
     name: str,
     root: Path,
@@ -712,6 +720,7 @@ __all__ = [
     "BaseBackend",
     "available_models",
     "backend_names",
+    "chat_activity",
     "chat_features",
     "configure_backend_args",
     "configure_model_args",

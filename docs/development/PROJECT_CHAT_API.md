@@ -43,6 +43,8 @@ Chat state is stored per Project under `.ai-task-runner/ui/chat/`. Message histo
 
 The event feed is bounded durable polling because the existing UI already owns non-overlapping polling. It does not introduce a second SSE/WebSocket connection manager, and Chat events remain separate from Runner runtime events.
 
+While a Qwen turn is active, its queue status can include a bounded preview of public reply text and the current tool category. The preview is scoped to the running turn and cleared when the turn ends. The final reply is saved through the existing message flow.
+
 Queue order is intentionally service-owned FIFO. Edit/delete are public operations; there is no reorder endpoint because the product contract does not allow user sorting. Merge preflight/status is returned through the canonical Task Workspace result used by `/api/tasks/merge`; Merge Chat builds its handoff prompt from that same Task result instead of maintaining a duplicate merge-context API. Publish is an explicit, separate result action and is never invoked by the normal Task lifecycle. Workspace cleanup is also explicit and separate: Reset/Rerun archive retained Run history, Cleanup removes only ownership-verified Task/Recovery worktrees and local branches while keeping Task history, and Task deletion is allowed only after retained workspace cleanup has completed. The Task Editor does not duplicate Workspace policy: `/api/tasks/workspace-options` projects Auto/Main/Isolated availability directly from the canonical backend resolver, including current Main occupancy and the Global concurrent-Main setting.
 
 ## Cancel, reconnect, and restart

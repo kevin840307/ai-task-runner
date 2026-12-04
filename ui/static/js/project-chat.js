@@ -17,6 +17,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   const taskDraftsBySession = new Map();
   let queueItems = [];
   let queueBusy = false;
+  let activeActivity = null;
   let turnCancelPending = false;
   let queuePollTimer = 0;
   let settingsCatalog = { agents: [], models: [], modes: [], reasoning: [], workflows: [], features: {}, default_agent: "" };
@@ -537,6 +538,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const input = byId("projectChatInput");
     if (!queueBusy) turnCancelPending = false;
     if (status) status.hidden = !queueBusy;
+    renderChatActivity();
     if (stop) stop.disabled = !project || !activeSessionId || !queueBusy || turnCancelPending;
     if (send) {
       send.disabled = !project;
@@ -546,6 +548,34 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
     if (input) input.disabled = !project;
     scheduleQueuePoll();
+  }
+
+  function renderChatActivity() {
+    let activity = queueBusy && activeActivity?.project === projectPath()
+      && activeActivity.session === activeSessionId ? activeActivity : null;
+    if (activity?.turn && messageRows.some((row) => row.role === "assistant" && row.turn_id === activity.turn)) {
+      activity = null;
+    }
+    const label = byId("projectChatTurnLabel");
+    if (label) {
+      label.textContent = activity?.tool
+        ? trf("chat.turn_using_tool", { tool: activity.tool }, "Agent is using {tool}")
+        : tr("chat.turn_working", "Agent is working · new messages will be queued.");
+    }
+    const liveReply = byId("projectChatLiveReply");
+    const liveReplyText = byId("projectChatLiveReplyText");
+    if (liveReply && liveReplyText) {
+      liveReply.hidden = !activity?.text;
+      if (liveReplyText.textContent !== (activity?.text || "")) {
+        liveReplyText.textContent = activity?.text || "";
+        if (!liveReply.hidden) {
+          const history = byId("projectChatMessages");
+          if (history && history.scrollHeight - history.scrollTop - history.clientHeight < 96) {
+            history.scrollTop = history.scrollHeight;
+          }
+        }
+      }
+    }
   }
 
   function renderQueue() {
@@ -684,6 +714,13 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       editingQueueError = "";
     }
     queueBusy = !!data.busy;
+    activeActivity = queueBusy && data.activity ? {
+      project: projectPath(),
+      session: activeSessionId,
+      turn: String(data.dispatching?.turn_id || ""),
+      text: String(data.activity.text || ""),
+      tool: String(data.activity.tool || ""),
+    } : null;
     renderQueue();
     renderTurnState();
   }
@@ -1191,8 +1228,11 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       item.append(meta, body);
       root.appendChild(item);
     }
+    const liveReply = byId("projectChatLiveReply");
+    if (liveReply) root.appendChild(liveReply);
     for (const draft of drafts) renderTaskDraftCard(draft, root);
     renderAskCard(root);
+    renderChatActivity();
     requestAnimationFrame(() => { root.scrollTop = root.scrollHeight; });
   }
 
@@ -1619,6 +1659,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     eventCursor = 0;
     queueItems = [];
     queueBusy = false;
+    activeActivity = null;
     messageRows = [];
     activeAsk = null;
     askIndex = 0;

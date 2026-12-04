@@ -24,6 +24,14 @@ from ui.server import UIServer
 from ui.task_draft_service import TaskDraftService
 
 
+@pytest.fixture
+def chat_without_native_ask(monkeypatch):
+    monkeypatch.setattr(
+        "ui.chat_agent_service.chat_features",
+        lambda *args, **kwargs: ChatFeatureSpec(),
+    )
+
+
 def test_project_chat_sessions_are_durable_and_separate_from_runner_history(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -346,7 +354,9 @@ def test_chat_event_feed_http_contract(tmp_path: Path) -> None:
         thread.join(timeout=5)
 
 
-def test_chat_agent_turn_is_separate_from_runner_history_and_reuses_agent_session(tmp_path: Path) -> None:
+def test_chat_agent_turn_is_separate_from_runner_history_and_reuses_agent_session(
+    tmp_path: Path, chat_without_native_ask,
+) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
     project.mkdir(parents=True)
@@ -384,7 +394,9 @@ def test_chat_agent_turn_is_separate_from_runner_history_and_reuses_agent_sessio
     assert not (project / ".ai-task-runner" / "ui" / "messages.jsonl").exists()
 
 
-def test_chat_agent_session_resets_when_project_agent_changes(tmp_path: Path) -> None:
+def test_chat_agent_session_resets_when_project_agent_changes(
+    tmp_path: Path, chat_without_native_ask,
+) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
     project.mkdir(parents=True)
@@ -698,7 +710,9 @@ def test_chat_public_projection_excludes_native_transport_session_details(
     assert "native_request_id" not in public_payload
 
 
-def test_chat_agent_busy_turns_queue_and_drain_fifo(tmp_path: Path) -> None:
+def test_chat_agent_busy_turns_queue_and_drain_fifo(
+    tmp_path: Path, chat_without_native_ask,
+) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
     project.mkdir(parents=True)
@@ -989,7 +1003,9 @@ def test_project_chat_queue_http_edit_delete_contract(tmp_path: Path) -> None:
 
 
 
-def test_project_chat_delete_is_guarded_while_turn_is_active(tmp_path: Path) -> None:
+def test_project_chat_delete_is_guarded_while_turn_is_active(
+    tmp_path: Path, chat_without_native_ask,
+) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
     (repo / "ui" / "data").mkdir(parents=True)
@@ -1349,6 +1365,14 @@ def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch)
         __import__("time").sleep(0.05)
     assert ask is not None
     assert ask["source"] == "native"
+    monkeypatch.setattr(
+        "ui.chat_agent_service.chat_activity",
+        lambda backend, root, native_session: {"text": "Public reply", "tool": "read"}
+        if (backend, root, native_session) == ("opencode", project, "ses-native") else {},
+    )
+    assert service.status(project, chat, session_id=session_id)["activity"] == {
+        "text": "Public reply", "tool": "read",
+    }
 
     completed = service.complete_ask(
         project,
@@ -1366,6 +1390,7 @@ def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch)
         "cancelled": False,
     }]
     assert turn_result[0]["status"] == "idle"
+    assert service.status(project, chat, session_id=session_id)["activity"] == {}
     assert [row["content"] for row in chat.messages(project, session_id)["messages"]] == [
         "Need a decision",
         "continued after answer",

@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -1121,6 +1121,7 @@ class QwenBackend(BaseBackend):
                 "clientId": client_id,
                 "ownerPid": os.getpid(),
                 "pending": None,
+                "activity": {},
             }
             _qwen_chat_bridge_write(self.root, session_id, bridge)
             try:
@@ -1157,6 +1158,8 @@ class QwenBackend(BaseBackend):
                     read_timeout=max(30, self.timeout + 30),
                 ) as stream:
                     chunks: list[str] = []
+                    preview = ""
+                    last_preview = 0.0
                     deadline = time.monotonic() + max(1, self.timeout)
                     for event in _qwen_sse_events(stream, deadline=deadline):
                         event_type = str(event.get("type") or "")
@@ -1173,15 +1176,29 @@ class QwenBackend(BaseBackend):
 
                         if event_type == "session_update":
                             update = data.get("update")
-                            if (
-                                isinstance(update, dict)
-                                and update.get("sessionUpdate") == "agent_message_chunk"
-                            ):
+                            if not isinstance(update, dict):
+                                continue
+                            kind = update.get("sessionUpdate")
+                            activity = None
+                            if kind == "agent_message_chunk":
                                 content = update.get("content")
-                                if isinstance(content, dict):
-                                    text = str(content.get("text") or "")
-                                    if text:
-                                        chunks.append(text)
+                                if isinstance(content, dict) and isinstance(content.get("text"), str):
+                                    text = content["text"]
+                                    chunks.append(text)
+                                    preview = (preview + text)[-4096:]
+                                    now = time.monotonic()
+                                    if now - last_preview >= 0.25:
+                                        activity = {"text": preview, "tool": ""}
+                                        last_preview = now
+                            elif kind == "tool_call":
+                                tool = str(update.get("kind") or "")
+                                if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", tool):
+                                    tool = ""
+                                activity = {"text": preview, "tool": tool}
+                            if activity is not None:
+                                bridge["activity"] = activity
+                                with suppress(OSError):
+                                    _qwen_chat_bridge_write(self.root, session_id, bridge)
                             continue
 
                         if event_type == "permission_request":
@@ -1321,6 +1338,17 @@ class QwenBackend(BaseBackend):
             except ValueError:
                 pass
         return str(uuid.uuid4())
+
+    @classmethod
+    def chat_activity(cls, root: Path, session_id: str) -> dict[str, str]:
+        bridge = _qwen_chat_bridge_read(root, session_id)
+        activity = bridge.get("activity") if bridge else None
+        if not isinstance(activity, dict):
+            return {}
+        return {
+            "text": str(activity.get("text") or "")[-4096:],
+            "tool": str(activity.get("tool") or "")[:40],
+        }
 
     @classmethod
     def pending_native_ask(
