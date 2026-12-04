@@ -160,7 +160,7 @@ body.task-workspace-open .project-menu-button{z-index:auto}
 }
 #taskWorkspaceEyebrow{display:none}
 .task-workspace-heading strong{font-size:15px;line-height:1.35}
-.task-workspace-heading span{font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.task-workspace-heading span{font-size:10px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .task-workspace-body{
   padding:14px 16px;
   overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable

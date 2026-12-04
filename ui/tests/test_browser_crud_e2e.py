@@ -2228,7 +2228,19 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
             page.click("#taskWorkspaceEditTask")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK EDITOR'")
             assert page.locator("#taskWorkspaceFooterBack").inner_text() == "Back to Info"
-            assert page.locator(".task-workspace-foot").evaluate("(node) => getComputedStyle(node).justifyContent") == "flex-end"
+            def assert_footer_right_aligned() -> None:
+                footer_right_gap = page.locator(".task-workspace-foot").evaluate(
+                    """(footer) => {
+                        const save = footer.querySelector('#taskWorkspaceSave');
+                        const style = getComputedStyle(footer);
+                        const innerRight = footer.getBoundingClientRect().right
+                            - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight);
+                        return innerRight - save.getBoundingClientRect().right;
+                    }"""
+                )
+                assert abs(footer_right_gap) <= 1
+
+            assert_footer_right_aligned()
             assert page.locator("#taskWorkspaceProject").is_editable() is False
             assert page.locator(".task-workspace-project-toggle").is_disabled()
 
@@ -2705,7 +2717,7 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK LIST'")
             list_geometry = task_workspace_geometry(workspace_route=True)
             assert page.locator("#taskWorkspaceFooterBack").inner_text() == "Back to Info"
-            assert page.locator(".task-workspace-foot").evaluate("(node) => getComputedStyle(node).justifyContent") == "flex-end"
+            assert_footer_right_aligned()
             assert page.locator(".task-workspace-foot").evaluate("(node) => getComputedStyle(node).position") == "relative"
 
             # Prototype Drawer owns keyboard focus. Tab from the last visible
