@@ -52,6 +52,8 @@ def _fake_qwen_command(tmp_path: Path) -> str:
         "elif '[RUNNER_IMMUTABLE_PLAN_PROTOCOL]' in prompt:\n"
         "    answer = json.dumps({'tasks':[{'title':'Create health probe','description':'Create health.txt exactly as required','deliverable':'health.txt','acceptance_criteria':['health.txt has exact requested text']}]})\n"
         "elif '[RUNNER_IMMUTABLE_REVIEW_PROTOCOL]' in prompt:\n"
+        "    if 'REVIEW_STAGE_PROBE_OK' in prompt:\n"
+        "        assert Path('REVIEW_STAGE_PROBE_OK').read_text(encoding='utf-8').strip() == 'REVIEW_STAGE_PROBE_OK'\n"
         "    answer = json.dumps({'completed':True,'reason':'checked','missing_items':[]})\n"
         "elif '[RUNNER_IMMUTABLE_VALIDATION_PROTOCOL]' in prompt:\n"
         "    answer = json.dumps({'passed':True,'reason':'checked','missing_items':[],'checks_run':['fake deterministic check'],'suggested_checks':[]})\n"
@@ -2694,7 +2696,6 @@ def test_dynamic_session_workflow_dryrun_forces_two_stable_visits(tmp_path: Path
 
 def test_real_review_stage_probe_requires_pass_done_for_complete_evidence():
     source = (Path(__file__).resolve().parents[1] / "tool" / "qwen_live_reliability.py").read_text(encoding="utf-8")
-    assert "REVIEW_STAGE_PROBE_OK is the complete deliverable and executor evidence." in source
     assert 'stage.get("status") != "pass"' in source
     assert 'stage.get("next") != "done"' in source
     assert 'stage.get("route") != "next"' in source

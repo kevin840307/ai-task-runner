@@ -868,6 +868,7 @@ def _select_live_alternate_backend(
 def stage_probe_live_preflight(settings: Settings) -> dict[str, object]:
     """Exercise real Stage transport plus Stage-local backend/model overrides."""
     tool = ROOT / "tool" / "stage_probe.py"
+    evidence = "REVIEW_STAGE_PROBE_OK"
 
     def run_probe(
         root: Path,
@@ -888,11 +889,7 @@ def stage_probe_live_preflight(settings: Settings) -> dict[str, object]:
             "--probe-mode", mode,
         ]
         if mode == "stage":
-            command += [
-                "--input",
-                "REVIEW_STAGE_PROBE_OK is the complete deliverable and executor evidence. "
-                "Verify that this exact non-empty deliverable is present and consistent, then decide immediately.",
-            ]
+            command.extend(["--input", evidence])
         if keep_work:
             command.append("--keep-work")
         code = run_command(command, log, min(settings.run_timeout, max(180.0, settings.agent_timeout + 60)))
@@ -910,6 +907,7 @@ def stage_probe_live_preflight(settings: Settings) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="ai-runner-stage-probe-live-") as directory:
         root = Path(directory) / "project"
         root.mkdir()
+        (root / evidence).write_text(evidence + "\n", encoding="utf-8")
         workflow = Path(directory) / "stage-probe.yaml"
         _write_live_review_probe_workflow(workflow)
         ping = run_probe(root, workflow, "agent_ping", Path(directory) / "agent-ping.log")
