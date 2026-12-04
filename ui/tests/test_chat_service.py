@@ -1398,6 +1398,34 @@ def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch)
     assert chat.agent_session(project, session_id, "opencode") == "ses-native"
 
 
+def test_next_native_ask_waits_for_previous_resolution(tmp_path: Path) -> None:
+    chat = ChatService()
+    session_id = chat.sessions(tmp_path)["active_session_id"]
+    questions = [{"id": "choice", "question": "Continue?", "options": ["Yes"]}]
+    first = chat.create_ask(
+        tmp_path, session_id, request_id="first-ask", questions=questions, source="native",
+    )["ask"]
+    chat.begin_ask_resolution(
+        tmp_path, session_id, first["ask_id"], {"choice": {"value": "Yes"}},
+        request_id="first-answer",
+    )
+
+    deferred = chat.create_ask(
+        tmp_path, session_id, request_id="next-ask", questions=questions, source="native",
+    )
+    assert deferred["deferred"] is True
+    assert deferred["ask"]["ask_id"] == first["ask_id"]
+    assert chat.finish_ask_resolution(
+        tmp_path, session_id, first["ask_id"], request_id="first-answer",
+    )["ask"]["status"] == "answered"
+
+    second = chat.create_ask(
+        tmp_path, session_id, request_id="next-ask", questions=questions, source="native",
+    )["ask"]
+    assert second["ask_id"] != first["ask_id"]
+    assert second["status"] == "waiting"
+
+
 def test_native_ask_cancel_rejects_and_unblocks_same_turn(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"

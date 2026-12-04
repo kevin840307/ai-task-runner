@@ -1423,8 +1423,8 @@ class QwenBackend(BaseBackend):
             client_id=client_id,
             timeout=30,
         )
-        bridge["pending"] = None
-        _qwen_chat_bridge_write(root, session_id, bridge)
+        # The event consumer owns the bridge. A new Ask can arrive before
+        # this HTTP response returns.
 
     @classmethod
     def normalize_ask_request(cls, payload: Any) -> list[dict[str, Any]]:

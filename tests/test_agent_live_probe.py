@@ -22,7 +22,10 @@ class _FakeNativeAskAgentService:
                 "id": "continue",
                 "header": "Live probe",
                 "question": "Continue live adapter probe?",
-                "options": [{"value": "continue", "label": "Continue"}],
+                "options": [
+                    {"value": "stop", "label": "Stop"},
+                    {"value": "continue", "label": "Continue"},
+                ],
             }],
             source="native",
             backend=kwargs["backend"],

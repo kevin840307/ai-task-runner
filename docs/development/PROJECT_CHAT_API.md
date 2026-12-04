@@ -53,7 +53,7 @@ Queue order is intentionally service-owned FIFO. Edit/delete are public operatio
 - Agent subprocess timeouts are bounded; cancellation unwinds through the canonical backend process runner so child process trees are cleaned up.
 - Client disconnect only stops writing that HTTP response. It does not erase durable Chat state.
 - After restart, an unowned `dispatching` Queue item is recovered to `queued` before drain. A turn whose assistant message is already durable is not sent to the Agent again.
-- An interrupted Ask resolution returns to `waiting`; an expired Ask is durably cancelled.
+- An interrupted Ask resolution returns to `waiting`; an expired Ask is durably cancelled. A follow-up native question is displayed after the prior answer or cancellation is saved.
 - If a persisted native Agent session no longer exists, Chat reuses the canonical `runner.agent.is_session_invalid_error` classifier and compare-and-clears only that stale session pointer. The failed turn is not replayed automatically because an Agent turn may have tool side effects. The next explicit turn starts fresh.
 
 ## Public projection and sensitive data

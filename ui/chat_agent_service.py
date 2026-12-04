@@ -499,7 +499,7 @@ class ChatAgentService:
                     uuid.NAMESPACE_URL,
                     f"{backend}:{native_session}:{native_request}",
                 ).hex
-                chat.create_ask(
+                published = chat.create_ask(
                     project,
                     session_id,
                     request_id=ask_request,
@@ -510,6 +510,8 @@ class ChatAgentService:
                     agent_session_id=native_session,
                     native_request_id=native_request,
                 )
+                if published.get("deferred"):
+                    continue
                 seen.add(native_request)
             except Exception as exc:
                 bridge_error = exc

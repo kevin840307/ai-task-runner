@@ -315,12 +315,18 @@ class ChatService:
             state = self._load(project)
             session = self._require_session(state, session_id)
             existing = session.get("ask")
-            if isinstance(existing, dict) and existing.get("status") == "waiting":
+            if isinstance(existing, dict) and existing.get("status") in {"waiting", "resolving"}:
                 if existing.get("request_id") == request:
                     return {
                         "session_id": session["session_id"],
                         "ask": self._public_ask(existing),
                         "duplicate": True,
+                    }
+                if existing["status"] == "resolving" and source == "native":
+                    return {
+                        "session_id": session["session_id"],
+                        "ask": self._public_ask(existing),
+                        "deferred": True,
                     }
                 raise ValueError("Chat already has a pending Ask")
             now = time.time()

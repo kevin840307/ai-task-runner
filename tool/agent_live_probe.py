@@ -56,8 +56,9 @@ _ASK_PROMPT = (
     "This is a live adapter contract test. Before your final answer, you MUST use "
     "your native user-question tool exactly once (ask_user_question / question, "
     "whichever this Agent provides). Ask one single-choice question with header "
-    "'Live probe', question 'Continue live adapter probe?', and one option labelled "
-    "'Continue'. Do not use any other tools and do not modify files. After the user "
+    "'Live probe', question 'Continue live adapter probe?', and two options in "
+    "this order: 'Continue' and 'Stop'. Do not use any other tools or inspect files. "
+    "Do not modify files. After the user "
     f"answers Continue, reply with exactly {ASK_MARKER} and nothing else."
 )
 
@@ -452,7 +453,11 @@ def _answers_for_ask(ask: dict[str, Any]) -> dict[str, Any]:
         ]
         if not options:
             raise RuntimeError("native Ask choice question has no options")
-        value = str(options[0]["value"]).strip()
+        choice = next(
+            (item for item in options if str(item.get("label") or item["value"]).strip() == "Continue"),
+            options[0],
+        )
+        value = str(choice["value"]).strip()
         answers[question_id] = (
             {"values": [value]}
             if kind == "multi_choice"
@@ -527,6 +532,10 @@ def _run_native_ask_roundtrip(
                     f"{backend}: live Native Ask turn failed before asking: "
                     f"{result_box['error']}"
                 ) from result_box["error"]
+            if done.is_set():
+                result = result_box.get("value") or {}
+                detail = result.get("error") or result.get("status") or "no turn result"
+                raise RuntimeError(f"{backend}: live turn ended without asking: {str(detail)[:500]}")
             raise RuntimeError(
                 f"{backend}: live Native Ask was not surfaced before timeout"
             )

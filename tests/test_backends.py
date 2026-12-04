@@ -1478,9 +1478,13 @@ def test_qwen_native_ask_bridge_reads_and_resolves_same_live_session(
         },
     )
     calls = []
+    next_payload = {**payload, "requestId": "ask-next"}
 
     def fake_http(base_url, path, **kwargs):
         calls.append((base_url, path, kwargs))
+        bridge = qwen_module._qwen_chat_bridge_read(tmp_path, session_id)
+        bridge["pending"] = next_payload
+        qwen_module._qwen_chat_bridge_write(tmp_path, session_id, bridge)
         return {}
 
     monkeypatch.setattr(qwen_module, "_qwen_http_json", fake_http)
@@ -1498,7 +1502,7 @@ def test_qwen_native_ask_bridge_reads_and_resolves_same_live_session(
             payload,
             {"q1": {"value": "Safe"}},
         )
-        assert pending_native_ask("qwen", tmp_path, session_id) is None
+        assert pending_native_ask("qwen", tmp_path, session_id) == next_payload
         assert calls == [(
             "http://127.0.0.1:4170",
             f"/session/{session_id}/permission/ask%2Frequest-1",

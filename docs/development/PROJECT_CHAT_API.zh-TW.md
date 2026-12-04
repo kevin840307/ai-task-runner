@@ -53,7 +53,7 @@ Queue 順序刻意由 service 擁有並維持 FIFO。公開操作只有 Edit/Del
 - Agent subprocess timeout 有上限；cancel 會沿 canonical backend process runner unwind，因此 child process tree 會被清理。
 - Client disconnect 只停止寫回該 HTTP response，不會刪除 durable Chat state。
 - Restart 後，沒有 owner 的 `dispatching` Queue item 會在 drain 前恢復為 `queued`。若某 turn 的 assistant message 已 durable，不會再次送給 Agent。
-- 中斷的 Ask resolution 會回到 `waiting`；過期 Ask 會 durable cancel。
+- 中斷的 Ask resolution 會回到 `waiting`；過期 Ask 會 durable cancel。連續的原生提問會等前一題的回答或取消完成保存後再顯示。
 - 若持久化的 native Agent session 已不存在，Chat 直接重用 canonical `runner.agent.is_session_invalid_error` classifier，並以 compare-and-clear 只清掉該 stale session pointer。因 Agent turn 可能已有 tool side effect，failed turn 不會自動重播；下一個明確 turn 才建立 fresh session。
 
 ## Public projection 與敏感資料
