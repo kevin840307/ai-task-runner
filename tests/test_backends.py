@@ -1641,10 +1641,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
             return {
                 "sessionId": session_id,
                 "clientId": "client-1",
-                "eventEpoch": "epoch-1",
             }
-        if path.endswith("/status"):
-            return {"lastEventId": 17}
         if path.endswith("/prompt"):
             return {
                 "promptId": "prompt-1",
@@ -1719,6 +1716,9 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     )
     assert model[3]["body"] == {"modelId": "native-model"}
     stream = next(row for row in calls if row[0] == "stream")
+    admission = next(row for row in calls if row[0] == "http" and row[2].endswith("/prompt"))
+    assert calls.index(admission) < calls.index(stream)
+    assert all(not row[2].endswith("/status") for row in calls if row[0] == "http")
     assert stream[3]["last_event_id"] == 17
     assert stream[3]["event_epoch"] == "epoch-1"
     assert not qwen_module._qwen_chat_bridge_path(

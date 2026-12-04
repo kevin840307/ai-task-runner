@@ -1115,19 +1115,6 @@ class QwenBackend(BaseBackend):
                     timeout=30,
                 )
 
-            status_snapshot = _qwen_http_json(
-                base_url,
-                f"/session/{encoded_session}/status",
-                client_id=client_id,
-                timeout=8,
-            )
-            cursor = status_snapshot.get("lastEventId")
-            if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
-                raise BackendError(
-                    "Qwen Project Chat daemon did not return a valid event cursor"
-                )
-            event_epoch = str(live.get("eventEpoch") or "").strip()
-
             bridge: dict[str, Any] = {
                 "sessionId": session_id,
                 "baseUrl": base_url,
@@ -1137,6 +1124,30 @@ class QwenBackend(BaseBackend):
             }
             _qwen_chat_bridge_write(self.root, session_id, bridge)
             try:
+                admitted = _qwen_http_json(
+                    base_url,
+                    f"/session/{encoded_session}/prompt",
+                    method="POST",
+                    body={
+                        "prompt": [{
+                            "type": "text",
+                            "text": prompt,
+                        }]
+                    },
+                    client_id=client_id,
+                    timeout=30,
+                )
+                prompt_id = str(admitted.get("promptId") or "")
+                if not prompt_id:
+                    raise BackendError(
+                        "Qwen Project Chat daemon did not return promptId"
+                    )
+                cursor = admitted.get("lastEventId")
+                if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+                    raise BackendError(
+                        "Qwen Project Chat daemon did not return a valid event cursor"
+                    )
+                event_epoch = str(admitted.get("eventEpoch") or "").strip()
                 with _qwen_sse_stream(
                     base_url,
                     session_id,
@@ -1145,25 +1156,6 @@ class QwenBackend(BaseBackend):
                     event_epoch=event_epoch,
                     read_timeout=max(30, self.timeout + 30),
                 ) as stream:
-                    admitted = _qwen_http_json(
-                        base_url,
-                        f"/session/{encoded_session}/prompt",
-                        method="POST",
-                        body={
-                            "prompt": [{
-                                "type": "text",
-                                "text": prompt,
-                            }]
-                        },
-                        client_id=client_id,
-                        timeout=30,
-                    )
-                    prompt_id = str(admitted.get("promptId") or "")
-                    if not prompt_id:
-                        raise BackendError(
-                            "Qwen Project Chat daemon did not return promptId"
-                        )
-
                     chunks: list[str] = []
                     deadline = time.monotonic() + max(1, self.timeout)
                     for event in _qwen_sse_events(stream, deadline=deadline):
