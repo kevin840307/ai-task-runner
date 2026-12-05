@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "execution": {
+    "auto_workspace_policy": "busy-worktree",
+    "merge_failure_limit": 3,
+    "allow_concurrent_main_tasks": false
+  },
+  "interface": {
+    "appearance": "system",
+    "theme": "teal",
+    "motion": "full"
+  },
+  "language": "zh-TW",
+  "defaults": {
+    "agent": "",
+    "model": "",
+    "mode": "auto",
+    "reasoning": "medium",
+    "workflow": ""
+  }
+}
