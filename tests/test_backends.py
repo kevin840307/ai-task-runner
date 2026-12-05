@@ -276,14 +276,6 @@ def test_qwen_planning_read_can_be_explicitly_disabled():
     excluded = qwen_excluded_tools(args)
     assert {"read_many_files", "list_directory", "glob", "grep_search", "search_file_content"} <= excluded
 
-def test_qwen_evidence_validation_excludes_project_tools():
-    args = configure_backend_args("qwen", "evidence_validation", [])
-    excluded = qwen_excluded_tools(args)
-    assert {"read_file", "grep_search", "list_directory", "run_shell_command", "write_file"} <= excluded
-    assert args[args.index("--max-tool-calls") + 1] == "0"
-    assert "--safe-mode" in args
-    assert "--json-schema" not in args
-
 def test_qwen_review_mode_is_read_only_and_project_readable():
     args = configure_backend_args("qwen", "review", [])
     excluded = qwen_excluded_tools(args)

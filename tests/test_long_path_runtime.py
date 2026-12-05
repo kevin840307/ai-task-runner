@@ -2,7 +2,7 @@ from pathlib import Path
 
 from runner.resources import read_text, write_text
 from runner.runtime.run_state import RunState, StateStore
-from runner.utils import copy_path, digest, remove_path
+from runner.utils import copy_path, digest, io_path, remove_path
 from runner.resources import freeze_run_resource, load_run_resource
 
 
@@ -10,7 +10,7 @@ def _deep_root(tmp_path: Path) -> Path:
     root = tmp_path
     for index in range(7):
         root = root / (f"segment-{index}-" + "x" * 38)
-    root.mkdir(parents=True)
+    io_path(root).mkdir(parents=True)
     assert len(str(root)) > 300
     return root
 
@@ -25,7 +25,7 @@ def test_core_runtime_io_supports_deep_project_paths(tmp_path: Path):
     copy_path(source, copied)
     assert digest(copied) == digest(source)
     remove_path(copied)
-    assert not copied.exists()
+    assert not io_path(copied).exists()
 
     work = root / ".ai-task-runner"
     store = StateStore(root, work)

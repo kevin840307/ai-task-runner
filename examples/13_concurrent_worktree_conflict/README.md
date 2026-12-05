@@ -27,7 +27,7 @@ qwen.cmd --version
 examples\13_concurrent_worktree_conflict\run_live_qwen_conflict_test.bat
 ```
 
-The initial Tasks and recovery use [live_workflow.yaml](live_workflow.yaml) and the built-in Ralphy prompt. Ralphy executes the change, a Python File Validator reads and checks the exact entries, and three independent Qwen sessions compare the captured entries with the expected entries. At least two AI votes must pass. An AI rejection returns to the file check. A file mismatch sends the expected entries back to Ralphy.
+The initial Tasks and recovery use [live_workflow.yaml](live_workflow.yaml) and the built-in Ralphy prompt. Ralphy executes the change, and a Python File Validator checks the exact task list before delivery. A mismatch sends the expected entries back to Ralphy. The live reliability suite also exercises independent AI validation through its Mixed Workflow runs.
 
 The successful target file contains `BASE`, `TASK_A`, and `TASK_B` in any order. The target is clean outside Runner runtime data, history contains at least two delivery merge commits, and Task and recovery branches and worktrees are cleaned up.
 

@@ -15,18 +15,6 @@ stages:
     routes:
       fail: ralphy
 
-  validate_ai:
-    type: ai_validator
-    validator: ai
-    allow_project_read: false
-    session_policy: fresh
-    prompt: verify_live_delivery.md
-    runs: 3
-    required_passes: 2
-    routes:
-      fail: validate_file
-
 flow:
   - ralphy
   - validate_file
-  - validate_ai

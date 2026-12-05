@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import subprocess
 import sys
 from pathlib import Path
 
-from runner.prompting import render_prompt
 from runner.workflow.loader import load_workflow
 from ui.task_service import TaskService
 
@@ -34,21 +32,15 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def test_live_qwen_conflict_demo_runs_file_validation_before_independent_ai(
+def test_live_qwen_conflict_demo_checks_file_before_delivery(
     tmp_path: Path, monkeypatch,
 ) -> None:
     module = _load_live_demo(monkeypatch)
 
-    ralphy, validate_file, validate_ai = load_workflow(module.LIVE_WORKFLOW)
+    ralphy, validate_file = load_workflow(module.LIVE_WORKFLOW)
     assert Path(ralphy["prompt"]).name == "ralphy.md"
     assert validate_file["type"] == "command"
     assert validate_file["routes"]["fail"] == "ralphy"
-    assert validate_ai["type"] == "ai_validator"
-    assert validate_ai["session_policy"] == "fresh"
-    assert validate_ai["allow_project_read"] is False
-    assert (validate_ai["runs"], validate_ai["required_passes"]) == (3, 2)
-    assert validate_ai["routes"]["fail"] == "validate_file"
-    assert Path(validate_ai["prompt"]).name == "verify_live_delivery.md"
 
     project = module._init_project(tmp_path)
     assert _git(project, "ls-files").splitlines() == ["shared.txt"]
@@ -130,18 +122,10 @@ def test_recovery_file_validator_rejects_dropping_a_delivered_task(tmp_path: Pat
     passed = subprocess.run(command, capture_output=True, text=True)
     assert passed.returncode == 0
     assert "VALIDATION_PASSED" in passed.stdout
-    prompt = load_workflow(module.LIVE_WORKFLOW)[-1]["prompt"]
-    rendered = render_prompt(prompt, {
-        "rules": "",
-        "project": {"root": str(tmp_path)},
-        "previous": {"output": passed.stdout},
-        "goal": "Read the committed recovery patch before making edits.",
-    })
-    evidence = json.loads(rendered.strip().splitlines()[-1])
-    assert evidence["expected_entries"] == ["BASE", "TASK_A", "TASK_B"]
-    assert evidence["observed_entries"] == ["BASE", "TASK_A", "TASK_B"]
-    assert "report_dir" not in rendered
-    assert "Read the committed recovery patch" not in rendered
+    shared.write_text("enabled_tasks=BASE,TASK_A,TASK_B,TASK_B\n", encoding="utf-8")
+    duplicate = subprocess.run(command, capture_output=True, text=True)
+    assert duplicate.returncode == 1
+    assert "Expected unique task entries" in duplicate.stdout
 
 
 def test_live_qwen_conflict_demo_cleans_task_and_recovery_workspaces() -> None:

@@ -16,7 +16,7 @@ from ..config.defaults import DEFAULT_AGENT_TIMEOUT
 from ..errors import RunnerError
 from ..runtime.process_runner import ProcessResult, run_process
 
-BackendMode = Literal["planning", "review", "validation", "evidence_validation", "no_tool", "runtime"]
+BackendMode = Literal["planning", "review", "validation", "no_tool", "runtime"]
 InteractionMode = Literal["read", "auto", "yolo"]
 
 

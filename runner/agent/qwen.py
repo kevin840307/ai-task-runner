@@ -349,13 +349,6 @@ def configure_qwen_args(
 ) -> list[str]:
     """Apply Qwen's capability policy for one runner stage."""
     result = list(extra_args)
-    if mode == "evidence_validation":
-        ensure_qwen_yolo(result)
-        ensure_qwen_safe_mode(result)
-        exclude_qwen_tools(result, QWEN_PLANNING_EXCLUDED_TOOLS)
-        ensure_qwen_max_tool_calls(result, "0")
-        return result
-
     if mode in ("planning", "no_tool"):
         ensure_qwen_yolo(result)
         ensure_qwen_safe_mode(result)

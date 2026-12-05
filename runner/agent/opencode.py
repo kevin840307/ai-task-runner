@@ -577,7 +577,7 @@ class OpenCodeBackend(BaseBackend):
             return {}
         if self.interaction_mode == "yolo":
             return {"*": "allow"}
-        if self.mode in {"no_tool", "evidence_validation"}:
+        if self.mode == "no_tool":
             return {"*": "deny"}
         if self.mode == "planning":
             policy: dict[str, Any] = {"*": "deny"}

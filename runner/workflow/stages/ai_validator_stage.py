@@ -14,7 +14,6 @@ class AIValidatorStageSpec(BaseStageSpec):
     mode: str = MODE_READONLY
     actor: str = "validator"
     prompt: str = "common/ai_validator.md"
-    allow_project_read: bool = True
     ai_validator_yolo: bool | None = None
     structured_retries: int = 2
     session_policy: SessionPolicy = "fresh"
@@ -38,27 +37,19 @@ class AIValidatorStage(BaseStage):
     result_flag = "passed"
 
     def _backend_mode(self, ctx: StageContext) -> str:
-        if not self.spec.allow_project_read:
-            return "evidence_validation"
         return "validation" if self._yolo_enabled(ctx) else "review"
 
     def _augment_rendered_prompt(self, ctx: StageContext, prompt: str) -> str:
-        backend_mode = self._backend_mode(ctx)
-        if backend_mode == "evidence_validation":
-            mode = "Runner final validation mode: evaluate the supplied evidence and return the structured verdict."
-        elif backend_mode == "validation":
-            mode = (
-                "Runner final validation mode: YOLO verification is enabled. "
-                "You may write small temporary verification scripts, run command-based checks, "
-                "execute build/code/test commands, and run coverage validation when they materially improve evidence. "
-                "Keep all scripts and generated artifacts in temporary locations or Runner work/debug/cache outputs, never in maintained project source. "
-                "Do not modify production/source files, repair code, create tasks, search for tools, or ask for unavailable tools."
-            )
-        else:
-            mode = (
-                "Runner final validation mode: read-only. Do not modify files, run shell/write/edit tools, create tasks, "
-                "search for tools, or ask for unavailable tools. Use focused read-only checks when they materially resolve evidence."
-            )
+        mode = (
+            "Runner final validation mode: YOLO verification is enabled. "
+            "You may write small temporary verification scripts, run command-based checks, "
+            "execute build/code/test commands, and run coverage validation when they materially improve evidence. "
+            "Keep all scripts and generated artifacts in temporary locations or Runner work/debug/cache outputs, never in maintained project source. "
+            "Do not modify production/source files, repair code, create tasks, search for tools, or ask for unavailable tools."
+            if self._yolo_enabled(ctx)
+            else
+            "Runner final validation mode: read-only. Do not modify files, run shell/write/edit tools, create tasks, search for tools, or ask for unavailable tools. Use focused read-only checks when they materially resolve evidence."
+        )
         instructions = str(getattr(ctx.config, "ai_validator_prompt", "") or "").strip()
         result = prompt.rstrip()
         result += "\n\n" + mode + "\n" if "Runner final validation mode:" not in result else "\n"

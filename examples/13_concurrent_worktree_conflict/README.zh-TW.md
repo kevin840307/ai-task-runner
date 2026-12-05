@@ -159,12 +159,9 @@ Ralphy Execute (real Qwen)
         |
         v
 Python File Validator (preserve target entries and add the incoming task)
-        |
-        v
-AI Validator (fresh real Qwen session)
 ```
 
-檔案 Validator 讀取實際內容並記錄觀察到的項目。AI Validator 在三個全新的獨立會話中比對檔案證據和預期清單，至少兩票通過。AI 判定未達門檻時先回到檔案 Validator 複核。只有檔案內容不符時，才交由 Ralphy 修正。
+檔案 Validator 在交付前核對實際內容與預期清單。檔案內容不符時，Workflow 會把預期清單交回 Ralphy 修正。長時間實跑也會透過 Mixed Workflow 檢查獨立 AI 驗證。
 
 完整情境為：
 

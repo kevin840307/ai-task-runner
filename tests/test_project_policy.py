@@ -14,6 +14,7 @@ from runner.plugins.safety import SafetyHook, git_subcommand
 from runner.workspace import POLICY_FILENAME, protected_paths, update_goal_reference
 from runner.runtime.process_runner import run_process
 from runner.plugins.safety import normalize_paths, restore_changed, snapshot
+from runner.utils import io_path
 
 
 def test_policy_protects_file_folder_and_policy_itself(tmp_path: Path) -> None:
@@ -253,16 +254,17 @@ def test_safety_snapshot_and_restore_supports_deep_paths(tmp_path: Path) -> None
     parent = tmp_path
     for index in range(14):
         parent = parent / f"layer_{index:02d}_abcdefghij"
-    parent.mkdir(parents=True)
+    io_path(parent).mkdir(parents=True)
     protected = parent / "protected_file_with_long_name.txt"
-    protected.write_text("before", encoding="utf-8")
+    fixture_file = io_path(protected)
+    fixture_file.write_text("before", encoding="utf-8")
     assert len(str(protected)) > 260
 
     saved = snapshot([protected])
-    protected.write_text("after", encoding="utf-8")
+    fixture_file.write_text("after", encoding="utf-8")
 
     assert restore_changed(saved) == [str(protected)]
-    assert protected.read_text(encoding="utf-8") == "before"
+    assert fixture_file.read_text(encoding="utf-8") == "before"
 
 
 def test_protected_folder_ignores_common_runtime_build_and_ide_artifacts(tmp_path: Path) -> None:

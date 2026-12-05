@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import sys
 
@@ -45,10 +44,7 @@ def main() -> int:
                 details=[f"Actual entries: {', '.join(actual)}"],
                 fix="Preserve the target entries and add the incoming task entry.",
             )
-    result = report.finish()
-    if result == 0:
-        print(json.dumps({"expected_entries": expected, "observed_entries": actual}))
-    return result
+    return report.finish()
 
 
 if __name__ == "__main__":
