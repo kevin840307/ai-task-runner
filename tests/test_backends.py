@@ -276,6 +276,14 @@ def test_qwen_planning_read_can_be_explicitly_disabled():
     excluded = qwen_excluded_tools(args)
     assert {"read_many_files", "list_directory", "glob", "grep_search", "search_file_content"} <= excluded
 
+def test_qwen_evidence_validation_excludes_project_tools():
+    args = configure_backend_args("qwen", "evidence_validation", [])
+    excluded = qwen_excluded_tools(args)
+    assert {"read_file", "grep_search", "list_directory", "run_shell_command", "write_file"} <= excluded
+    assert args[args.index("--max-tool-calls") + 1] == "0"
+    assert "--safe-mode" in args
+    assert "--json-schema" not in args
+
 def test_qwen_review_mode_is_read_only_and_project_readable():
     args = configure_backend_args("qwen", "review", [])
     excluded = qwen_excluded_tools(args)
@@ -1764,6 +1772,83 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     assert runner_backend.interaction_mode is None
     assert "--output-format" in runner_backend.build_command("runner", "")
 
+
+
+@pytest.mark.parametrize(
+    ("command", "status", "expected"),
+    [
+        ("/goal", None, "No goal set."),
+        ("/goal", "complete", "Goal completed: Say hello"),
+        ("/goal clear", "cleared", "Goal cleared: Say hello"),
+        ("/goal Say hello", "achieved", "Hello.\n\nGoal achieved: Say hello"),
+        ("/goal Say hello", "paused", "Hello.\n\nGoal paused: Say hello"),
+    ],
+)
+def test_qwen_project_chat_preserves_native_goal_lifecycle(
+    tmp_path, monkeypatch, command, status, expected,
+):
+    from runner.agent import qwen as qwen_module
+
+    @contextmanager
+    def fake_daemon(*args, **kwargs):
+        yield "http://127.0.0.1:4170", qwen_module._QWEN_PROJECT_CHAT_FEATURES
+
+    @contextmanager
+    def fake_stream(*args, **kwargs):
+        yield object()
+
+    def fake_http(_url, path, **kwargs):
+        if path.endswith("/prompt"):
+            assert kwargs["body"]["prompt"][0]["text"] == command
+            return {"promptId": "slash", "lastEventId": 0}
+        return {}
+
+    def update(kind=None, text="", prompt_id="", state=None):
+        meta = {"goalStatus": {"kind": kind, "condition": "Say hello"}} if kind else {
+            "goalState": {"goal": state},
+        }
+        return {
+            "type": "session_update",
+            "data": {
+                "promptId": prompt_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": text},
+                    "_meta": {} if text else meta,
+                },
+            },
+        }
+
+    def complete(prompt_id):
+        return {"type": "turn_complete", "data": {"promptId": prompt_id}}
+
+    def fake_events(*args, **kwargs):
+        if status in {"achieved", "paused"}:
+            yield update("set")
+            yield complete("slash")
+            yield update(text="Hello.", prompt_id="goal")
+            yield complete("goal")
+            yield update(status)
+        else:
+            if status == "complete":
+                yield update(state={"objective": "Say hello", "status": status}, prompt_id="slash")
+            else:
+                yield update(status)
+            yield complete("slash")
+
+    monkeypatch.setattr(qwen_module, "_qwen_daemon_process", fake_daemon)
+    monkeypatch.setattr(qwen_module, "_qwen_sse_stream", fake_stream)
+    monkeypatch.setattr(qwen_module, "_qwen_sse_events", fake_events)
+    monkeypatch.setattr(qwen_module, "_qwen_http_json_response", lambda *a, **kw: (404, {}))
+    monkeypatch.setattr(qwen_module, "_qwen_http_json", fake_http)
+    backend = QwenBackend(sys.executable, tmp_path, [], timeout=30)
+    backend.configure_interaction("read")
+
+    result = backend.ask(command)
+
+    assert result.text == expected
+    assert result.session_id
+    assert backend.chat_activity(tmp_path, result.session_id) == {}
 
 def test_qwen_native_ask_mapping_accepts_legacy_meta_questions():
     payload = {

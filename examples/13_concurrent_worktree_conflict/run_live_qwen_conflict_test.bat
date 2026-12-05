@@ -7,8 +7,8 @@ echo ============================================================
 echo AI Task Runner - REAL Qwen Concurrent Worktree Conflict Test
 echo ============================================================
 echo.
-echo This test uses the existing Ralphy workflow:
-echo   runner\assets\workflows\ralphy_ai_validate.yaml
+echo This test uses Ralphy execution, a deterministic file check, and final AI validation:
+echo   examples\13_concurrent_worktree_conflict\live_workflow.yaml
 echo.
 echo Production path:
 echo   Task A --^> real qwen.cmd Runner --^> isolated worktree
@@ -70,7 +70,7 @@ echo.
 echo [RUN] Demo root: %DEMO_ROOT%
 echo [RUN] Qwen command: %QWEN_COMMAND%
 echo [RUN] Two initial Qwen Runners will execute concurrently.
-echo [RUN] Ralphy AI validation is enabled for each Runner.
+echo [RUN] File validation and independent AI validation are enabled for each Runner.
 echo.
 echo NOTE: This is a REAL Qwen test and consumes model/API usage.
 echo.

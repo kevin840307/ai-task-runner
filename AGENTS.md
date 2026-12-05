@@ -6,6 +6,7 @@ These rules are mandatory for changes to this repository. `DevFollow.txt` is the
 - Never hardcode project-specific names, paths, workflows, FABs, environments, versions, filenames, sample values, model names, or business values into generic Runner logic.
 - A behavior that is conceptually the same must use one shared function/implementation. Reuse existing helpers before adding code; do not create parallel parsers, retry loops, path guards, prompt builders, or validation wrappers.
 - Prefer the smallest production change that solves the demonstrated problem. Do not add speculative frameworks, abstraction layers, or future-only configuration.
+- Keep related behavior and state with one owner. Depend on existing interfaces across boundaries. Optional capabilities must be removable or replaceable at their adapter, plugin, or Workflow Stage boundary without changes to unrelated core code.
 - Keep code concise, readable, and explicit. Prefer short functions with clear names over clever indirection.
 - Folder, Python filename, class/function, and field names must describe their actual responsibility. Split/merge only when it makes ownership clearer; avoid vague dumping-ground modules.
 - Preserve current behavior outside the requested scope.

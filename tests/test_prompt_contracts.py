@@ -4,6 +4,7 @@ import pytest
 
 from runner.errors import RunnerError
 from runner.prompting import PROMPT_CONTEXT_KEYS, PROMPT_ROOT, prompt_variables, render_prompt
+from runner.utils import io_path
 
 SYSTEM_ONLY_KEYS = {"plugin_rules"}
 ALLOWED_PROMPT_KEYS = PROMPT_CONTEXT_KEYS | SYSTEM_ONLY_KEYS
@@ -43,6 +44,19 @@ def test_strict_undefined_fails_fast(tmp_path):
     template.write_text("{{ missing_value }}", encoding="utf-8")
     with pytest.raises(RunnerError, match="missing_value"):
         render_prompt(str(template), {})
+
+
+def test_frozen_prompt_can_be_rendered_and_inspected_under_deep_worktree(tmp_path):
+    resources = tmp_path
+    for index in range(7):
+        resources /= f"worktree-{index}-" + "x" * 34
+    template = resources / "frozen.md"
+    assert len(str(template)) > 260
+    io_path(resources).mkdir(parents=True)
+    io_path(template).write_text("Verify {{ goal }}.", encoding="utf-8")
+
+    assert render_prompt(str(template), {"goal": "delivery"}) == "Verify delivery."
+    assert prompt_variables(str(template)) == {"goal"}
 
 
 def test_review_prompt_and_protocol_split_role_from_shared_control():

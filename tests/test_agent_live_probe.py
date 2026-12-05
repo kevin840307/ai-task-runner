@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -76,6 +79,35 @@ class _FakeNativeAskAgentService:
     def cancel_turn(self, *args, **kwargs):
         self.cancelled = True
         return {"status": "cancelled"}
+
+
+def test_chat_tool_uses_utf8_under_legacy_windows_stdio(tmp_path: Path) -> None:
+    driver = """
+import sys
+from types import SimpleNamespace
+from tool import chat_agent
+
+chat_agent.configure_interaction_args = lambda *a: []
+chat_agent.configure_model_args = lambda *a: []
+chat_agent.create_backend = lambda *a, **kw: SimpleNamespace(
+    configure_interaction=lambda mode: None,
+    configure_reasoning=lambda effort: None,
+    ask=lambda prompt, session: SimpleNamespace(text=prompt, session_id=session),
+)
+raise SystemExit(chat_agent.main(sys.argv[1:]))
+"""
+    message = "請問候我 🌱"
+    run = subprocess.run(
+        [sys.executable, "-c", driver, "--project-root", str(tmp_path),
+         "--backend", "fixture", "--session", "utf8-test"],
+        input=message,
+        capture_output=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "cp950"},
+        timeout=15,
+    )
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == {"text": message, "session_id": "utf8-test"}
 
 
 def test_project_skill_fixture_is_shared_and_cleans_only_owned_paths(tmp_path: Path) -> None:

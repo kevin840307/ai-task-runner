@@ -322,6 +322,11 @@ def _bridge_for(state: UIState):
                                 "enabled": True, "permission": "available", "availability": "available",
                             },
                             {
+                                "token": "/goal", "name": "goal", "description": "Qwen native goal",
+                                "kind": "command", "source": "builtin", "user_invocable": True,
+                                "enabled": True, "permission": "available", "availability": "available",
+                            },
+                            {
                                 "token": "/qreview", "name": "qreview", "description": "Qwen review skill",
                                 "kind": "skill", "source": "project", "user_invocable": True,
                                 "enabled": True, "permission": "available", "availability": "available",
@@ -4330,6 +4335,21 @@ def test_project_chat_goal_uses_one_backend_create_run_action() -> None:
             _boot_main_ui(page)
             page.locator("#projectList .project-root").first.click()
             page.wait_for_function("!document.querySelector('#projectChatView')?.hidden")
+
+            page.fill("#projectChatInput", "/qrev")
+            page.locator("#projectChatSuggestList button").filter(has_text="/qreview").click()
+            assert page.locator("#projectChatInput").input_value() == "/qreview "
+            for command in ("/qreview inspect this patch", "/goal Verify the patch"):
+                page.fill("#projectChatInput", command)
+                page.click("#projectChatSendButton")
+                page.locator(".project-chat-message.user").get_by_text(command, exact=True).wait_for()
+            chat_id = state.chat_service.sessions(root)["active_session_id"]
+            assert [
+                message["content"]
+                for message in state.chat_service.messages(root, chat_id)["messages"]
+                if message["role"] == "user"
+            ] == ["/qreview inspect this patch", "/goal Verify the patch"]
+            assert state.tasks.list(root)["tasks"] == []
 
             page.fill("#projectChatInput", "@go")
             page.wait_for_function("!document.querySelector('#projectChatSuggest')?.hidden")

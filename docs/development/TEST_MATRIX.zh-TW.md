@@ -80,6 +80,8 @@ tool\qwen_live_reliability_24h.bat --start-probe 29
 
 「script 有 probe」不代表「probe 已 PASS」。要宣稱 live reliability 必須保留該次 run directory / summary。
 
+將 `QWEN_HOME` 指向含本機模型 `settings.json` 的專用測試設定目錄，即可隔離 live run 與日常 Qwen 設定。測試工具會暫時改寫所選設定的端點，結束後再還原。
+
 ## 24H 驗收
 
 短 live gate PASS 後再跑：

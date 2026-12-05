@@ -146,21 +146,25 @@ AI 本身仍使用 deterministic test agent，所以 CI 不需要外部 Qwen；R
 examples\13_concurrent_worktree_conflict\run_live_qwen_conflict_test.bat
 ```
 
-這個版本不使用 deterministic mock agent，也不新增專用 Workflow。
-它直接使用既有：
+真實 Qwen 測試使用範例的 Workflow 和內建 Ralphy prompt。
 
 ```text
-runner/assets/workflows/ralphy_ai_validate.yaml
+examples/13_concurrent_worktree_conflict/live_workflow.yaml
 ```
 
-因此每個初始 Task 都會實際走：
+初始 Task 與 Recovery 都會執行：
 
 ```text
 Ralphy Execute (real Qwen)
         |
         v
+Python File Validator (preserve target entries and add the incoming task)
+        |
+        v
 AI Validator (fresh real Qwen session)
 ```
+
+檔案 Validator 讀取實際內容並記錄觀察到的項目。AI Validator 在三個全新的獨立會話中比對檔案證據和預期清單，至少兩票通過。AI 判定未達門檻時先回到檔案 Validator 複核。只有檔案內容不符時，才交由 Ralphy 修正。
 
 完整情境為：
 
@@ -190,6 +194,8 @@ same Main HEAD
 Task A 先合併後，Task B 必須產生真實 Git conflict；
 production `TaskRunService` 會自動建立 recovery worktree 與 patch，
 然後再次啟動 real Runner + Qwen 執行 merge repair。
+如果修復漏掉既有項目或加入重複項目，檔案 Validator 會提供需要保留的完整清單，Workflow 將回到 Ralphy 修正後再驗證。
+使用 `--cleanup` 時，成功的測試會清除暫存目錄，失敗的測試會保留日誌與 Worktree 供檢查。
 
 ### 前置條件
 

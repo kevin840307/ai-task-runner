@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from runner.utils import io_path
 from workspace import WorkspaceBlockedError, WorkspaceError, WorkspaceManager, resolve_workspace_mode
 
 
@@ -509,6 +511,35 @@ def test_snapshot_excludes_only_explicit_run_owned_runtime_path(tmp_path: Path):
     assert (runtime / "state.json").is_file()
 
 
+def test_snapshot_delivers_changes_when_runtime_directory_is_gitignored(tmp_path: Path):
+    repo = _repo(tmp_path)
+    manager = WorkspaceManager()
+    prepared = manager.prepare(
+        repo,
+        task_id="task-" + "i" * 32,
+        run_number=1,
+        requested_mode="worktree",
+        execution_settings={"auto_workspace_policy": "always-worktree"},
+        main_running=False,
+    )
+    runtime = prepared.project_root / ".ai-task-runner"
+    runtime.mkdir()
+    (runtime / "state.json").write_text("runtime data", encoding="utf-8")
+    (prepared.project_root / ".gitignore").write_text(".ai-task-runner/\n", encoding="utf-8")
+    feature_name = "功能 [OK].txt"
+    (prepared.project_root / feature_name).write_text("deliver me\n", encoding="utf-8")
+    (prepared.project_root / "app.txt").unlink()
+
+    snapshot = manager.snapshot_result(prepared, excluded_paths=(runtime,))
+
+    assert snapshot.created_commit is True
+    assert _git(prepared.project_root, "show", f"HEAD:{feature_name}") == "deliver me"
+    assert _git(prepared.project_root, "diff", "--diff-filter=D", "--name-only", "HEAD^", "HEAD") == "app.txt"
+    assert _git(prepared.project_root, "show", "HEAD:.gitignore") == ".ai-task-runner/"
+    assert not _git(prepared.project_root, "ls-tree", "-r", "--name-only", "HEAD", "--", ".ai-task-runner")
+    assert (runtime / "state.json").is_file()
+
+
 def test_snapshot_never_stages_long_runtime_file_inside_excluded_path(tmp_path: Path):
     repo = _repo(tmp_path)
     manager = WorkspaceManager(worktree_root=tmp_path / "worktrees")
@@ -525,9 +556,10 @@ def test_snapshot_never_stages_long_runtime_file_inside_excluded_path(tmp_path: 
     )
     runtime = prepared.project_root / ".ai-task-runner" / "ui" / "merge-recovery"
     runtime.mkdir(parents=True)
-    # Python can create this path on the Windows CI image, while Git with its
-    # normal path handling used to fail during the initial git add -A.
+    # Create the fixture even on Windows hosts without system-wide long paths.
     long_runtime_file = runtime / (("runtime-" * 18) + "state.patch")
+    if os.name == "nt":
+        long_runtime_file = Path("\\\\?\\" + str(long_runtime_file))
     long_runtime_file.write_text("runtime-only\n", encoding="utf-8")
     (prepared.project_root / "feature.txt").write_text("deliver me\n", encoding="utf-8")
 
@@ -580,6 +612,10 @@ def test_explicit_cleanup_removes_only_owned_worktree_and_branch(tmp_path: Path)
     )
     source_project = prepared.source_project_root
     (prepared.worktree_path / "discard.txt").write_text("explicit cleanup\n", encoding="utf-8")
+    resource = prepared.worktree_path / ".ai-task-runner" / "resources" / ("frozen-" * 23 + ".md")
+    assert len(str(resource)) > 260
+    io_path(resource.parent).mkdir(parents=True)
+    io_path(resource).write_text("Frozen prompt\n", encoding="utf-8")
     assert prepared.worktree_path.is_dir()
 
     result = manager.cleanup(prepared)

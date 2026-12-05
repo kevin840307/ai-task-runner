@@ -36,6 +36,11 @@ def test_final_ai_validation_yolo_switches_backend_mode():
     )
     assert stage_override._backend_mode(ctx_on) == "review"
 
+    evidence_stage = AIValidatorStage(
+        AIValidatorStageSpec(name="validate_ai", allow_project_read=False)
+    )
+    assert evidence_stage._backend_mode(ctx_on) == "evidence_validation"
+
 
 def test_plan_stage_is_base_stage_with_only_plan_parser_difference():
     assert issubclass(PlanStage, BaseStage)

@@ -58,7 +58,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=DEFAULT_CHAT_AGENT_TIMEOUT)
     args = parser.parse_args(argv)
 
-    prompt = sys.stdin.read()
+    try:
+        prompt = sys.stdin.buffer.read().decode("utf-8")
+    except UnicodeDecodeError:
+        print(json.dumps({"error": "Chat input must be UTF-8"}))
+        return 2
     if not prompt.strip():
         print(json.dumps({"error": "Chat message is empty"}))
         return 2
@@ -81,13 +85,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"cancelled": True}))
         return 130
     except (BackendError, OSError, ValueError) as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        print(json.dumps({"error": str(exc)}))
         return 1
 
     print(json.dumps({
         "text": result.text,
         "session_id": result.session_id or args.session,
-    }, ensure_ascii=False))
+    }))
     return 0
 
 

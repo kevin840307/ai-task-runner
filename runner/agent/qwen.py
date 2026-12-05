@@ -184,8 +184,12 @@ def _qwen_cli_version(root: Path) -> tuple[int, int, int]:
     return tuple(int(value) for value in match.groups())
 
 
-def _qwen_settings_paths(root: Path) -> tuple[Path, ...]:
+def qwen_user_settings_path() -> Path:
     qwen_home = Path(os.environ.get("QWEN_HOME") or (Path.home() / ".qwen")).expanduser()
+    return qwen_home / "settings.json"
+
+
+def _qwen_settings_paths(root: Path) -> tuple[Path, ...]:
     if os.name == "nt":
         program_data = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
         system_defaults = program_data / "qwen-code" / "system-defaults.json"
@@ -205,7 +209,7 @@ def _qwen_settings_paths(root: Path) -> tuple[Path, ...]:
     ).expanduser()
     return (
         system_defaults,
-        qwen_home / "settings.json",
+        qwen_user_settings_path(),
         root / ".qwen" / "settings.json",
         system_settings,
     )
@@ -345,6 +349,13 @@ def configure_qwen_args(
 ) -> list[str]:
     """Apply Qwen's capability policy for one runner stage."""
     result = list(extra_args)
+    if mode == "evidence_validation":
+        ensure_qwen_yolo(result)
+        ensure_qwen_safe_mode(result)
+        exclude_qwen_tools(result, QWEN_PLANNING_EXCLUDED_TOOLS)
+        ensure_qwen_max_tool_calls(result, "0")
+        return result
+
     if mode in ("planning", "no_tool"):
         ensure_qwen_yolo(result)
         ensure_qwen_safe_mode(result)
@@ -749,6 +760,41 @@ def _qwen_sse_events(
             yield value
 
 
+def _qwen_chat_goal_status(update: dict[str, Any]) -> tuple[str, str]:
+    meta = update.get("_meta")
+    if not isinstance(meta, dict):
+        return "", ""
+    status = meta.get("goalStatus")
+    if isinstance(status, dict):
+        kind = status.get("kind")
+        labels = {
+            "set": "Goal active",
+            "achieved": "Goal achieved",
+            "paused": "Goal paused",
+            "aborted": "Goal aborted",
+            "failed": "Goal failed",
+            "cleared": "Goal cleared",
+        }
+        if isinstance(kind, str) and kind in labels:
+            condition = str(status.get("condition") or "").strip()
+            label = labels[kind]
+            return kind, f"{label}: {condition}" if condition else label
+    state = meta.get("goalState")
+    if not isinstance(state, dict) or "goal" not in state:
+        return "", ""
+    goal = state["goal"]
+    if goal is None:
+        return "", "No goal set."
+    if isinstance(goal, dict):
+        objective = str(goal.get("objective") or "").strip()
+        status = str(goal.get("status") or "").strip()
+        if status == "complete":
+            status = "completed"
+        if objective and status in {"active", "paused", "completed", "failed"}:
+            return "", f"Goal {status}: {objective}"
+    return "", ""
+
+
 def _qwen_is_ask_user_question(payload: dict[str, Any]) -> bool:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
@@ -1031,6 +1077,7 @@ class QwenBackend(BaseBackend):
     def _ask_project_chat(self, prompt: str, session_id: str) -> BackendResult:
         if not prompt.strip():
             raise BackendError("qwen prompt is empty")
+        is_goal_command = prompt.split(maxsplit=1)[0] == "/goal"
         session_id = self.ensure_native_session(self.root, session_id)
         native_mode = next(
             item.native
@@ -1159,6 +1206,8 @@ class QwenBackend(BaseBackend):
                 ) as stream:
                     chunks: list[str] = []
                     preview = ""
+                    goal_in_progress = False
+                    goal_summary = ""
                     last_preview = 0.0
                     deadline = time.monotonic() + max(1, self.timeout)
                     for event in _qwen_sse_events(stream, deadline=deadline):
@@ -1171,19 +1220,35 @@ class QwenBackend(BaseBackend):
                             or event.get("promptId")
                             or ""
                         )
-                        if event_prompt and event_prompt != prompt_id:
+                        if event_prompt and event_prompt != prompt_id and not goal_in_progress:
                             continue
 
                         if event_type == "session_update":
                             update = data.get("update")
                             if not isinstance(update, dict):
                                 continue
+                            if is_goal_command:
+                                goal_kind, summary = _qwen_chat_goal_status(update)
+                                if summary and (goal_kind or not goal_summary):
+                                    goal_summary = summary
+                                if goal_kind == "set":
+                                    goal_in_progress = True
+                                    bridge["activity"] = {"text": goal_summary, "tool": ""}
+                                    with suppress(OSError):
+                                        _qwen_chat_bridge_write(self.root, session_id, bridge)
+                                elif goal_in_progress and goal_kind in {
+                                    "achieved", "paused", "aborted", "failed", "cleared",
+                                }:
+                                    reply = "\n\n".join(filter(None, ("".join(chunks).strip(), summary)))
+                                    return BackendResult(reply, session_id)
                             kind = update.get("sessionUpdate")
                             activity = None
                             if kind == "agent_message_chunk":
                                 content = update.get("content")
                                 if isinstance(content, dict) and isinstance(content.get("text"), str):
                                     text = content["text"]
+                                    if not text:
+                                        continue
                                     chunks.append(text)
                                     preview = (preview + text)[-4096:]
                                     now = time.monotonic()
@@ -1265,7 +1330,11 @@ class QwenBackend(BaseBackend):
                                 recovery_key="qwen:daemon-resync",
                             )
                         if event_type == "turn_complete":
-                            text = "".join(chunks).strip()
+                            if goal_in_progress:
+                                if event_prompt != prompt_id and chunks and chunks[-1] != "\n\n":
+                                    chunks.append("\n\n")
+                                continue
+                            text = "".join(chunks).strip() or goal_summary
                             if not text:
                                 raise BackendError(
                                     "qwen returned an empty response",

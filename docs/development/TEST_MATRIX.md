@@ -68,14 +68,15 @@ For fast iteration after a reproduced failure, list stable probe indices/names a
 
 ```powershell
 tool\qwen_live_reliability_24h.bat --list-probes
-tool\qwen_live_reliability_24h.bat --start-probe review-failure-routing
-# Numeric 1-based indices are also accepted, for example:
-tool\qwen_live_reliability_24h.bat --start-probe 25
+# Use the 1-based index shown for the probe, for example 29 for review-failure-routing.
+tool\qwen_live_reliability_24h.bat --start-probe 29
 ```
 
 `--start-probe` skips only earlier probes; later probes and the requested soak still run. Partial-run summaries record the chosen start probe and do not claim skipped probes passed.
 
 Having the probe in the script is not the same as having passed it. Record the emitted run directory/summary before claiming live reliability.
+
+Set `QWEN_HOME` to a dedicated test profile containing the local model's `settings.json` to isolate the live run from your regular Qwen profile. The harness temporarily rewrites and restores the endpoint in the selected profile.
 
 ## 24H acceptance
 

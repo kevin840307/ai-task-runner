@@ -23,7 +23,7 @@
 21. Plugin 若要註冊 Stage/Backend 使用 `setup()`；runtime Hook 使用 `register(runtime)`。Workflow 不感知具體 Plugin。
 22. protected/readonly fingerprint 只追 maintained project source；`.git`、`.ai-task-runner`、IDE/build/test/cache artifacts 使用共用 ignore policy 排除，但 `.gitignore`、`.github/**`、`.editorconfig` 等正式檔案仍需追蹤。
 23. Log 精簡但足夠 Debug；所有長輸出必須 bounded。
-24. 名稱、folder、owner/import path 必須直觀；一個能力只保留一個 owner。
+24. 名稱、folder、owner/import path 必須直觀；同一能力的行為與狀態集中在單一 owner。跨界依賴既有介面，選用功能可在 Adapter、Plugin 或 Workflow Stage 邊界抽換，無須改動無關的 Core。
 25. Dynamic Handoff 是唯一 multi-agent runtime primitive；未來 Parallel 若真的需要，必須重用 Stage、StageExecutor、StateStore、Plugin boundary、Workflow asset 與 Graph Designer，不得先建立第二個 Orchestrator。
 26. 文件、範例、UI、CLI、YAML、Dry Run 與測試必須與正式 runtime contract 同步，不允許 legacy contract 留在測試裡。
 27. React Full Designer 唯一可維護 source 是 `ui/studio-src/**`。禁止直接修改 `ui/static/workflow-studio-app/**`；該目錄只能由 `cd ui/studio-src && npm run build` 產生。若 compiled output 需要提交，也只能提交 build 產物，不可手修 minified JS/CSS。

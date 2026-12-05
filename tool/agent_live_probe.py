@@ -391,7 +391,7 @@ def _run_chat_ping(
             command,
             cwd=ROOT,
             input=_PING_PROMPT,
-            text=True,
+            encoding="utf-8",
             capture_output=True,
             timeout=timeout + 30,
             check=False,

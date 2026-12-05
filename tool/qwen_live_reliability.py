@@ -30,6 +30,7 @@ DEFAULT_EXAMPLE_SMOKE_PROJECT = ROOT / "examples" / "01_basic_command_validator"
 LIVE_CONCURRENT_CONFLICT_DEMO = ROOT / "examples" / "13_concurrent_worktree_conflict" / "live_qwen_demo.py"
 EXPECTED = "AI Task Runner live probe passed."
 
+from runner.agent.qwen import qwen_user_settings_path
 from runner.config.defaults import MAX_TRANSITION_HISTORY
 from runner.workflow.loader import WORKFLOWS as RUNNER_WORKFLOWS
 
@@ -3887,33 +3888,53 @@ def validator_failure_routing_probe(settings: Settings, root: Path) -> None:
     marker = root / "_harness-control" / "validator-first-value.txt"
     validator = f'''from __future__ import annotations
 import argparse
+import json
 from pathlib import Path
+from validator_interface import ValidatorReport
 
-p = argparse.ArgumentParser()
-p.add_argument("--project-root", required=True)
-p.add_argument("--state-file", required=True)
-a = p.parse_args()
-target = Path(a.project_root).resolve() / "route.txt"
+parser = argparse.ArgumentParser()
+parser.add_argument("--project-root", required=True)
+parser.add_argument("--state-file", required=True)
+args = parser.parse_args()
+state = json.loads(Path(args.state_file).read_text(encoding="utf-8-sig"))
+if state.get("stage") != "validating":
+    print("This fixture is only run by the Validator stage.")
+    raise SystemExit(2)
+
+project = Path(args.project_root).resolve()
+target = project / "route.txt"
 marker = Path({str(marker)!r})
+report = ValidatorReport(project)
+content = target.read_text(encoding="utf-8") if target.is_file() else None
 if not marker.exists():
-    if not target.is_file() or target.read_text(encoding="utf-8") != {ROUTING_INITIAL!r}:
-        print("VALIDATION_FAILED: route.txt must contain exactly {ROUTING_INITIAL} with no trailing whitespace")
-        raise SystemExit(1)
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(target.read_text(encoding="utf-8"), encoding="utf-8")
-    print("VALIDATION_FAILED: replace route.txt content with exactly {ROUTING_FINAL}")
-    raise SystemExit(1)
-if not target.is_file() or target.read_text(encoding="utf-8") != {ROUTING_FINAL!r}:
-    print("VALIDATION_FAILED: route.txt must contain exactly {ROUTING_FINAL} with no trailing whitespace")
-    raise SystemExit(1)
-print("VALIDATION_PASSED")
+    if content != {ROUTING_INITIAL!r}:
+        report.error("initial", "route.txt must contain exactly {ROUTING_INITIAL} with no trailing whitespace")
+    else:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(content, encoding="utf-8")
+        report.error("replace", "Replace route.txt content with exactly {ROUTING_FINAL}")
+elif content != {ROUTING_FINAL!r}:
+    report.error("final", "route.txt must contain exactly {ROUTING_FINAL} with no trailing whitespace")
+raise SystemExit(report.finish())
 '''
     routing_prompt = f"""Create route.txt with exactly `{ROUTING_INITIAL}` and no trailing newline or whitespace.
 If the Python Validator later requests replacement content, apply that feedback to
 the same file exactly, again with no trailing newline or whitespace, and continue until validation passes.
 """
+    routing_policy = """protected_paths:
+  - prompt.md
+  - validation.py
+  - validator_interface.py
+instructions:
+  always: Work only inside this project root. Modify only route.txt and let the configured Workflow run validation.
+"""
     project = create_project(
-        root, "validator-failure-routing-probe", routing_prompt, validator
+        root, "validator-failure-routing-probe", routing_prompt, validator,
+        routing_policy,
+    )
+    shutil.copyfile(
+        ROOT / "docs" / "validator_templates" / "validator_interface.py",
+        project / "validator_interface.py",
     )
     code = run_command(
         runner_command(settings, project),
@@ -3921,7 +3942,6 @@ the same file exactly, again with no trailing newline or whitespace, and continu
         settings.run_timeout,
     )
     assert_completed(project, code, "route.txt", ROUTING_FINAL)
-    state = read_state(project)
     if marker.read_text(encoding="utf-8") != ROUTING_INITIAL:
         raise RuntimeError("validator failure probe did not observe the expected initial value")
     events = runner_events(project)
@@ -5598,8 +5618,8 @@ def qwen_test_endpoint(
     port: int = 8080,
     max_retries: int | None = None,
 ):
-    """Temporarily point this machine's Qwen settings at the test server."""
-    path = Path.home() / ".qwen" / "settings.json"
+    """Temporarily point the active Qwen profile at the test server."""
+    path = qwen_user_settings_path()
     if not path.is_file():
         yield
         return

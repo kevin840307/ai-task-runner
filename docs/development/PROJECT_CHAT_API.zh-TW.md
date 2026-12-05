@@ -18,6 +18,8 @@ Project Chat UI
 
 普通 Chat 永遠不會推測 Runner 執行意圖或自行建立 Task。明確輸入的 `@goal` 是刻意設計的例外：它只呼叫一個 Backend-owned、具冪等性的 create-then-run action，並重用既有 Task service、Workspace resolver 與 TaskRunService。`@task*` 仍只負責 Draft / Review / Create。
 
+可選取 Agent Skill，或直接輸入其原生斜線指令。Chat 會將指令與參數送到所選 Agent Session。Qwen 的 `/goal <條件>` 在 Chat 執行原生目標，`/goal` 查詢狀態，`/goal clear` 清除目標。Chat 會即時接收公開回覆，並保存原生目標的結果，包含 Agent 無法繼續時的暫停狀態。Runner 的 `@goal <需求>` 會建立並啟動 Task。
+
 ## Durable identity 與 state
 
 Chat session、message、turn、Queue item、Ask request、TaskDraft 都使用 Backend 產生的穩定 ID。可重試的 mutation 使用 `request_id`，避免 HTTP retry 無聲建立重複 durable work。

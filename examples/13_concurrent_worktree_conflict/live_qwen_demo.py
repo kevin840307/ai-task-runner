@@ -16,13 +16,15 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = Path(__file__).resolve().parent
 RUNNER = ROOT / "ai_task_runner.py"
-RALPHY_WORKFLOW = ROOT / "runner" / "assets" / "workflows" / "ralphy_ai_validate.yaml"
+LIVE_WORKFLOW = Path(__file__).with_name("live_workflow.yaml")
+LIVE_VALIDATOR = Path(__file__).with_name("validate_delivery.py")
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ui.task_run_service import TaskRunService  # noqa: E402
 from ui.task_service import TaskService  # noqa: E402
+from validate_delivery import enabled_tasks  # noqa: E402
 from workspace import WorkspaceManager  # noqa: E402
 
 
@@ -71,32 +73,16 @@ def _init_project(base: Path) -> Path:
     return project
 
 
-def _enabled_tasks(path: Path) -> list[str]:
-    text = path.read_text(encoding="utf-8").strip()
-    prefix = "enabled_tasks="
-    if not text.startswith(prefix) or "\n" in text:
-        raise RuntimeError(
-            f"{path} must contain exactly one enabled_tasks line, got: {text!r}"
-        )
-    values = [item.strip() for item in text[len(prefix):].split(",") if item.strip()]
-    if not values:
-        raise RuntimeError(f"{path} contains an empty enabled_tasks list")
-    if len(values) != len(set(values)):
-        raise RuntimeError(f"{path} contains duplicate enabled_tasks entries: {values}")
-    return values
-
-
 def _task_goal(marker: str) -> str:
     return (
         f"LIVE WORKTREE CONFLICT TEST - {marker}. "
         "Edit only shared.txt. The file is a single comma-separated enabled_tasks list. "
+        "Read shared.txt using a relative shell command in the current working directory. "
+        "If an edit tool needs an absolute path, resolve it from the current directory using "
+        "the shell. Stay in this Worktree. "
         f"Add {marker} exactly once while preserving every entry already present. "
         "Do not remove BASE. Do not modify any other file. Do not run Git commands. "
-        "Do not create tests, docs, config, helper files, or workflow files; shared.txt is the only deliverable. "
-        f"On the initial base, the expected logical entries are BASE and {marker}. "
-        "If this same task is later replayed in a merge-recovery workspace where another "
-        "entry such as TASK_A already exists, preserve that newer entry and add this task's "
-        "entry rather than overwriting the latest target."
+        "Do not create tests, docs, config, helper files, or workflow files; shared.txt is the only deliverable."
     )
 
 
@@ -109,7 +95,7 @@ def _create_task(tasks: TaskService, project: Path, marker: str) -> dict[str, An
                 {
                     "title": f"Add {marker}",
                     "prompt": _task_goal(marker),
-                    "workflow": str(RALPHY_WORKFLOW),
+                    "workflow": str(LIVE_WORKFLOW),
                     "project": str(project),
                     "workspace": "main",
                 }
@@ -123,6 +109,7 @@ def _runner_command(
     project: Path,
     goal: str,
     *,
+    expected_entries: set[str],
     qwen_command: str,
     timeout: int,
 ) -> list[str]:
@@ -134,7 +121,10 @@ def _runner_command(
         "--project-root",
         str(project),
         "--workflow",
-        str(RALPHY_WORKFLOW),
+        str(LIVE_WORKFLOW),
+        "--validator",
+        str(LIVE_VALIDATOR),
+        *(f"--validator-arg={entry}" for entry in sorted(expected_entries)),
         "--backend",
         "qwen",
         "--command",
@@ -144,10 +134,6 @@ def _runner_command(
         "1",
         "--max-cycles",
         "2",
-        "--final-ai-validations",
-        "1",
-        "--final-ai-required-passes",
-        "1",
         "--retry-delay",
         "1",
         "--retry-max-delay",
@@ -193,12 +179,13 @@ def run_live_demo(
         goal_text = str(goal or "")
         is_recovery = goal_text.startswith("Merge-repair task only.")
         if is_recovery:
+            marker = "TASK_B"
             launch_counter["recovery"] += 1
             label = f"recovery-{launch_counter['recovery']}"
-        elif "TASK_A" in goal_text:
-            label = "task-a"
+        elif goal_text == _task_goal("TASK_A"):
+            marker, label = "TASK_A", "task-a"
         else:
-            label = "task-b"
+            marker, label = "TASK_B", "task-b"
         log_path = logs / f"{label}.log"
 
         with runtime_lock:
@@ -227,6 +214,7 @@ def run_live_demo(
         command = _runner_command(
             runtime_project,
             goal_text,
+            expected_entries=set(enabled_tasks(runtime_project / "shared.txt")) | {marker},
             qwen_command=qwen_command,
             timeout=timeout,
         )
@@ -297,7 +285,7 @@ def run_live_demo(
             "model": "",
             "mode": "auto",
             "reasoning": "medium",
-            "workflow": str(RALPHY_WORKFLOW),
+            "workflow": str(LIVE_WORKFLOW),
         },
         backend_default=lambda _project: "qwen",
         resolve_workflow=lambda _project, selected: Path(selected),
@@ -337,8 +325,8 @@ def run_live_demo(
     if started_a["run"]["workspace"]["task_base_sha"] != started_b["run"]["workspace"]["task_base_sha"]:
         raise RuntimeError("Concurrent Tasks did not start from the same target HEAD")
 
-    values_a = set(_enabled_tasks(root_a / "shared.txt"))
-    values_b = set(_enabled_tasks(root_b / "shared.txt"))
+    values_a = set(enabled_tasks(root_a / "shared.txt"))
+    values_b = set(enabled_tasks(root_b / "shared.txt"))
     if values_a != {"BASE", "TASK_A"}:
         raise RuntimeError(
             f"Task A Qwen output is unexpected: {sorted(values_a)}. "
@@ -349,7 +337,7 @@ def run_live_demo(
             f"Task B Qwen output is unexpected: {sorted(values_b)}. "
             f"See {logs / 'task-b.log'}"
         )
-    if set(_enabled_tasks(project / "shared.txt")) != {"BASE"}:
+    if set(enabled_tasks(project / "shared.txt")) != {"BASE"}:
         raise RuntimeError("Target Main was modified before delivery")
 
     if verbose:
@@ -361,7 +349,7 @@ def run_live_demo(
     closed_a = service.reconcile(project, task_a["task_id"])
     if closed_a["status"] != "closed" or closed_a["run"]["phase"] != "merged":
         raise RuntimeError(f"Task A did not merge cleanly: {json.dumps(closed_a, ensure_ascii=False)}")
-    if set(_enabled_tasks(project / "shared.txt")) != {"BASE", "TASK_A"}:
+    if set(enabled_tasks(project / "shared.txt")) != {"BASE", "TASK_A"}:
         raise RuntimeError("Task A merge did not update Main correctly")
 
     if verbose:
@@ -383,7 +371,7 @@ def run_live_demo(
     recovery_root = Path((recovery.get("workspace") or {}).get("project_root") or "")
     if not recovery_root.is_dir():
         raise RuntimeError("Automatic recovery worktree was not created")
-    recovery_values = set(_enabled_tasks(recovery_root / "shared.txt"))
+    recovery_values = set(enabled_tasks(recovery_root / "shared.txt"))
     if recovery_values != {"BASE", "TASK_A", "TASK_B"}:
         raise RuntimeError(
             f"Real Qwen recovery did not preserve A and integrate B: {sorted(recovery_values)}. "
@@ -401,7 +389,7 @@ def run_live_demo(
             + json.dumps(closed_b, ensure_ascii=False)
         )
 
-    final_values = set(_enabled_tasks(project / "shared.txt"))
+    final_values = set(enabled_tasks(project / "shared.txt"))
     if final_values != {"BASE", "TASK_A", "TASK_B"}:
         raise RuntimeError(f"Final Main content is wrong: {sorted(final_values)}")
     source_status = _source_status_ignoring_runner_runtime(project)
@@ -456,7 +444,7 @@ def run_live_demo(
             "Task/Recovery local branches leaked after production cleanup: "
             + ", ".join(local_branches)
         )
-    if set(_enabled_tasks(project / "shared.txt")) != {"BASE", "TASK_A", "TASK_B"}:
+    if set(enabled_tasks(project / "shared.txt")) != {"BASE", "TASK_A", "TASK_B"}:
         raise RuntimeError("Workspace cleanup changed the delivered Main result")
 
     history = _git(project, "--no-pager", "log", "--graph", "--oneline", "--decorate", "-12")
@@ -510,7 +498,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cleanup", action="store_true")
     args = parser.parse_args(argv)
 
-    created_temp = not bool(args.root)
     base = (
         Path(args.root).expanduser().resolve()
         if args.root
@@ -525,17 +512,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.cleanup:
+            shutil.rmtree(base, ignore_errors=True)
         return 0
     except Exception as exc:
         print(f"[FAIL] {type(exc).__name__}: {exc}", file=sys.stderr)
         print(f"[INFO] Demo workspace retained at: {base}", file=sys.stderr)
         return 1
-    finally:
-        if args.cleanup and base.exists():
-            shutil.rmtree(base, ignore_errors=True)
-        elif created_temp:
-            # Retain by default for manual inspection of worktrees and logs.
-            pass
 
 
 if __name__ == "__main__":

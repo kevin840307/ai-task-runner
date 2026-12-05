@@ -18,6 +18,8 @@ Explicit Task Create / Run
 
 Ordinary Chat never infers Runner execution intent or creates a Task. The explicit `@goal` command is the exception by design: it calls one backend-owned idempotent create-then-run action, which reuses the canonical Task service, Workspace resolver, and TaskRunService. `@task*` remains Draft/Review/Create only.
 
+Select an Agent skill or run it by typing its native slash command. Chat sends the command and arguments through the selected Agent session. Qwen's `/goal <condition>` runs a native Agent goal in Chat. `/goal` shows its status and `/goal clear` clears it. Chat streams public replies and saves the native goal outcome, including a pause when the Agent cannot continue. The Runner's `@goal <spec>` creates and starts a Task.
+
 ## Durable identity and state
 
 Chat sessions, messages, turns, Queue items, Ask requests, and TaskDrafts use backend-issued stable IDs. Mutating requests use `request_id` where the operation can be retried, so HTTP retries do not silently duplicate durable work.

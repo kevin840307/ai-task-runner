@@ -452,7 +452,11 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       meta.textContent = [item.kind, item.source, item.enabled ? item.permission || "available" : item.availability || "disabled"]
         .filter(Boolean).join(" · ");
       button.append(copy, meta);
-      button.onmouseenter = () => { suggestionIndex = index; renderSuggestions(); };
+      button.onmouseenter = () => {
+        suggestionIndex = index;
+        list.querySelector(".project-chat-suggest-item.active")?.classList.remove("active");
+        button.classList.add("active");
+      };
       button.onmousedown = (event) => event.preventDefault();
       button.onclick = () => acceptSuggestion(item);
       list.appendChild(button);

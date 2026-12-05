@@ -18,6 +18,27 @@ from runner.workflow.loader import load_workflow
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_live_endpoint_uses_and_restores_the_qwen_home_profile(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    path = profile / "settings.json"
+    original = '{"baseUrl":"http://127.0.0.1:8080/v1"}'
+    path.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("QWEN_HOME", str(profile))
+
+    with live.qwen_test_endpoint(False, 8088):
+        assert json.loads(path.read_text(encoding="utf-8"))["baseUrl"] == "http://127.0.0.1:8088/v1"
+        with pytest.raises(RuntimeError, match="test interruption"):
+            with live.qwen_test_endpoint(False, 8089, max_retries=0):
+                value = json.loads(path.read_text(encoding="utf-8"))
+                assert value["baseUrl"] == "http://127.0.0.1:8089/v1"
+                assert value["generationConfig"]["maxRetries"] == 0
+                raise RuntimeError("test interruption")
+        assert json.loads(path.read_text(encoding="utf-8"))["baseUrl"] == "http://127.0.0.1:8088/v1"
+
+    assert path.read_text(encoding="utf-8") == original
+
+
 def settings(tmp_path: Path) -> live.Settings:
     return live.Settings(
         workspace=tmp_path,
@@ -4930,6 +4951,43 @@ def test_validator_failure_routing_uses_durable_stage_event_order_not_bounded_tr
     assert "planning_restart_index = next(" in block
     assert 'event.get("stage") == "planning"' in block
     assert "transition_history" not in block
+
+
+
+def test_validator_failure_fixture_ignores_execution_stage_invocation(tmp_path, monkeypatch):
+    class FixtureChecked(Exception):
+        pass
+
+    def check_fixture(*args, **kwargs):
+        project = tmp_path / "validator-failure-routing-probe"
+        marker = tmp_path / "_harness-control" / "validator-first-value.txt"
+        target = project / "route.txt"
+        target.write_text(live.ROUTING_INITIAL, encoding="utf-8")
+        state = project / ".ai-task-runner" / "state.json"
+        state.parent.mkdir()
+        command = [sys.executable, str(project / "validation.py"),
+                   "--project-root", str(project), "--state-file", str(state)]
+
+        state.write_text(json.dumps({"stage": "executing"}), encoding="utf-8")
+        early = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert early.returncode == 2
+        assert not marker.exists()
+
+        state.write_text(json.dumps({"stage": "validating"}), encoding="utf-8")
+        initial = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert initial.returncode == 1
+        assert "VALIDATION_FAILED" in initial.stdout
+        assert marker.read_text(encoding="utf-8") == live.ROUTING_INITIAL
+
+        target.write_text(live.ROUTING_FINAL, encoding="utf-8")
+        final = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert final.returncode == 0
+        assert "VALIDATION_PASSED" in final.stdout
+        raise FixtureChecked
+
+    monkeypatch.setattr(live, "run_command", check_fixture)
+    with pytest.raises(FixtureChecked):
+        live.validator_failure_routing_probe(settings(tmp_path), tmp_path)
 
 
 def test_max_cycle_supervisor_preflight_runs_real_cli_without_resume_loop(tmp_path: Path):

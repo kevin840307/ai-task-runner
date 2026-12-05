@@ -24,4 +24,7 @@ Runner source/backend files and configured goal/validator files are added to pro
 AI child-process PATH guard blocks `git add`, `git commit`, and `git push`. Other Git reads/diagnostics are allowed. This is a guardrail, not an OS sandbox; human review owns staging/commit/push.
 
 ## Backend capability limits
+
+A final AI Validator can set `allow_project_read: false` to evaluate evidence supplied by the Workflow. Qwen and OpenCode disable project tools in this mode. The Runner validates the verdict using its standard JSON output contract.
+
 Qwen Planning is read-only and may use bounded filesystem read tools only when the current planning step needs evidence. Those reads may target any path readable by the host account, including paths outside the current Project; write/edit/shell remain excluded. OpenCode Planning applies the same intent by allowing read/glob/grep/LSP plus external-directory reads while denying all other tools. `allow_project_read` is retained as the backward-compatible YAML/API option name; for `PlanStage` it means readonly filesystem inspection and defaults to `true`. Set it to `false` to disable Planning reads. Review and final AI validation keep their existing read-only review policy. Runtime excludes unrelated agent/skill/computer-use tools. These capability policies supplement filesystem protection.

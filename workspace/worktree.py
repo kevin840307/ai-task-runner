@@ -25,14 +25,18 @@ def git(
     cwd: Path,
     *args: str,
     check: bool = True,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    command = ["git", *args]
+    platform_args = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    command = ["git", *platform_args, *args]
     try:
         result = subprocess.run(
             command,
             cwd=cwd,
-            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             capture_output=True,
+            input=input_text,
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -362,17 +366,39 @@ def snapshot_task_result(
                     raise WorkspaceError("Snapshot exclude path cannot be the Task worktree root")
                 excluded_relative.append(relative)
 
-            add_args = ["add", "-A", "--", "."]
-            add_args.extend(
-                f":(exclude){relative.as_posix()}"
-                for relative in excluded_relative
-            )
-            git(worktree, *add_args)
+            if excluded_relative:
+                # Git add can report ignored directories as explicitly named
+                # even when they appear only in an exclusion. List changes first
+                # and pass Git's quoted paths back via stdin.
+                paths = git(
+                    worktree,
+                    "-c",
+                    "core.quotePath=true",
+                    "ls-files",
+                    "--modified",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    ".",
+                    *(f":(exclude,literal){relative.as_posix()}" for relative in excluded_relative),
+                ).stdout
+                if paths:
+                    git(
+                        worktree,
+                        "--literal-pathspecs",
+                        "add",
+                        "-A",
+                        "--pathspec-from-file=-",
+                        input_text=paths,
+                    )
+            else:
+                git(worktree, "add", "-A", "--", ".")
             # Keep the reset as a fail-closed second line of defence in case a
             # future Git/pathspec change stages an explicitly excluded path.
             for relative in excluded_relative:
                 git(
                     worktree,
+                    "--literal-pathspecs",
                     "reset",
                     "--quiet",
                     "HEAD",

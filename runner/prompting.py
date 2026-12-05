@@ -12,11 +12,12 @@ from .errors import RunnerError
 from .resources import write_text
 from .plugins.registry import collect_plugin_instructions
 from .assets import PROMPT_DIR
+from .utils import io_path
 
 PROMPT_ROOT = PROMPT_DIR
 
 _ENV = Environment(
-    loader=FileSystemLoader(str(PROMPT_ROOT)),
+    loader=FileSystemLoader(str(io_path(PROMPT_ROOT))),
     undefined=StrictUndefined,
     autoescape=False,
     keep_trailing_newline=True,
@@ -25,19 +26,21 @@ _ENV = Environment(
 
 def _resolve(filename: str, base: Path) -> Path:
     path = Path(filename).expanduser()
-    return path.resolve() if path.is_absolute() else (base / path).resolve()
+    path = path.resolve() if path.is_absolute() else (base / path).resolve()
+    if not io_path(path).is_file():
+        raise RunnerError(f"missing prompt template: {path}")
+    return path
 
 
 def render_prompt(filename: str, values: dict[str, Any] | None = None, *, base: Path = PROMPT_ROOT) -> str:
     """Render one prompt with Jinja StrictUndefined; missing variables fail immediately."""
     path = _resolve(filename, base)
-    if not path.is_file():
-        raise RunnerError(f"missing prompt template: {path}")
+    source = io_path(path)
     try:
-        if path.is_relative_to(PROMPT_ROOT):
+        if path.is_relative_to(PROMPT_ROOT) and source == path:
             template = _ENV.get_template(path.relative_to(PROMPT_ROOT).as_posix())
         else:
-            template = _ENV.from_string(path.read_text(encoding="utf-8-sig"))
+            template = _ENV.from_string(source.read_text(encoding="utf-8-sig"))
         return template.render(**(values or {}))
     except OSError as error:
         raise RunnerError(f"cannot read prompt template: {path}: {error}") from error
@@ -48,10 +51,8 @@ def render_prompt(filename: str, values: dict[str, Any] | None = None, *, base: 
 def prompt_variables(filename: str, *, base: Path = PROMPT_ROOT) -> set[str]:
     """Return undeclared top-level Jinja variables for contract tests/editors."""
     path = _resolve(filename, base)
-    if not path.is_file():
-        raise RunnerError(f"missing prompt template: {path}")
     try:
-        source = path.read_text(encoding="utf-8-sig")
+        source = io_path(path).read_text(encoding="utf-8-sig")
     except OSError as error:
         raise RunnerError(f"cannot read prompt template: {path}: {error}") from error
     return set(meta.find_undeclared_variables(_ENV.parse(source)))

@@ -24,4 +24,7 @@ Runner source/backend files 與 configured goal/validator 由 orchestrator 加�
 AI child-process PATH guard 阻擋 `git add`、`git commit`、`git push`；Git read/diagnostic 可使用。這是 guardrail，不是 OS sandbox；stage/commit/push 最終由人類負責。
 
 ## Backend capability limits
+
+最終 AI Validator 可設定 `allow_project_read: false`，依 Workflow 提供的證據進行判定。Qwen 與 OpenCode 在此模式停用專案工具。Runner 依標準 JSON 輸出契約檢查判定結果。
+
 Qwen Planning 維持 read-only，只有目前 planning step 缺少必要 evidence 時才 bounded 使用 filesystem read tools。唯讀範圍可以是 host account 可讀取的任何 path，包含目前 Project 之外；write/edit/shell 仍完全關閉。OpenCode Planning 也採相同語意：只允許 read/glob/grep/LSP 與 external-directory read，其餘 tool 仍 deny。`allow_project_read` 保留為相容既有 YAML/API 的欄位名稱；對 `PlanStage` 而言其語意是 readonly filesystem inspection，且預設為 `true`，若要禁止 Planning 讀檔可顯式設為 `false`。Review 與 final AI validation 維持既有 read-only review policy。Runtime 排除不相關 agent/skill/computer-use tools。這些 capability policy 是 filesystem protection 的額外一層。
