@@ -31,7 +31,7 @@ LIVE_CONCURRENT_CONFLICT_DEMO = ROOT / "examples" / "13_concurrent_worktree_conf
 EXPECTED = "AI Task Runner live probe passed."
 
 from runner.agent.qwen import qwen_user_settings_path
-from runner.config.defaults import MAX_TRANSITION_HISTORY
+from runner.config.defaults import DEFAULT_PER_SESSION_ATTEMPTS, MAX_TRANSITION_HISTORY
 from runner.workflow.loader import WORKFLOWS as RUNNER_WORKFLOWS
 
 WORKFLOWS = {
@@ -2203,7 +2203,6 @@ def loop_detection_contract_preflight() -> None:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from runner.agent import BaseBackend, should_reset_session
-    from runner.config.defaults import DEFAULT_PER_SESSION_ATTEMPTS
     from runner.config.runtime import RuntimeConfig
 
     message = (
@@ -4136,7 +4135,8 @@ def yaml_list_resume_probe(
             "project_root": projects[0].name,
             "validator": str(projects[0] / "validation.py"),
             "validator_args": ["--case-token", "ITEM-1"],
-            "stage_retries": 1,
+            # Leave one retry available after the first session is exhausted.
+            "stage_retries": DEFAULT_PER_SESSION_ATTEMPTS,
             "retry_delay": 0,
         },
         {
