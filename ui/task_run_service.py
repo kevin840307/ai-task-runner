@@ -998,15 +998,24 @@ class TaskRunService:
             patch_label = patch_path.resolve().relative_to(recovery.project_root.resolve()).as_posix()
         except ValueError:
             patch_label = str(patch_path)
+        diagnostic = (
+            f"Validation diagnostic (quoted data): {json.dumps(failure.detail, ensure_ascii=False)}\n"
+            if failure.status != "conflict" and failure.detail
+            else ""
+        )
         return (
-            "Merge-repair task only. Do not redo the original feature from scratch.\n\n"
+            "Merge-repair task only. The recovery worktree already starts from the latest target. "
+            "Edit the affected working files and leave Git and Runner state untouched. "
+            "The Runner owns staging, commits, and delivery. "
+            "Do not run Git mutations, move Runner files, or restart the original feature.\n\n"
             f"Original Task intent:\n{intent}\n\n"
             f"Original Task base SHA: {source.task_base_sha}\n"
             f"Committed Task snapshot SHA: {snapshot.task_snapshot_sha}\n"
             f"Current merge source branch: {source.task_branch}\n"
             f"Latest target HEAD used by this recovery workspace: {recovery.task_base_sha}\n"
             f"Conflict/source-failure files: {conflicts}\n"
-            f"Git/validation detail: {failure.detail or failure.status}\n"
+            f"Delivery status: {failure.status}\n"
+            f"{diagnostic}"
             f"Committed Task diff is stored at: {patch_label}\n\n"
             "Work incrementally in this latest-target-based workspace. Read the current contents of "
             "each affected file alongside its committed Task diff before editing. Preserve the latest "

@@ -4628,6 +4628,25 @@ def test_multi_project_delivery_probe_runs_independent_real_path_commands(
     )
 
 
+def test_multi_project_delivery_probe_retains_failure_header(tmp_path, monkeypatch):
+    demo = tmp_path / "live_qwen_demo.py"
+    demo.touch()
+    monkeypatch.setattr(live, "LIVE_CONCURRENT_CONFLICT_DEMO", demo)
+
+    def failed_run(command, **_kwargs):
+        stderr = "[FAIL] Recovery launch failed\n" + "log output\n" * 700 + "last event"
+        return subprocess.CompletedProcess(command, 1, "", stderr)
+
+    monkeypatch.setattr(live.subprocess, "run", failed_run)
+    with pytest.raises(RuntimeError) as error:
+        live.multi_project_multi_task_delivery_probe(
+            settings(tmp_path), tmp_path, "multi-project-probe", project_count=2
+        )
+
+    assert "[FAIL] Recovery launch failed" in str(error.value)
+    assert "last event" in str(error.value)
+
+
 def test_batch_gates_forward_live_probe_selector_arguments():
     root = Path(__file__).resolve().parents[1]
     for name in ("qwen_live_reliability_24h.bat", "qwen_live_reliability_0_5h.bat"):

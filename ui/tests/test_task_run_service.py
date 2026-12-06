@@ -1231,6 +1231,9 @@ def test_real_merge_failure_runs_incremental_recovery_and_retries_latest_source(
     assert "Committed Task snapshot SHA" in launches[-1][1]
     assert "Latest target HEAD" in launches[-1][1]
     assert "app.txt" in launches[-1][1]
+    assert "Delivery status: conflict" in launches[-1][1]
+    assert "The Runner owns staging, commits, and delivery" in launches[-1][1]
+    assert "and then commit the result" not in launches[-1][1]
 
     (recovery_root / "app.txt").write_text("integrated task + target\n", encoding="utf-8")
     closed = service.reconcile(repo, created["task_id"])

@@ -5197,10 +5197,13 @@ def multi_project_multi_task_delivery_probe(
             timeout=settings.run_timeout,
         )
         if completed.returncode != 0:
+            stderr = completed.stderr
+            if len(stderr) > 6000:
+                stderr = f"{stderr.splitlines()[0]}\n...\n{stderr[-6000:]}"
             raise RuntimeError(
                 f"multi-project live conflict Project {index} failed "
                 f"({completed.returncode}):\n"
-                f"{completed.stdout[-6000:]}\n{completed.stderr[-6000:]}"
+                f"{completed.stdout[-6000:]}\n{stderr}"
             )
         try:
             payload = json.loads(completed.stdout)
