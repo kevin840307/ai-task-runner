@@ -470,6 +470,17 @@ def test_supervisor_reclaims_stale_project_work_dir_lock(tmp_path, monkeypatch):
     assert not lock.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process handles")
+def test_windows_lock_owner_probe_checks_live_and_exited_processes():
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert supervisor_module._owner_pid_alive(worker.pid)
+    finally:
+        worker.terminate()
+        worker.wait(timeout=10)
+    assert not supervisor_module._owner_pid_alive(worker.pid)
+
+
 def test_windows_orphan_taskkill_has_timeout_and_timeout_is_fail_safe(monkeypatch):
     calls = []
 

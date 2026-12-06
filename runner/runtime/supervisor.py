@@ -302,19 +302,7 @@ def _owner_pid_alive(pid: int) -> bool:
     if pid == os.getpid():
         return True
     if os.name == "nt":
-        try:
-            result = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                check=False,
-                timeout=3,
-            )
-            output = result.stdout.strip().lower()
-            return bool(output and "no tasks are running" not in output and str(pid) in output)
-        except (OSError, subprocess.SubprocessError):
-            return True
+        return _windows_owner_pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -322,6 +310,34 @@ def _owner_pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _windows_owner_pid_alive(pid: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    synchronize = 0x00100000
+    error_invalid_parameter = 87
+    wait_object_0 = 0
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    open_process.restype = wintypes.HANDLE
+    wait = kernel32.WaitForSingleObject
+    wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    wait.restype = wintypes.DWORD
+    close = kernel32.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    handle = open_process(synchronize, False, pid)
+    if not handle:
+        # Denied or indeterminate means the lock may still have a live owner.
+        return ctypes.get_last_error() != error_invalid_parameter
+    try:
+        return wait(handle, 0) != wait_object_0
+    finally:
+        close(handle)
 
 
 def _release_run_lock(path: Path, token: str) -> None:
