@@ -7,6 +7,7 @@ from typing import NoReturn, Protocol
 
 from ..config.defaults import DEFAULT_AGENT_TIMEOUT
 from ..errors import RunnerError, diagnostic_detail
+from ..runtime.events import session_fresh
 from .backend import (
     BackendError,
     BackendMode,
@@ -288,6 +289,7 @@ class AIClient:
             previous_session=call_session_id,
         )
         if expired_session:
+            session_fresh(expired_session)
             raise AIError(
                 f"session {expired_session} is unavailable; "
                 "a new session will continue from runner state"

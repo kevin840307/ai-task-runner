@@ -1747,6 +1747,14 @@ def session_expiry_recovery_preflight() -> None:
         ]
         if not reset_indexes:
             raise RuntimeError("expired-session recovery did not record reset_session evidence")
+        if not any(
+            index > reset_indexes[-1]
+            and event.get("type") == "runner.session"
+            and event.get("action") == "fresh"
+            and event.get("previous_session") == "old-session"
+            for index, event in enumerate(events)
+        ):
+            raise RuntimeError("expired-session recovery did not identify the previous session")
         fresh_seen = any(
             index > reset_indexes[-1]
             and event.get("type") == "model.prompt"
