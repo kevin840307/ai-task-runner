@@ -117,6 +117,12 @@ def test_recovery_file_validator_rejects_dropping_a_delivered_task(tmp_path: Pat
     assert failed.returncode == 1
     assert "BASE, TASK_A, TASK_B" in failed.stdout
     assert "Actual entries: BASE, TASK_B" in failed.stdout
+    assert "Write this complete line to shared.txt: enabled_tasks=BASE,TASK_A,TASK_B" in failed.stdout
+
+    shared.write_text("BASE, TASK_A, TASK_B\n", encoding="utf-8")
+    malformed = subprocess.run(command, capture_output=True, text=True)
+    assert malformed.returncode == 1
+    assert "Write this complete line to shared.txt: enabled_tasks=BASE,TASK_A,TASK_B" in malformed.stdout
 
     shared.write_text("enabled_tasks=TASK_A,BASE,TASK_B\n", encoding="utf-8")
     passed = subprocess.run(command, capture_output=True, text=True)

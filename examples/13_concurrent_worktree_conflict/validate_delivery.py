@@ -13,12 +13,15 @@ if str(ROOT) not in sys.path:
 from docs.validator_templates.validator_interface import ValidatorReport
 
 
+TASK_LIST_PREFIX = "enabled_tasks="
+
+
 def enabled_tasks(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8").strip()
-    prefix = "enabled_tasks="
-    if not text.startswith(prefix) or "\n" in text:
+    if not text.startswith(TASK_LIST_PREFIX) or "\n" in text:
         raise ValueError(f"Expected one enabled_tasks line, got {text!r}")
-    values = [item.strip() for item in text[len(prefix):].split(",") if item.strip()]
+    task_list = text.removeprefix(TASK_LIST_PREFIX)
+    values = [item.strip() for item in task_list.split(",") if item.strip()]
     if not values or len(values) != len(set(values)):
         raise ValueError(f"Expected unique task entries, got {values!r}")
     return values
@@ -32,17 +35,18 @@ def main() -> int:
     args = parser.parse_args()
     report = ValidatorReport(args.project_root)
     expected = sorted(set(args.expected))
+    fix = f"Write this complete line to shared.txt: {TASK_LIST_PREFIX}{','.join(expected)}"
     try:
         actual = sorted(enabled_tasks(args.project_root / "shared.txt"))
     except (OSError, ValueError) as exc:
-        report.error("task_list", str(exc), fix=f"Write these entries in shared.txt: {', '.join(expected)}")
+        report.error("task_list", str(exc), fix=fix)
     else:
         if actual != expected:
             report.error(
                 "task_list",
                 f"shared.txt must contain exactly these entries: {', '.join(expected)}",
                 details=[f"Actual entries: {', '.join(actual)}"],
-                fix="Preserve the target entries and add the incoming task entry.",
+                fix=fix,
             )
     return report.finish()
 
