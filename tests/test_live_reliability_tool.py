@@ -2836,6 +2836,7 @@ def test_api_recovery_fixture_has_deterministic_outage_handshake(tmp_path: Path)
     assert loaded[0]["session_policy"] == "main"
     assert loaded[0]["profile"] == "review"
     assert loaded[0]["readonly_safety"] == "restore"
+    assert loaded[0]["routes"]["fail"] == "arm"
     assert loaded[2]["session_policy"] == "main"
     assert loaded[2]["profile"] == "execute"
     assert armed == project / ".ai-task-runner" / "api-outage-armed"

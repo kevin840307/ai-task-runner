@@ -4462,6 +4462,9 @@ API_RECOVERY_WORKFLOW = '''stages:
     readonly_safety: restore
     prompt: api_warmup.md
     session_policy: main
+    # The review profile constrains tools. A returned verdict proves the session.
+    routes:
+      fail: arm
 
   arm:
     type: command
