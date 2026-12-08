@@ -2834,7 +2834,10 @@ def test_api_recovery_fixture_has_deterministic_outage_handshake(tmp_path: Path)
         "validate_file",
     ]
     assert loaded[0]["session_policy"] == "main"
+    assert loaded[0]["profile"] == "review"
+    assert loaded[0]["readonly_safety"] == "restore"
     assert loaded[2]["session_policy"] == "main"
+    assert loaded[2]["profile"] == "execute"
     assert armed == project / ".ai-task-runner" / "api-outage-armed"
     assert active == project / ".ai-task-runner" / "api-outage-active"
     assert not armed.exists()

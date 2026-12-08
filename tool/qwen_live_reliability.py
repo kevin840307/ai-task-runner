@@ -4438,8 +4438,14 @@ while not active.is_file():
     time.sleep(0.05)
 '''
 
-API_RECOVERY_WARMUP_PROMPT = """Establish the Runner session for the API recovery probe.
-Do not modify files. Return exactly WARMUP_READY.
+API_RECOVERY_GOAL = (
+    "During warmup, confirm the session is ready without writing files. "
+    "The Runner arms the outage before execute. Only execute implements the file requirement.\n\n"
+    + PROMPT
+)
+
+API_RECOVERY_WARMUP_PROMPT = """This is the warmup check. Receiving this prompt is sufficient evidence that the session is ready.
+Return a Review PASS confirming readiness. Do not inspect or modify files.
 """
 
 API_RECOVERY_EXECUTE_PROMPT = f"""The API outage gate has already been armed.
@@ -4452,7 +4458,8 @@ Modify health.txt only and return immediately after the file is correct.
 API_RECOVERY_WORKFLOW = '''stages:
   warmup:
     type: base
-    profile: generic
+    profile: review
+    readonly_safety: restore
     prompt: api_warmup.md
     session_policy: main
 
@@ -4665,7 +4672,7 @@ def api_recovery_probe(
         # retry/backoff/recovery, not the backend client's internal retry loop.
         qwen_test_endpoint(settings.sandbox, proxy.port, max_retries=0),
     ):
-        project = create_project(root, name, validator=API_RECOVERY_VALIDATOR)
+        project = create_project(root, name, prompt=API_RECOVERY_GOAL, validator=API_RECOVERY_VALIDATOR)
         workflow, outage_marker, outage_active_marker = _prepare_api_recovery_fixture(project)
         log = console_log(project, "console.jsonl")
         log.parent.mkdir(parents=True, exist_ok=True)
