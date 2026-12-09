@@ -822,28 +822,22 @@ def _qwen_daemon_snapshot(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         return commands, resources
 
 
-def _qwen_model_ids_from_context(context: dict[str, Any]) -> list[str]:
+def _qwen_context_option(context: dict[str, Any], option_id: str) -> dict[str, Any]:
     state = context.get("state")
-    if not isinstance(state, dict):
-        return []
-    options = state.get("configOptions")
+    options = state.get("configOptions") if isinstance(state, dict) else None
     if not isinstance(options, list):
-        return []
-    model = next(
+        return {}
+    return next(
         (
-            item
-            for item in options
-            if isinstance(item, dict)
-            and (
-                str(item.get("category") or "") == "model"
-                or str(item.get("id") or "") == "model"
-            )
+            item for item in options if isinstance(item, dict)
+            and (item.get("id") == option_id or item.get("category") == option_id)
         ),
-        None,
+        {},
     )
-    if not isinstance(model, dict):
-        return []
 
+
+def _qwen_model_ids_from_context(context: dict[str, Any]) -> list[str]:
+    model = _qwen_context_option(context, "model")
     values: set[str] = set()
     current = str(model.get("currentValue") or "").strip()
     if current:
@@ -955,7 +949,46 @@ _QWEN_REASONING_LABELS = {
 _QWEN_REASONING_ORDER = tuple(_QWEN_REASONING_LABELS)
 
 
+def _qwen_native_reasoning_options(root: Path, model: str) -> tuple[ReasoningOptionSpec, ...]:
+    with _qwen_daemon_session(root) as (base_url, session_id, features):
+        if "session_context" not in features:
+            raise BackendError("Qwen capability daemon is missing: session_context")
+        path = f"/session/{session_id}"
+        if model:
+            _qwen_http_json(
+                base_url,
+                path + "/model",
+                method="POST",
+                body={"modelId": model},
+            )
+        context = _qwen_http_json(base_url, path + "/context")
+        return _qwen_reasoning_from_context(context)
+
+
+def _qwen_reasoning_from_context(context: dict[str, Any]) -> tuple[ReasoningOptionSpec, ...]:
+    option = _qwen_context_option(context, "reasoning_effort")
+    choices = option.get("options")
+    if not isinstance(choices, list):
+        return ()
+    return tuple(
+        ReasoningOptionSpec(
+            id=value,
+            label=str(choice.get("name") or value),
+            native=value,
+            description=str(choice.get("description") or ""),
+            default=value == option.get("currentValue"),
+        )
+        for choice in choices if isinstance(choice, dict)
+        if (value := str(choice.get("value") or "").strip())
+    )
+
+
 def _qwen_reasoning_options(root: Path, model: str) -> tuple[ReasoningOptionSpec, ...]:
+    try:
+        return _qwen_native_reasoning_options(root, model)
+    except BackendError:
+        pass
+
     layers = [_read_qwen_settings(path) for path in _qwen_settings_paths(root)]
     providers = _qwen_replace_setting(layers, "modelProviders")
     selected = str(model or "").strip() or _qwen_selected_model(layers)
@@ -1008,7 +1041,11 @@ def _qwen_reasoning_options(root: Path, model: str) -> tuple[ReasoningOptionSpec
 
 class QwenBackend(BaseBackend):
     def configure_reasoning(self, reasoning: str) -> None:
-        super().configure_reasoning(reasoning)
+        if self.interaction_mode is None:
+            super().configure_reasoning(reasoning)
+        else:
+            # Apply the preference after selecting the model in the live session.
+            self.reasoning = str(reasoning or "").strip()
         self._reasoning_settings_path = None
 
     def process_environment(self) -> dict[str, str]:
@@ -1078,7 +1115,6 @@ class QwenBackend(BaseBackend):
             if item.id == self.interaction_mode
         )
         environment = dict(os.environ)
-        environment.update(self.process_environment())
         encoded_session = urllib.parse.quote(session_id, safe="")
         model = self.model_from_args(self.extra_args)
         required = _QWEN_PROJECT_CHAT_FEATURES
@@ -1141,7 +1177,19 @@ class QwenBackend(BaseBackend):
                     client_id=client_id,
                     timeout=30,
                 )
-            if self.reasoning:
+            reasoning_supported = bool(self.reasoning)
+            if self.reasoning and "session_context" in features:
+                context = _qwen_http_json(
+                    base_url,
+                    f"/session/{encoded_session}/context",
+                    client_id=client_id,
+                    timeout=30,
+                )
+                reasoning_supported = any(
+                    choice.id == self.reasoning
+                    for choice in _qwen_reasoning_from_context(context)
+                )
+            if reasoning_supported:
                 _qwen_http_json(
                     base_url,
                     f"/session/{encoded_session}/config-option",

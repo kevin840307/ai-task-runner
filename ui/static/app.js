@@ -285,22 +285,16 @@ function renderGlobalSettingsForm() {
     "Agent default",
     (row) => [row.id, String(row.id || "").toUpperCase(), false],
   );
-  const globalReasoningAgent = String(defaults.agent || state.defaultBackend || "");
-  const featureReasoningLevels = ["low", "medium", "high", "xhigh", "max"];
-  const globalReasoningRows = globalReasoningAgent === "qwen"
-    ? featureReasoningLevels.map((id) => (
-        catalog.reasoning.find((row) => String(row?.id || "") === id)
-        || { id, label: id }
-      ))
-    : catalog.reasoning;
+  const reasoning = $("globalDefaultReasoning");
+  const savedReasoning = String(defaults.reasoning || "");
   fillGlobalDefaultSelect(
-    $("globalDefaultReasoning"),
-    globalReasoningRows,
-    String(defaults.reasoning || ""),
+    reasoning,
+    catalog.reasoning,
+    catalog.reasoning.some((row) => row.id === savedReasoning) ? savedReasoning : "",
     "Model default",
     (row) => [row.id, String(row.label || row.id || ""), false],
-    { includeEmpty: globalReasoningAgent !== "qwen", preserveSelected: globalReasoningAgent === "qwen" },
   );
+  if (reasoning && !catalog.reasoning.length) reasoning.disabled = true;
   fillGlobalDefaultSelect(
     $("globalDefaultWorkflow"),
     state.globalDefaultWorkflows,

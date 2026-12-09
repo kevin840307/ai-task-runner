@@ -1617,16 +1617,18 @@ def test_qwen_sse_stream_pairs_cursor_with_event_epoch(monkeypatch):
     assert captured["closed"] is True
 
 
+@pytest.mark.parametrize("supports_reasoning", [False, True])
 def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     tmp_path: Path,
     monkeypatch,
+    supports_reasoning,
 ):
     from runner.agent import qwen as qwen_module
 
     session_id = QwenBackend.ensure_native_session(tmp_path, "")
     features = {
         *qwen_module._QWEN_PROJECT_CHAT_FEATURES,
-        "session_scope_override",
+        "session_context",
     }
     calls = []
 
@@ -1651,6 +1653,9 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
                 "sessionId": session_id,
                 "clientId": "client-1",
             }
+        if path.endswith("/context"):
+            options = [{"id": "reasoning_effort", "options": [{"value": "medium"}]}] if supports_reasoning else []
+            return {"state": {"configOptions": options}}
         if path.endswith("/prompt"):
             return {
                 "promptId": "prompt-1",
@@ -1733,6 +1738,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
         timeout=30,
     )
     backend.configure_interaction("read")
+    backend.configure_reasoning("medium")
     result = backend.ask("hello", session_id)
 
     assert result == BackendResult("daemon reply", session_id)
@@ -1748,6 +1754,13 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
         if row[0] == "http" and row[2].endswith("/model")
     )
     assert model[3]["body"] == {"modelId": "native-model"}
+    context = next(row for row in calls if row[0] == "http" and row[2].endswith("/context"))
+    configured = [row for row in calls if row[0] == "http" and row[2].endswith("/config-option")]
+    assert bool(configured) is supports_reasoning
+    if configured:
+        assert configured[0][3]["body"]["value"] == "medium"
+        assert calls.index(context) < calls.index(configured[0])
+    assert calls.index(model) < calls.index(context)
     stream = next(row for row in calls if row[0] == "stream")
     admission = next(row for row in calls if row[0] == "http" and row[2].endswith("/prompt"))
     assert calls.index(admission) < calls.index(stream)
@@ -2078,7 +2091,45 @@ def test_opencode_native_session_preserves_existing_id(monkeypatch, tmp_path):
     assert ensure_native_session("opencode", tmp_path, "ses_existing") == "ses_existing"
 
 
+@contextmanager
+def qwen_daemon_without_context(_project):
+    yield "http://127.0.0.1:4170", "session-id", set()
+
+
+@pytest.mark.parametrize("supports_reasoning", [False, True])
+def test_qwen_reasoning_catalog_uses_selected_native_model(tmp_path, monkeypatch, supports_reasoning):
+    from runner.agent import qwen as qwen_module
+
+    @contextmanager
+    def daemon(_project):
+        yield "http://127.0.0.1:4170", "session-id", {"session_context"}
+
+    requests = []
+    def request(_url, path, **options):
+        requests.append(path)
+        if path.endswith("/model"):
+            assert options["body"] == {"modelId": "model-a(openai)"}
+            return {}
+        reasoning = {
+            "id": "reasoning_effort",
+            "currentValue": "high",
+            "options": [{"value": "high", "name": "High effort"}],
+        }
+        return {"state": {"configOptions": [reasoning] if supports_reasoning else []}}
+
+    monkeypatch.setattr(qwen_module, "_qwen_daemon_session", daemon)
+    monkeypatch.setattr(qwen_module, "_qwen_http_json", request)
+    result = reasoning_options("qwen", tmp_path, "model-a(openai)")
+    assert requests == ["/session/session-id/model", "/session/session-id/context"]
+    assert [(row.id, row.label, row.default) for row in result] == (
+        [("high", "High effort", True)] if supports_reasoning else []
+    )
+
+
 def test_qwen_reasoning_options_keep_feature_reasoning_ladder_with_configured_model(tmp_path, monkeypatch):
+    from runner.agent import qwen as qwen_module
+
+    monkeypatch.setattr(qwen_module, "_qwen_daemon_session", qwen_daemon_without_context)
     qwen_home = tmp_path / "qwen-home"
     qwen_home.mkdir()
     (qwen_home / "settings.json").write_text(
@@ -2105,6 +2156,9 @@ def test_qwen_reasoning_options_keep_feature_reasoning_ladder_with_configured_mo
 
 
 def test_qwen_reasoning_options_fall_back_to_native_effort_ladder(tmp_path, monkeypatch):
+    from runner.agent import qwen as qwen_module
+
+    monkeypatch.setattr(qwen_module, "_qwen_daemon_session", qwen_daemon_without_context)
     qwen_home = tmp_path / "qwen-home"
     qwen_home.mkdir()
     monkeypatch.setenv("QWEN_HOME", str(qwen_home))

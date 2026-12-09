@@ -347,7 +347,7 @@ def test_stage_prompt_can_open_the_shared_prompt_editor():
     assert ".inline-prompt-edit" in styles
 
 
-def test_workflow_settings_uses_full_width_workflow_manager_and_prompt_master_detail():
+def test_workflow_and_prompt_libraries_keep_their_own_editor_entrypoints():
     app = (ROOT / "ui" / "static" / "app.js").read_text(encoding="utf-8")
     styles = (ROOT / "ui" / "static" / "css" / "workflow-studio.css").read_text(encoding="utf-8")
     i18n = (ROOT / "ui" / "static" / "js" / "i18n.js").read_text(encoding="utf-8")
@@ -356,10 +356,13 @@ def test_workflow_settings_uses_full_width_workflow_manager_and_prompt_master_de
     assert 'classList.toggle("prompt-manager-mode", !workflowManager)' in app
     assert 'studio-file-item-action' in app
     assert 't("studio.open_editor", "Open Editor")' in app
-    assert ".studio-designer-body.workflow-manager-mode" in styles
-    assert ".workflow-manager-mode .studio-workflow-main" in styles
-    assert "display: none" in styles.split(".workflow-manager-mode .studio-workflow-main", 1)[1].split("}", 1)[0]
+    assert ".studio-designer-body:is(.workflow-manager-mode, .prompt-manager-mode)" in styles
     assert ".workflow-manager-mode .studio-file-item" in styles
+    assert ".prompt-card-grid" in styles
+    assert 'grid.className = "prompt-card-grid"' in app
+    html = (ROOT / "ui" / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'id="promptEditorBackdrop"' in html
+    assert 'role="dialog" aria-modal="true" aria-labelledby="studioFileName"' in html
     assert '"studio.open_editor": "開啟 Editor"' in i18n
     assert '"studio.open_editor": "Open Editor"' in i18n
 
