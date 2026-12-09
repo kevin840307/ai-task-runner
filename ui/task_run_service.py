@@ -139,6 +139,11 @@ class TaskRunService:
 
         preferences = self._preferences(project)
         workflow = str(preferences.get("workflow") or "").strip() or "ralphy_ai_validate.yaml"
+        validators = preferences.get("validators") or {}
+        ai_prompts = preferences.get("ai_validator_prompts") or {}
+        workflow_path = workflow
+        if (validators and workflow not in validators) or (ai_prompts and workflow not in ai_prompts):
+            workflow_path = str(self._resolve_workflow(project, workflow))
         normalized_title = " ".join(goal.split())
         title = normalized_title if len(normalized_title) <= 160 else normalized_title[:157].rstrip() + "..."
         digest = hashlib.sha256(request.encode("utf-8")).hexdigest()
@@ -152,6 +157,8 @@ class TaskRunService:
                     "workflow": workflow,
                     "project": str(project),
                     "workspace": "auto",
+                    "validator": validators.get(workflow, validators.get(workflow_path, "")),
+                    "ai_validator_prompt_file": ai_prompts.get(workflow, ai_prompts.get(workflow_path, "")),
                 }],
             },
             request_id=f"goal-create-{digest}",

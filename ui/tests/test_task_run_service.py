@@ -521,6 +521,45 @@ def test_quick_goal_defaults_to_ralphy_and_fails_closed_for_invalid_inputs(tmp_p
     assert validator_tasks.list(repo)["tasks"] == before_validator
 
 
+def test_quick_goal_uses_saved_validation_inputs_for_selected_workflow(tmp_path: Path):
+    repo = _repo(tmp_path)
+    workflow = repo / "workflow.yaml"
+    validator = repo / "validator.py"
+    ai_prompt = repo / "review.md"
+    validator.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    ai_prompt.write_text("Check the delivered goal.\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Add validation resources")
+    tasks = TaskService(workflow_requirements=lambda *_: {
+        "exists": True, "requires_python_validator": True, "has_ai_validator": True,
+    })
+    launches = []
+    service = TaskRunService(
+        tasks,
+        execution_settings=lambda: {
+            "auto_workspace_policy": "always-main",
+            "allow_concurrent_main_tasks": False,
+        },
+        preferences=lambda _: {
+            "workflow": workflow.name,
+            "validators": {str(workflow): str(validator)},
+            "ai_validator_prompts": {str(workflow): str(ai_prompt)},
+        },
+        backend_default=lambda _: "qwen",
+        resolve_workflow=lambda _project, _selected: workflow,
+        launch=lambda *_args, **kwargs: launches.append(kwargs),
+        read_runtime=lambda _: {"running": True},
+        stop_runtime=lambda _: None,
+        resume_runtime=lambda _: None,
+        auto_watch=False,
+    )
+    started = service.start_goal(repo, "Verify quick goal validation", request_id="goal-validation")
+    assert started["goal_run_started"]
+    assert started["items"][0]["validator"] == str(validator)
+    assert started["items"][0]["ai_validator_prompt_file"] == str(ai_prompt)
+    assert len(launches) == 1
+
+
 @pytest.mark.parametrize(
     ("policy", "allow_concurrent", "expected"),
     [
