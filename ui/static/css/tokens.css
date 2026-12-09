@@ -142,6 +142,10 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
+:is(.designer-input, .designer-textarea, .designer-select):focus-visible {
+  outline-offset: -2px;
+}
+
 
 /* Stable first paint: mirror the feature prototype loading/reveal transition. */
 html.ui-booting body > .projects,

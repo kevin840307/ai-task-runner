@@ -46,19 +46,16 @@
 .studio-workflow-editor {
   height: 100%;
   min-height: 0;
+  position: relative;
   display: grid;
-  grid-template-rows: auto auto minmax(0,1fr);
-  gap: 12px;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 8px;
 }
-.studio-overview { margin: 0; grid-template-columns: 1fr; }
-.studio-overview .designer-workflow-summary-card { margin: 0; }
 .studio-visual-panel { min-height: 0; overflow: auto; }
 .studio-step-panel { min-height: 100%; }
 .studio-step-panel .designer-step-list { padding: 12px; }
 .studio-status { color: var(--muted); font-size: 12px; }
 .studio-status.error { color: var(--fail); }
-.studio-empty { height: 100%; display: grid; place-content: center; text-align: center; color: var(--muted); }
-.studio-empty h2 { margin-bottom: 6px; color: var(--text); }
 
 /* Workflow / Prompt source selector in YAML mode. */
 .studio-source-tabs {
@@ -326,7 +323,8 @@
   min-height: 0;
   overflow: auto;
   align-content: start;
-  padding-right: 2px;
+  padding: 4px;
+  scroll-padding: 4px;
 }
 .studio-workflow-main,
 .studio-workflow-editor,
@@ -349,19 +347,20 @@
 
 /* Prompt is a first-class editor in both Visual and YAML modes. */
 .studio-prompt-panel {
+  container-type: inline-size;
   min-width: 0;
   overflow: hidden;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--panel);
   box-shadow: var(--shadow-sm);
 }
-.studio-prompt-panel .studio-code-toolbar > div { display: inline-flex; align-items: center; gap: 8px; }
 .studio-prompt-editor-grid {
   height: 100%;
   min-height: 0;
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 36cqi, 320px);
   padding: 12px;
   gap: 12px;
 }
@@ -375,15 +374,34 @@
   overflow: auto;
 }
 .studio-prompt-param-panel {
-  height: 100%;
-  min-height: 0;
+  grid-template-rows: none;
+  align-content: start;
+  max-height: none;
   overflow: auto;
   padding: 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--panel-2);
 }
-.studio-prompt-param-panel .designer-param-list { align-content: start; }
+.studio-prompt-param-panel .designer-param-list {
+  overflow: visible;
+  padding: 4px;
+}
+.studio-prompt-param-panel .designer-param-chip {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+}
+@container (width < 760px) {
+  .studio-prompt-editor-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(280px, 1fr) auto;
+    overflow: auto;
+  }
+  .studio-prompt-param-panel { overflow: visible; }
+}
 .studio-prompt-param-panel .designer-template-diagnostics { margin-top: 10px; }
 
 /* Stage modal: Prompt content lives in Prompt Editor; Stage only selects references. */
@@ -428,13 +446,8 @@
   .modal-head { margin-bottom: 9px; }
   .add-stage-preview { margin-bottom: 9px; }
 }
-@media (max-width: 900px) {
-  .studio-prompt-editor-grid { grid-template-columns: minmax(0,1fr) 190px; }
-}
 @media (max-width: 620px) {
   .studio-workflow-sidebar { overflow: hidden; }
-  .studio-prompt-editor-grid { grid-template-columns: 1fr; grid-template-rows: minmax(360px,1fr) auto; overflow: auto; }
-  .studio-prompt-param-panel { max-height: 210px; }
   .add-stage-card,
   .workflow-create-card { width: 100%; max-height: 96dvh; }
 }
@@ -455,16 +468,9 @@
   scrollbar-gutter: stable;
 }
 
-/* The right editor surface must end on the same baseline as the workflow sidebar. */
-.studio-workflow-editor {
-  position: relative;
-  grid-template-rows: auto auto minmax(0, 1fr);
-}
-.studio-workflow-editor > .studio-overview { grid-row: 1; }
-.studio-workflow-editor > .validation-output { grid-row: 2; }
-.studio-workflow-editor > .studio-visual-panel,
-.studio-workflow-editor > .studio-yaml-panel,
-.studio-workflow-editor > .studio-prompt-panel { grid-row: 3; min-height: 0; height: 100%; }
+.studio-workflow-editor > .prompt-editor-header { grid-row: 1; }
+.studio-workflow-editor > .studio-prompt-panel { grid-row: 2; min-height: 0; height: 100%; }
+.studio-workflow-editor > .validation-output { grid-row: 3; }
 
 /* Stage selection follows static: click selects, double-click edits, floating FAB controls movement. */
 .visual-flow-card {
@@ -773,11 +779,6 @@
 .studio-search-input::-webkit-search-cancel-button { display: none; }
 .studio-search-clear { width: 24px; height: 24px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--muted, #667085); }
 .studio-search-clear:hover { background: rgba(15,23,42,.06); color: inherit; }
-.studio-asset-menu-wrap { position: relative; }
-.studio-asset-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 80; width: 150px; padding: 6px; border: 1px solid var(--line, #d8dee9); border-radius: 12px; background: var(--surface, var(--panel)); box-shadow: 0 16px 40px rgba(15,23,42,.14); }
-.studio-asset-menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; text-align: left; }
-.studio-asset-menu button:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 10%, transparent); }
-.studio-asset-menu button:disabled { opacity: .45; cursor: not-allowed; }
 
 /* Stage Editor guidance: keep field rows compact and put detail behind help marks. */
 .designer-label { display:inline-flex; align-items:center; gap:5px; }
@@ -855,7 +856,7 @@
   font-weight: 800;
 }
 .studio-save-action { min-width: 64px; font-weight: 850; }
-.studio-menu-danger { color: var(--fail) !important; }
+.studio-delete-action { color: var(--fail) !important; }
 
 .studio-scope-badge,
 .studio-list-scope {
@@ -954,7 +955,6 @@
 .studio-lock-banner{margin-bottom:8px;padding:8px 10px}
 .studio-designer-body{grid-template-columns:238px minmax(0,1fr);gap:10px}
 .studio-workflow-sidebar{padding:10px;border-radius:12px}
-.studio-workflow-editor{grid-template-rows:auto auto minmax(0,1fr);gap:8px}
 .studio-step-panel .designer-step-list{padding:8px}
 .studio-file-list{gap:5px}
 .studio-file-item{padding:8px 9px;border-radius:10px}
@@ -981,15 +981,10 @@
 @media(max-width:900px){.studio-designer-body{grid-template-columns:210px minmax(0,1fr)}}
 
 
-/* Workflow Settings ownership: Workflows are managed as a full-width asset list;
-   Prompts keep the master-detail layout because Prompt Editor lives on this page. */
-.studio-designer-body.workflow-manager-mode {
+.studio-designer-body:is(.workflow-manager-mode, .prompt-manager-mode) {
   grid-template-columns: minmax(0, 1fr);
 }
-.workflow-manager-mode .studio-workflow-main {
-  display: none;
-}
-.workflow-manager-mode .studio-workflow-sidebar {
+:is(.workflow-manager-mode, .prompt-manager-mode) .studio-workflow-sidebar {
   width: 100%;
   max-width: none;
   padding: 14px;
@@ -1029,7 +1024,110 @@
   font-weight: 800;
   white-space: nowrap;
 }
-.prompt-manager-mode .studio-file-item-action { display: none; }
+.prompt-manager-mode .studio-workflow-sidebar {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+.prompt-manager-mode .studio-search-wrap { width: min(420px, 100%); }
+.prompt-manager-mode .studio-file-list {
+  gap: 18px;
+  overflow-y: auto;
+}
+.prompt-manager-mode .studio-file-group {
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+.prompt-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+}
+.prompt-card-grid .studio-file-item {
+  min-height: 56px;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  background: var(--panel);
+}
+.prompt-card-grid .studio-file-item:hover {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+}
+
+#promptEditorBackdrop { padding: clamp(8px, 2vw, 24px); }
+.prompt-editor-dialog {
+  width: min(1500px, 100%);
+  height: 100%;
+  max-height: 100%;
+  padding: clamp(8px, 1.2vw, 16px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--panel);
+}
+.prompt-editor-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 4px 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.prompt-editor-title,
+.prompt-editor-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.prompt-editor-title h2 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+}
+.prompt-editor-title > span {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.prompt-editor-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.prompt-editor-actions button {
+  min-height: 30px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+.prompt-editor-actions #validateStudioButton {
+  position: relative;
+  padding-inline-start: 24px;
+}
+#validateStudioButton::before {
+  content: "";
+  position: absolute;
+  top: calc(50% - 5.5px);
+  inset-inline-start: 8px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+#validateStudioButton[aria-busy="true"]::before {
+  opacity: 1;
+  transition: opacity 100ms ease 180ms;
+}
+#validateStudioButton[aria-busy="true"],
+#validateStudioButton[aria-busy="true"] ~ #closePromptEditorButton {
+  opacity: 1;
+}
+.prompt-editor-header .studio-status { grid-column: 1 / -1; }
+#closePromptEditorButton {
+  position: relative;
+  z-index: 182;
+}
+
+@media (max-width: 960px) {
+  .prompt-editor-header { grid-template-columns: minmax(0, 1fr); }
+  .prompt-editor-actions { justify-content: flex-start; }
+}
 
 @media (max-width: 1180px) {
   .workflow-manager-mode .studio-file-item {

@@ -1625,13 +1625,25 @@ def test_runtime_poll_race_does_not_apply_stale_project_response() -> None:
             page.click("#tasksCurrentRuntimeButton")
             page.wait_for_function("document.querySelector('#chatNav')?.classList.contains('active')")
             page.wait_for_function("window.__staleRuntimeStarted === true", timeout=5000)
-            page.locator("#projectList .project-root").filter(has_text="Second Project").click()
+            page.evaluate("""() => {
+                const list = document.querySelector('#projectList');
+                window.projectListChanges = 0;
+                new MutationObserver((records) => {
+                    window.projectListChanges += records.length;
+                }).observe(list, { childList: true });
+            }""")
+            second_button = page.locator("#projectList .project-root").filter(has_text="Second Project")
+            second_button.focus()
+            second_button.press("Enter")
             page.wait_for_function(
                 "document.querySelector('#projectName')?.textContent === 'Second Project'"
             )
             page.wait_for_timeout(850)
 
             assert page.locator("#projectName").inner_text() == "Second Project"
+            assert page.locator("#projectList .project-row.active .project-root").inner_text() == second_button.inner_text()
+            assert second_button.evaluate("(button) => document.activeElement === button")
+            assert page.evaluate("window.projectListChanges") == 0
             assert "STALE_A_RESPONSE" not in page.locator("#currentTask").inner_text()
             assert "Needs Attention" not in page.locator("#statusBadge").inner_text()
             assert not errors
@@ -3454,7 +3466,7 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             assert workflow_row.locator("small.hidden-state").count() == 0
             assert page.locator("#workflowSelect option", has_text="e2e_crud.workflow.yaml").count() == 1
 
-            # Prompt assets keep the inline master-detail editor.
+            # Prompt cards open the shared modal editor.
             page.click("#promptNav")
             page.wait_for_function("document.querySelector('#promptNav')?.classList.contains('active')")
             page.wait_for_function("document.querySelector('.studio-designer-body')?.classList.contains('prompt-manager-mode')")
@@ -3470,6 +3482,8 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.wait_for_function("document.querySelector('#studioFileName')?.textContent === 'used_prompt.md'")
             assert page.locator("#studioPromptUsedBy .prompt-used-by-chip", has_text="uses_prompt.workflow.yaml · review").count() == 1
 
+            page.click("#closePromptEditorButton")
+            page.locator("#promptEditorBackdrop").wait_for(state="hidden")
             # Project rows are a Tasks/Chat navigation affordance from both asset pages.
             # Regression: Prompts used to leave the UI on the Prompt manager because
             # Project selection always returns to the Project Chat, not the Tasks/Runner surface.
@@ -4271,7 +4285,7 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             _boot_main_ui(page)
             page.click("#promptNav")
             page.wait_for_function("document.querySelector('#workflowView') && !document.querySelector('#workflowView').hidden && document.querySelector('#promptNav')?.classList.contains('active')")
-            page.get_by_text("e2e_prompt.md").click()
+            page.get_by_text("e2e_prompt.md", exact=True).click()
             page.get_by_text("Restore unsaved Prompt draft?").wait_for(state="visible")
             page.get_by_role("button", name="Restore Draft").click()
             page.wait_for_function(
@@ -4284,7 +4298,13 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.click("#saveStudioButton")
             page.wait_for_function("document.querySelector('#saveStudioButton')?.disabled")
             page.click("#validateStudioButton")
-            page.wait_for_timeout(120)
+            page.click("#closePromptEditorButton")
+            page.locator("#promptEditorBackdrop").wait_for(state="hidden")
+            page.locator("#studioFileList").get_by_text("e2e_prompt.md", exact=True).click()
+            page.wait_for_function(
+                "document.querySelector('#studioPromptTextarea')?.value.includes('Return concise evidence.')"
+            )
+            page.click("#closePromptEditorButton")
 
             page.click("#workflowNav")
             workflow_row = page.locator("#studioFileList .studio-file-item").filter(
@@ -7031,6 +7051,11 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
         root = Path(td)
         state = _write_fixture_repo(root)
         created = state.studio_prompt_create("coverage_prompt", "global", None)
+        state.studio_prompt_create("coverage_project", "project", root)
+        for index in range(48):
+            (root / "runner" / "assets" / "prompts" / "common" / f"coverage_grid_{index}.md").write_text(
+                "{{ goal }}\n", encoding="utf-8"
+            )
         opened = state.studio_read(created["item"]["id"], None)
         state.studio_save(
             created["item"]["id"],
@@ -7041,11 +7066,16 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
         import_source = root / "coverage-import.md"
         import_source.write_text("Imported coverage prompt {{ goal }}\n", encoding="utf-8")
         base_bridge = _bridge_for(state)
+        long_key = "long_prompt_parameter_name_" * 4 + "value"
 
         def bridge(method: str, url: str, body_json: str):
             parsed = urlparse(url)
             body = json.loads(body_json or "{}")
             query = parse_qs(parsed.query)
+            if method == "GET" and parsed.path == "/api/studio/prompt-tags":
+                return {"status": 200, "data": {"tags": [
+                    {"key": "goal"}, {"key": "stage"}, {"key": long_key},
+                ]}}
             if method == "GET" and parsed.path == "/api/studio/export":
                 project_value = query.get("project", [""])[0]
                 project = Path(project_value) if project_value else None
@@ -7142,11 +7172,109 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
                 has_text="coverage_prompt.md"
             )
             assert row.count() == 1
+            page.wait_for_function("!document.querySelector('#workflowView').hasAttribute('aria-busy')")
+            assert page.locator("#studioStatus").get_attribute("title") in (None, "")
+            global_prompts = page.get_by_role("region", name="Global", exact=True)
+            project_prompts = page.get_by_role("region", name="Project", exact=True)
+            global_cards = global_prompts.locator(".prompt-card-grid .studio-file-item")
+            assert global_cards.nth(0).bounding_box()["y"] == pytest.approx(global_cards.nth(1).bounding_box()["y"], abs=1)
+            assert project_prompts.get_by_role("button", name="coverage_project.md").is_visible()
+            assert page.locator("#promptEditorBackdrop").is_hidden()
+            search = page.locator("#studioSearchInput")
+            search.fill("coverage_")
+            row.scroll_into_view_if_needed()
+            grid_scroll = page.locator("#studioFileList").evaluate("(list) => list.scrollTop")
+            assert grid_scroll > 0
             row.click()
+            dialog = page.get_by_role("dialog", name="coverage_prompt.md")
+            dialog.wait_for()
+            dialog.evaluate("async (dialog) => { await Promise.allSettled(dialog.getAnimations().map((animation) => animation.finished)); }")
+            assert dialog.bounding_box()["width"] > 1200
+            dialog.locator("#studioStatus").wait_for(state="hidden")
+            header_layout = dialog.locator(".prompt-editor-header").evaluate("""(header) => {
+                const center = (node) => {
+                    const rect = node.getBoundingClientRect();
+                    return rect.top + rect.height / 2;
+                };
+                return {
+                    title: center(header.querySelector('h2')),
+                    buttons: [...header.querySelectorAll('.prompt-editor-actions button:not([hidden])')].map(center),
+                    height: header.getBoundingClientRect().height,
+                };
+            }""")
+            assert header_layout["height"] <= 50
+            assert header_layout["buttons"] == pytest.approx([header_layout["title"]] * 8, abs=1)
+            assert page.locator(".workspace").evaluate("(workspace) => workspace.inert")
             page.wait_for_function(
                 "document.querySelector('#studioFileName')?.textContent === 'coverage_prompt.md'"
             )
+            active_prompt = page.locator("#studioFileList .studio-file-item.active")
+            assert active_prompt.evaluate("""(row) => {
+                row.scrollIntoView({block: 'nearest'});
+                const list = row.closest('#studioFileList');
+                const item = row.getBoundingClientRect();
+                const bounds = list.getBoundingClientRect();
+                const style = getComputedStyle(list);
+                return item.left - bounds.left >= 4 && bounds.bottom - item.bottom >= 4
+                    && parseFloat(style.scrollPaddingBottom) >= 4;
+            }""")
 
+            prompt_editor = page.locator("#studioPromptTextarea")
+            param_panel = page.locator(".studio-prompt-param-panel")
+            short_params = page.locator("#studioPromptParamList .designer-param-chip")
+            long_param = page.locator(f'#studioPromptParamList [data-param="{long_key}"]')
+            long_param.wait_for()
+            wide_panel = param_panel.bounding_box()
+            wide_editor = prompt_editor.bounding_box()
+            assert 280 <= wide_panel["width"] <= 320
+            assert wide_panel["x"] >= wide_editor["x"] + wide_editor["width"]
+            assert short_params.evaluate_all(
+                "(chips) => chips[0].getBoundingClientRect().top === chips[1].getBoundingClientRect().top"
+            )
+            assert long_param.evaluate("""(chip) => {
+                const text = document.createRange();
+                text.selectNodeContents(chip);
+                const list = chip.parentElement;
+                return text.getClientRects().length > 1 && list.scrollWidth === list.clientWidth;
+            }""")
+
+            for action_id in ("renameStudioButton", "duplicateStudioButton", "exportStudioButton", "deleteStudioButton"):
+                assert dialog.locator(f"#{action_id}").is_visible()
+
+            page.set_viewport_size({"width": 430, "height": 740})
+            assert dialog.locator(".prompt-editor-actions").evaluate("""(toolbar) => {
+                const controls = [...toolbar.querySelectorAll('button:not([hidden])')];
+                const bounds = toolbar.getBoundingClientRect();
+                const boxes = controls.map((button) => button.getBoundingClientRect());
+                return boxes.at(-1).top > boxes[0].top
+                    && boxes.every((box) => box.left >= bounds.left - 1 && box.right <= bounds.right + 1);
+            }""")
+            narrow_panel = param_panel.bounding_box()
+            narrow_editor = prompt_editor.bounding_box()
+            assert narrow_panel["x"] == pytest.approx(narrow_editor["x"])
+            assert narrow_panel["width"] == pytest.approx(narrow_editor["width"])
+            assert narrow_panel["y"] >= narrow_editor["y"] + narrow_editor["height"]
+            original_prompt = prompt_editor.input_value()
+            prompt_editor.evaluate("(field) => field.setSelectionRange(0, 0)")
+            long_param.click()
+            assert prompt_editor.input_value() == "{{" + long_key + "}}" + original_prompt
+
+            page.set_viewport_size({"width": 1366, "height": 860})
+            grid_scroll = page.locator("#studioFileList").evaluate("(list) => list.scrollTop")
+            page.keyboard.press("Escape")
+            page.get_by_text("Discard unsaved Prompt changes?", exact=True).wait_for()
+            page.click("[data-dialog-cancel]")
+            assert page.locator("#promptEditorBackdrop").is_visible()
+            assert prompt_editor.input_value() == "{{" + long_key + "}}" + original_prompt
+            page.click("#closePromptEditorButton")
+            page.click("[data-dialog-ok]")
+            page.locator("#promptEditorBackdrop").wait_for(state="hidden")
+            assert search.input_value() == "coverage_"
+            assert row.evaluate("(card) => card === document.activeElement")
+            assert page.locator("#studioFileList").evaluate("(list) => list.scrollTop") == grid_scroll
+            page.click("#studioSearchClear")
+            row.click()
+            page.wait_for_function("!document.querySelector('#studioPromptTextarea').readOnly")
             page.fill("#studioPromptTextarea", "Unsaved local draft")
             page.click("#reloadStudioButton")
             page.wait_for_function("document.querySelector('.ui-dialog-title')?.textContent.includes('Discard')")
@@ -7155,8 +7283,34 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
                 "() => document.querySelector('#studioPromptTextarea')?.value.includes('Original coverage prompt')"
             )
 
-            page.click("#validateStudioButton")
+            page.evaluate("""() => {
+                const fetch = window.fetch;
+                window.fetch = async (url, options) => {
+                    if (new URL(url, location.href).pathname === '/api/studio/validate') {
+                        await new Promise((resolve) => { window.finishPromptValidation = resolve; });
+                    }
+                    return fetch(url, options);
+                };
+            }""")
+            geometry = """(dialog) => [
+                '#validateStudioButton', '.prompt-editor-header', '#studioPromptTextarea'
+            ].map((selector) => {
+                const rect = dialog.querySelector(selector).getBoundingClientRect();
+                return [rect.x, rect.y, rect.width, rect.height];
+            })"""
+            before_validation = dialog.evaluate(geometry)
+            validate = page.locator("#validateStudioButton")
+            validate.click()
+            page.wait_for_function("typeof window.finishPromptValidation === 'function'")
+            assert validate.get_attribute("aria-busy") == "true"
+            assert validate.is_disabled()
+            assert dialog.evaluate(geometry) == before_validation
+            page.evaluate("window.finishPromptValidation()")
             page.wait_for_function("document.querySelector('#validationOutput')?.hidden === false")
+            after_validation = dialog.evaluate(geometry)
+            assert after_validation[:2] == before_validation[:2]
+            assert after_validation[2][:3] == before_validation[2][:3]
+            assert page.locator("#validationOutput").bounding_box()["y"] > after_validation[2][1]
             page.click("#validationDetailsButton")
             assert page.locator("#validationDetailsBackdrop").is_visible()
             assert "Second validation line" in page.locator("#validationDetailsContent").inner_text()
@@ -7170,8 +7324,6 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
             page.click("#validationDetailsClose")
             assert page.locator("#validationDetailsBackdrop").is_hidden()
 
-            page.click("#studioAssetMenuButton")
-            assert page.locator("#studioAssetMenu").is_visible()
             page.click("#renameStudioButton")
             page.fill(".ui-dialog-input", "coverage_renamed.md")
             page.click("[data-dialog-ok]")
@@ -7179,16 +7331,13 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
                 "document.querySelector('#studioFileName')?.textContent === 'coverage_renamed.md'"
             )
 
-            page.click("#studioAssetMenuButton")
             page.click("#duplicateStudioButton")
             assert page.locator("#duplicateAssetBackdrop").is_visible()
             page.click("#duplicateAssetClose")
             assert page.locator("#duplicateAssetBackdrop").is_hidden()
-            page.click("#studioAssetMenuButton")
             page.click("#duplicateStudioButton")
             page.click("#duplicateAssetCancel")
             assert page.locator("#duplicateAssetBackdrop").is_hidden()
-            page.click("#studioAssetMenuButton")
             page.click("#duplicateStudioButton")
             page.fill("#duplicateAssetName", "coverage_copy.md")
             page.click("#duplicateAssetConfirm")
@@ -7196,11 +7345,12 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
                 "document.querySelector('#studioFileName')?.textContent === 'coverage_copy.md'"
             )
 
-            page.click("#studioAssetMenuButton")
             with page.expect_download() as download_info:
                 page.click("#exportStudioButton")
             download = download_info.value
             assert download.suggested_filename == "coverage_copy.md"
+            page.click("#closePromptEditorButton")
+            page.locator("#promptEditorBackdrop").wait_for(state="hidden")
 
             page.click("#importAssetButton")
             assert page.locator("#importAssetBackdrop").is_visible()
@@ -7221,6 +7371,8 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
             page.wait_for_function(
                 "document.querySelector('#studioFileName')?.textContent === 'coverage_imported.md'"
             )
+            page.click("#closePromptEditorButton")
+            page.locator("#promptEditorBackdrop").wait_for(state="hidden")
 
             page.click("#importAssetButton")
             page.fill("#importAssetName", "explode.md")
@@ -7266,7 +7418,6 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
                 "document.querySelector('#studioFileName')?.textContent === 'coverage_created.md'"
             )
 
-            page.click("#studioAssetMenuButton")
             page.click("#deleteStudioButton")
             page.wait_for_function("document.querySelector('.ui-dialog-title')?.textContent.includes('Delete Prompt')")
             page.click("[data-dialog-ok]")

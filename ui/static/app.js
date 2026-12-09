@@ -700,8 +700,8 @@ function projectRuntimeStatus(project) { return project.exists === false ? "miss
 function projectRowSignature(project) {
   return JSON.stringify([
     project.path, project.name, project.exists !== false, projectRuntimeStatus(project), project.runtime_stage || "",
-    project.runtime_completed_count || 0, project.runtime_total || 0, sameProjectPath(state.project?.path, project.path),
-    sameProjectPath(state.removingProjectPath, project.path), !!state.projectSwitching, state.projectSwitching && sameProjectPath(state.project?.path, project.path),
+    project.runtime_completed_count || 0, project.runtime_total || 0,
+    sameProjectPath(state.removingProjectPath, project.path),
   ]);
 }
 function syncProjectListLoadingState(root) {
@@ -712,13 +712,11 @@ function syncProjectListLoadingState(root) {
 function createProjectRow(project) {
   const runtimeStatus = projectRuntimeStatus(project);
   const removing = sameProjectPath(state.removingProjectPath, project.path);
-  const opening = state.projectSwitching && sameProjectPath(state.project?.path, project.path);
   const row = document.createElement("div"); row.className = `project-tree project-row runtime-${runtimeStatus}`;
   row.dataset.projectPath = project.path;
   row.dataset.projectKey = projectPathKey(project.path);
   row.dataset.renderSignature = projectRowSignature(project);
-  if (removing || opening) row.classList.add("project-busy");
-  if (sameProjectPath(state.project?.path, project.path)) row.classList.add("active");
+  if (removing) row.classList.add("project-busy");
   if (project.exists === false) row.classList.add("missing");
   const button = document.createElement("button"); button.className = "project-root"; button.type = "button";
   const mark = document.createElement("span"); mark.className = `project-mark runtime-${runtimeStatus}`; mark.title = runtimeStatus === "running" ? "Running" : runtimeStatus.charAt(0).toUpperCase() + runtimeStatus.slice(1);
@@ -726,10 +724,10 @@ function createProjectRow(project) {
   const nameLine = document.createElement("span"); nameLine.className = "project-name-line";
   const name = document.createElement("strong"); name.textContent = project.name;
   nameLine.appendChild(name);
-  if (removing || opening) { const status = document.createElement("span"); status.className = "project-runtime-label runtime-busy"; status.textContent = removing ? "REMOVING" : "OPENING"; nameLine.appendChild(status); }
+  if (removing) { const status = document.createElement("span"); status.className = "project-runtime-label runtime-busy"; status.textContent = "REMOVING"; nameLine.appendChild(status); }
   else if (PROJECT_RUNTIME_LABELS[runtimeStatus]) { const status = document.createElement("span"); status.className = `project-runtime-label runtime-${runtimeStatus}`; status.textContent = PROJECT_RUNTIME_LABELS[runtimeStatus]; nameLine.appendChild(status); }
   const path = document.createElement("small");
-  if (removing || opening) { path.textContent = removing ? "Removing from UI…" : "Loading project…"; path.className = "project-runtime-detail"; path.title = project.path; }
+  if (removing) { path.textContent = "Removing from UI…"; path.className = "project-runtime-detail"; path.title = project.path; }
   else if (runtimeStatus === "running") {
     const stage = String(project.runtime_stage || "").trim() || "Working";
     const progress = project.runtime_total ? `${project.runtime_completed_count || 0}/${project.runtime_total}` : "";
@@ -740,15 +738,17 @@ function createProjectRow(project) {
     path.textContent = project.exists === false ? t("project.missing", "Missing") : "Ready";
     path.title = project.path;
   }
-  copy.append(nameLine, path); button.append(mark, copy); button.disabled = removing || state.projectSwitching; button.onclick = () => project.exists === false ? null : selectProject(project);
+  copy.append(nameLine, path); button.append(mark, copy); button.disabled = removing; button.onclick = () => project.exists === false ? null : selectProject(project);
 
-  const menuButton = document.createElement("button"); menuButton.className = "project-menu-button"; menuButton.type = "button"; menuButton.title = t("project.actions", "Project actions"); menuButton.setAttribute("aria-label", `${t("project.actions", "Project actions")} · ${project.name}`); menuButton.innerHTML = "<span aria-hidden=\"true\"></span>"; menuButton.disabled = removing || state.projectSwitching;
+  const menuButton = document.createElement("button"); menuButton.className = "project-menu-button"; menuButton.type = "button"; menuButton.title = t("project.actions", "Project actions"); menuButton.setAttribute("aria-label", `${t("project.actions", "Project actions")} · ${project.name}`); menuButton.innerHTML = "<span aria-hidden=\"true\"></span>"; menuButton.disabled = removing;
   const menu = document.createElement("div"); menu.className = "project-action-menu"; menu.hidden = true;
   const rename = document.createElement("button"); rename.type = "button"; rename.textContent = t("project.rename", "Rename project");
   const remove = document.createElement("button"); remove.type = "button"; remove.className = "danger-text"; remove.textContent = t("project.remove", "Remove project");
   menu.append(rename, remove);
   menuButton.onclick = (event) => {
-    event.stopPropagation(); const open = menu.hidden;
+    event.stopPropagation();
+    if (state.projectSwitching) return;
+    const open = menu.hidden;
     if (open) openProjectMenu(menu, menuButton, row); else closeProjectMenus();
   };
   remove.onclick = async (event) => {
@@ -796,31 +796,25 @@ function renderProjects() {
   closeProjectMenus();
   if (scrollOwner) scrollOwner.onscroll = () => closeProjectMenus();
   syncProjectListLoadingState(root);
-  const existing = new Map(), staleRows = [];
-  for (const row of root.querySelectorAll(".project-row[data-project-path]")) {
-    const key = row.dataset.projectKey || projectPathKey(row.dataset.projectPath);
-    if (!key || existing.has(key)) staleRows.push(row);
-    else existing.set(key, row);
-  }
-  const fragment = document.createDocumentFragment();
-  const seen = new Set();
   const projects = uniqueProjects(state.projects);
   if (projects.length !== state.projects.length) state.projects = projects;
-  for (const project of projects) {
-    const key = projectPathKey(project.path);
-    const signature = projectRowSignature(project);
-    const current = existing.get(key);
-    seen.add(key);
-    if (current?.dataset.renderSignature === signature) {
-      fragment.appendChild(current);
-    } else {
-      current?.remove();
-      fragment.appendChild(createProjectRow(project));
-    }
+  const projectKeys = new Set(projects.map((project) => projectPathKey(project.path)));
+  const existing = new Map();
+  for (const row of root.querySelectorAll(".project-row[data-project-path]")) {
+    const key = row.dataset.projectKey;
+    if (!projectKeys.has(key) || existing.has(key)) row.remove();
+    else existing.set(key, row);
   }
-  for (const row of staleRows) row.remove();
-  for (const [key, row] of existing) if (!seen.has(key)) row.remove();
-  root.appendChild(fragment);
+  projects.forEach((project, index) => {
+    const current = existing.get(projectPathKey(project.path));
+    const row = current?.dataset.renderSignature === projectRowSignature(project)
+      ? current
+      : createProjectRow(project);
+    row.classList.toggle("active", sameProjectPath(state.project?.path, project.path));
+    if (current && row !== current) current.replaceWith(row);
+    const position = root.children[index] || null;
+    if (row !== position) root.insertBefore(row, position);
+  });
   syncProjectSwitcherPath();
   if (scrollOwner && scrollOwner.scrollTop !== previousScrollTop) scrollOwner.scrollTop = previousScrollTop;
 }
@@ -868,7 +862,7 @@ async function selectProject(project) {
     await projectChat.openProject(project, currentProjectPreferences());
     refreshStudioFiles({ force: true, projectPath: project.path });
   } catch (error) { showActionError(error.message, "Project loading failed"); }
-  finally { setViewLoading("projectChatView", false); state.projectSwitching = false; renderProjects(); }
+  finally { setViewLoading("projectChatView", false); state.projectSwitching = false; }
 }
 
 async function refreshMessages({ forceFollow = false, projectPath = state.project?.path || "" } = {}) {
@@ -1272,7 +1266,7 @@ async function refreshStudioFiles({ force = false, projectPath = state.project?.
       if (!sameProjectPath(state.project?.path || "", projectPath)) return state.studioFiles;
       state.studioFiles = data; state.studioGuard = data.guard || { editable: true, active_projects: [] };
       state.studioCatalogKey = key; state.studioCatalogLoadedAt = Date.now();
-      renderStudioGuard(); renderStudioFiles(); renderWorkflowPicker(); fillAddStagePromptOptions(); refreshPromptTags();
+      renderStudioGuard(); renderStudioFiles(); renderWorkflowPicker(); refreshPromptTags();
       return data;
     } catch (error) { if (sameProjectPath(state.project?.path || "", projectPath)) setStudioStatus(error.message, true); return state.studioFiles; }
   })();
@@ -1411,6 +1405,7 @@ function browseAiValidatorPrompt() {
 }
 
 async function switchView(view) {
+  if (view !== "prompt" && !$("promptEditorBackdrop").hidden && !(await closePromptEditor())) return false;
   if (view === "workflow" || view === "prompt") {
     const kind = view === "prompt" ? "prompt" : "workflow";
     state.view = view;
@@ -1488,23 +1483,31 @@ function appendStudioItem(root, item) {
   name.textContent = item.name;
   name.title = item.name;
   button.title = item.name;
-  const scope = document.createElement("span");
-  scope.className = `studio-list-scope ${item.scope || "global"}`;
-  scope.textContent = String(item.scope || "global").toUpperCase();
-  top.append(name, scope);
+  top.appendChild(name);
   const metaNode = document.createElement("small");
-  const assetState =
-    item.kind === "workflow" && item.hidden
+  button.appendChild(top);
+  if (item.kind === "prompt") {
+    button.dataset.promptId = item.id;
+    button.setAttribute("aria-haspopup", "dialog");
+    const reference = item.reference || item.display_name;
+    if (reference && reference !== item.name) {
+      metaNode.textContent = reference;
+      metaNode.title = reference;
+      button.appendChild(metaNode);
+    }
+  } else {
+    const scope = document.createElement("span");
+    scope.className = `studio-list-scope ${item.scope || "global"}`;
+    scope.textContent = String(item.scope || "global").toUpperCase();
+    top.appendChild(scope);
+    const assetState = item.hidden
       ? t("assets.hidden_from_chat", "Hidden from Chat")
-      : item.kind === "prompt"
-        ? "Prompt"
-        : t("assets.visible_in_chat", "Visible in Chat");
-  const modifiedAt = Number(item.mtime || 0) * 1000;
-  metaNode.textContent = modifiedAt ? `${assetState} · ${formatFreshness(modifiedAt)}` : assetState;
-  if (modifiedAt) metaNode.title = `Modified: ${new Date(modifiedAt).toLocaleString()}`;
-  if (item.kind === "workflow" && item.hidden) metaNode.classList.add("hidden-state");
-  button.append(top, metaNode);
-  if (item.kind === "workflow") {
+      : t("assets.visible_in_chat", "Visible in Chat");
+    const modifiedAt = Number(item.mtime || 0) * 1000;
+    metaNode.textContent = modifiedAt ? `${assetState} · ${formatFreshness(modifiedAt)}` : assetState;
+    if (modifiedAt) metaNode.title = `Modified: ${new Date(modifiedAt).toLocaleString()}`;
+    if (item.hidden) metaNode.classList.add("hidden-state");
+    button.appendChild(metaNode);
     const action = document.createElement("span");
     action.className = "studio-file-item-action";
     action.textContent = `${t("studio.open_editor", "Open Editor")} →`;
@@ -1645,11 +1648,22 @@ function renderStudioFiles() {
   for (const scope of ["global", "project"]) {
     const rows = items.filter((item) => item.scope === scope);
     if (!rows.length) continue;
-    const heading = document.createElement("div");
+    const heading = document.createElement(isPrompt ? "h2" : "div");
     heading.className = "studio-file-group";
     heading.textContent = scope === "project" ? "Project" : "Global";
-    root.appendChild(heading);
-    rows.forEach((item) => appendStudioItem(root, item));
+    if (isPrompt) {
+      const section = document.createElement("section");
+      const grid = document.createElement("div");
+      heading.id = `promptGroup-${scope}`;
+      section.setAttribute("aria-labelledby", heading.id);
+      grid.className = "prompt-card-grid";
+      rows.forEach((item) => appendStudioItem(grid, item));
+      section.append(heading, grid);
+      root.appendChild(section);
+    } else {
+      root.appendChild(heading);
+      rows.forEach((item) => appendStudioItem(root, item));
+    }
   }
 
   if (!root.querySelector(".studio-file-item")) {
@@ -1684,10 +1698,42 @@ function renderStudioFiles() {
   }
   if (root && root.scrollTop !== previousScrollTop) root.scrollTop = previousScrollTop;
 }
-function clearStudioEditor() {
-  closeStudioAssetMenu();
+function setPromptEditorVisible(visible) {
+  const backdrop = $("promptEditorBackdrop");
+  if (backdrop.hidden === !visible) return;
+  document.querySelectorAll("body > .projects, body > .workspace").forEach((surface) => {
+    surface.inert = visible;
+  });
+  backdrop.hidden = !visible;
+  if (visible) $("closePromptEditorButton").focus();
+}
+
+function clearStudioEditor({ returnToCard = true } = {}) {
+  const promptId = state.studioFile?.id;
+  const wasOpen = !$("promptEditorBackdrop").hidden;
+  ++state.studioOpenToken;
+  clearTimeout(state.syntaxTimer);
+  setStudioContentLoading(false);
   state.studioFile = null; state.studioOriginal = ""; state.studioHash = ""; state.studioDirty = false;
-  $("studioEditor").hidden = true; $("studioEmpty").hidden = false; $("validationOutput").hidden = true; state.studioErrorDetail = ""; state.validationDetail = ""; state.validationSummary = ""; renderStudioVisibilityBadge(); $("studioPromptTextarea").value = ""; updateDirtyState(); renderStudioPanels();
+  $("validationOutput").hidden = true; state.validationDetail = ""; state.validationSummary = "";
+  $("studioPromptTextarea").value = "";
+  setStudioStatus("");
+  promptDiagnostics(null);
+  renderStudioVisibilityBadge(); updateDirtyState(); renderStudioPanels();
+  if (wasOpen) {
+    setPromptEditorVisible(false);
+    const selected = $("studioFileList").querySelector(".studio-file-item.active");
+    selected?.classList.remove("active");
+    const card = returnToCard && selected?.dataset.promptId === promptId ? selected : $("studioSearchInput");
+    card?.focus({ preventScroll: true });
+  }
+}
+
+async function closePromptEditor() {
+  if ($("promptEditorBackdrop").hidden) return true;
+  if (state.studioSaving || state.studioValidating || !(await confirmDiscardStudio())) return false;
+  clearStudioEditor();
+  return true;
 }
 function studioCacheVersion(item) { return String(item?.version || ""); }
 // Hidden Workflows remain editable in Studio but are omitted from the Tasks selector.
@@ -1753,36 +1799,45 @@ async function maybeRestorePromptDraft(data) {
   }
 }
 function invalidateStudioFileCache(id = "") { if (id) state.studioFileCache.delete(id); else state.studioFileCache.clear(); }
-function applyStudioLoaded(data, _visual, item, cached = false) {
+function setPromptEditorTitle(item) {
+  const title = $("studioFileName");
+  title.textContent = item.name;
+  title.title = item.reference || item.display_name || item.name;
+}
+function applyStudioLoaded(data) {
   state.studioFile = data; state.studioOriginal = data.content; state.studioHash = data.hash; state.studioDirty = false; renderPromptUsage();
   state.studioGuard = data.guard || state.studioGuard;
-  $("studioEmpty").hidden = true; $("studioEditor").hidden = false; $("studioFileName").textContent = data.name; $("studioFilePath").textContent = `${data.scope} · ${data.path}`; $("studioKindLabel").textContent = "Prompt"; $("validationOutput").hidden = true; state.validationDetail = ""; state.validationSummary = ""; renderStudioVisibilityBadge();
+  setPromptEditorTitle(data); $("validationOutput").hidden = true; state.validationDetail = ""; state.validationSummary = ""; renderStudioVisibilityBadge();
   $("studioPromptTextarea").value = data.content;
-  renderStudioGuard(); renderStudioFiles(); renderStudioPanels(); renderPromptTags(); updateDirtyState(); scheduleSyntaxCheck(); setStudioStatus(cached ? "" : "");
+  renderStudioGuard(); renderStudioFiles(); renderStudioPanels(); renderPromptTags(); updateDirtyState(); scheduleSyntaxCheck(); setStudioStatus("");
 }
-async function openStudioFile(item) {
-  closeStudioAssetMenu();
-  if (state.studioFile?.id === item.id && !state.studioDirty) return;
-  if (state.studioFile?.id !== item.id && !(await confirmDiscardStudio())) return;
-  const token = ++state.studioOpenToken;
+async function openStudioFile(item, { reload = false } = {}) {
   if (item.kind !== "prompt") return openWorkflowEditorItem(item);
+  if (state.studioSaving || state.studioValidating) return;
+  if (state.studioFile?.id === item.id && !reload) return;
+  if (!(await confirmDiscardStudio())) return;
+  const token = ++state.studioOpenToken;
+  setPromptEditorTitle(item);
+  setPromptEditorVisible(true);
   const cached = state.studioFileCache.get(item.id);
   if (cached && cached.version === studioCacheVersion(item) && (Date.now() - Number(cached.loadedAt || 0)) < 15000) {
-    applyStudioLoaded(cached.data, null, item, true);
+    applyStudioLoaded(cached.data);
     await maybeRestorePromptDraft(cached.data);
     refreshPromptTags();
     return;
   }
-  state.studioFile = { ...item, content: "", hash: "" }; renderPromptUsage();
+  clearTimeout(state.syntaxTimer);
+  state.studioFile = { ...item, readonly: true }; state.studioOriginal = ""; state.studioHash = "";
   $("studioPromptTextarea").value = "";
-  $("studioEmpty").hidden = true; $("studioEditor").hidden = false; $("studioFileName").textContent = item.name; $("studioFilePath").textContent = `${item.scope} · ${item.path}`; $("studioKindLabel").textContent = "Prompt"; renderStudioVisibilityBadge();
-  renderStudioFiles(); renderStudioPanels(); setStudioStatus("Loading…");
+  $("validationOutput").hidden = true;
+  renderStudioVisibilityBadge(); renderPromptUsage(); promptDiagnostics(null);
+  renderStudioFiles(); renderStudioPanels(); updateDirtyState(); setStudioStatus("Loading…");
   setStudioContentLoading(true, "Loading prompt…");
   try {
     const data = await api(`/api/studio/file?id=${encodeURIComponent(item.id)}${projectQuery()}`);
     if (token !== state.studioOpenToken) return;
     state.studioFileCache.set(item.id, { version: studioCacheVersion(item), loadedAt: Date.now(), data });
-    applyStudioLoaded(data, null, item);
+    applyStudioLoaded(data);
     await maybeRestorePromptDraft(data);
     await refreshPromptTags();
   } catch (error) { if (token === state.studioOpenToken) setStudioStatus(error.message, true); }
@@ -1832,13 +1887,19 @@ function renderStudioPanels() {
 }
 // ------------------------------ Prompt Editor ------------------------------
 async function refreshPromptTags() {
+  const token = state.studioOpenToken;
   try {
     const params = new URLSearchParams();
     if (state.studioFile?.kind === "prompt") params.set("id", state.studioFile.id);
     if (state.project?.path) params.set("project", state.project.path);
     const data = await api(`/api/studio/prompt-tags${params.toString() ? `?${params}` : ""}`);
-    state.promptTags = data.tags || []; renderPromptTags();
-  } catch (_) { state.promptTags = []; renderPromptTags(); }
+    if (token !== state.studioOpenToken) return;
+    state.promptTags = data.tags || [];
+  } catch (_) {
+    if (token !== state.studioOpenToken) return;
+    state.promptTags = [];
+  }
+  renderPromptTags();
 }
 function renderPromptUsage() {
   const root = $("studioPromptUsedBy");
@@ -1864,7 +1925,7 @@ function renderPromptUsage() {
 function renderPromptTags() {
   const root = $("studioPromptParamList"); if (!root) return; root.innerHTML = "";
   for (const tag of state.promptTags || []) {
-    const button = document.createElement("button"); button.type = "button"; button.className = "designer-param-chip"; button.dataset.param = tag.key; button.textContent = `{{${tag.key}}}`; button.title = tag.description || tag.key; button.disabled = !state.studioGuard.editable || state.studioFile?.kind !== "prompt"; button.onclick = () => insertPromptTag(tag.key); root.appendChild(button);
+    const button = document.createElement("button"); button.type = "button"; button.className = "designer-param-chip"; button.dataset.param = tag.key; button.textContent = `{{${tag.key}}}`; button.title = tag.description || tag.key; button.disabled = $("studioPromptTextarea").readOnly || state.studioFile?.kind !== "prompt"; button.onclick = () => insertPromptTag(tag.key); root.appendChild(button);
   }
 }
 function insertPromptTag(key) {
@@ -1877,18 +1938,23 @@ function promptDiagnostics(result) {
   target.hidden = !!result.ok; target.innerHTML = result.ok ? "" : `<span class="designer-template-warning">${escapeHtml(result.summary || "Prompt validation failed")}</span>`;
 }
 async function checkPromptSyntax() {
-  if (state.studioFile?.kind !== "prompt") return;
-  try { const result = await api("/api/studio/prompt/check", { method: "POST", body: JSON.stringify({ id: state.studioFile.id, project: state.project?.path || "", content: $("studioPromptTextarea").value }) }); promptDiagnostics(result); }
-  catch (error) { promptDiagnostics({ ok: false, summary: error.message }); }
+  if (state.studioFile?.kind !== "prompt" || !state.studioHash) return;
+  const token = state.studioOpenToken;
+  const content = currentEditorContent();
+  const current = () => token === state.studioOpenToken && content === currentEditorContent();
+  try {
+    const result = await api("/api/studio/prompt/check", { method: "POST", body: JSON.stringify({ id: state.studioFile.id, project: state.project?.path || "", content }) });
+    if (current()) promptDiagnostics(result);
+  } catch (error) {
+    if (current()) promptDiagnostics({ ok: false, summary: error.message });
+  }
 }
 
 function handlePromptEditorKeydown(event) { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); saveStudio(); } }
 function currentEditorContent() { return state.studioFile?.kind === "prompt" ? $("studioPromptTextarea").value : ""; }
 function scheduleSyntaxCheck() {
   clearTimeout(state.syntaxTimer);
-  const badge = $("syntaxBadge");
-  if (!state.studioFile) { if (badge) badge.hidden = true; promptDiagnostics(null); return; }
-  if (badge) badge.hidden = true;
+  if (!state.studioFile) { promptDiagnostics(null); return; }
   state.syntaxTimer = setTimeout(checkPromptSyntax, 320);
 }
 function updateDirtyState() {
@@ -1902,24 +1968,23 @@ function updateDirtyState() {
   }
   const locked = !state.studioGuard.editable || !!state.studioFile?.readonly;
   $("studioPromptTextarea").readOnly = locked;
+  $("closePromptEditorButton").disabled = state.studioSaving || state.studioValidating;
   renderPromptTags();
-  $("saveStudioButton").disabled = locked || !state.studioDirty;
+  $("saveStudioButton").disabled = locked || !state.studioDirty || state.studioSaving;
   $("saveStudioButton").title = locked
     ? "Stop the active Runtime or open an editable asset before saving."
     : !state.studioDirty ? "No unsaved changes." : "Save changes (Ctrl+S).";
   $("validateStudioButton").hidden = !state.studioFile;
-  $("validateStudioButton").disabled = !state.studioFile;
-  $("validateStudioButton").textContent = "Validate Prompt";
+  $("validateStudioButton").disabled = !state.studioHash || state.studioValidating;
   $("newWorkflowButton").disabled = !state.studioGuard.editable;
   $("importAssetButton").disabled = !state.studioGuard.editable;
   $("importAssetButton").textContent = state.studioSourceKind === "workflow" ? "Import YAML" : "Import Prompt";
-  $("exportStudioButton").textContent = "Export";
-  $("exportStudioButton").disabled = !state.studioFile;
-  $("deleteStudioButton").hidden = !state.studioFile || !!state.studioFile.readonly;
+  const loaded = !!state.studioHash;
+  $("exportStudioButton").disabled = !loaded;
+  $("deleteStudioButton").hidden = !loaded || !!state.studioFile?.readonly;
   $("deleteStudioButton").disabled = !state.studioGuard.editable || !state.studioFile?.deletable;
-  $("studioAssetMenuButton").disabled = !state.studioFile;
-  $("renameStudioButton").disabled = !state.studioGuard.editable || !state.studioFile || !!state.studioFile.readonly;
-  $("duplicateStudioButton").disabled = !state.studioGuard.editable || !state.studioFile;
+  $("renameStudioButton").disabled = !loaded || locked;
+  $("duplicateStudioButton").disabled = !loaded || !state.studioGuard.editable;
 }
 function renderStudioGuard() {
   const guard = state.studioGuard || { editable: true, active_projects: [] }, badge = $("studioLockBadge"), banner = $("studioLockBanner");
@@ -1979,7 +2044,9 @@ async function saveStudio() {
     promptDiagnostics(check);
     if (!check.ok) { setStudioStatus(check.summary, true); showActionError(check.summary, "Prompt save failed"); return; }
     const data = await api("/api/studio/save", { method: "POST", body: JSON.stringify({ id: state.studioFile.id, project: state.project?.path || "", content, hash: state.studioHash }) });
-    state.studioFile = data; state.studioOriginal = data.content; state.studioHash = data.hash; state.studioDirty = false; clearPromptDraft(data.id);
+    state.studioFile = data; state.studioOriginal = data.content; state.studioHash = data.hash; state.studioDirty = false;
+    clearPromptDraft(data.id);
+    invalidateStudioFileCache(data.id);
     $("studioPromptTextarea").value = data.content;
     updateDirtyState(); scheduleSyntaxCheck(); setStudioStatus(""); showToast("Prompt saved");
   } catch (error) { setStudioStatus(error.message, true); showActionError(error.message, "Prompt save failed"); }
@@ -1987,9 +2054,9 @@ async function saveStudio() {
 }
 
 async function reloadStudio() {
-  if (!state.studioFile || state.studioFile.kind !== "prompt" || !(await confirmDiscardStudio())) return;
+  if (state.studioFile?.kind !== "prompt") return;
   invalidateStudioFileCache(state.studioFile.id);
-  await openStudioFile(state.studioFile);
+  await openStudioFile(state.studioFile, { reload: true });
 }
 
 async function validateStudio() {
@@ -1997,21 +2064,37 @@ async function validateStudio() {
   const body = { id: state.studioFile.id, project: state.project?.path || "", content: $("studioPromptTextarea").value };
   const button = $("validateStudioButton");
   state.studioValidating = true;
-  if (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); button.textContent = "Validating…"; }
+  $("closePromptEditorButton").disabled = true;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
   try {
     const result = await api("/api/studio/validate", { method: "POST", body: JSON.stringify(body) });
     promptDiagnostics(result);
-    if (result.ok) {
-      state.validationDetail = ""; state.validationSummary = ""; $("validationOutput").hidden = true; setStudioStatus(""); showToast("Prompt validation passed");
-    } else {
-      const detail = String(result.output || result.summary || "Prompt validation failed").trim();
-      const summary = errorSummary(detail, "Prompt validation failed");
-      state.validationDetail = detail; state.validationSummary = summary;
-      $("validationOutputText").textContent = summary; $("validationOutputText").title = detail; $("validationOutput").hidden = false;
-      setStudioStatus(detail, true); showToast("Prompt validation failed", "error", 3200);
+    if (!result.ok) {
+      showPromptValidationFailure(result.output || result.summary);
+      return;
     }
-  } catch (error) { setStudioStatus(error.message, true); showActionError(error.message, "Prompt validation failed"); }
-  finally { state.studioValidating = false; if (button) { button.removeAttribute("aria-busy"); button.textContent = "Validate Prompt"; button.disabled = !state.studioFile; } }
+    state.validationDetail = ""; state.validationSummary = ""; $("validationOutput").hidden = true; setStudioStatus(""); showToast("Prompt validation passed");
+  } catch (error) {
+    showPromptValidationFailure(error.message);
+  } finally {
+    state.studioValidating = false;
+    $("closePromptEditorButton").disabled = state.studioSaving;
+    button.removeAttribute("aria-busy");
+    button.disabled = !state.studioHash;
+  }
+}
+
+function showPromptValidationFailure(message) {
+  const detail = String(message || "").trim() || "Prompt validation failed";
+  const summary = errorSummary(detail, "Prompt validation failed");
+  state.validationDetail = detail;
+  state.validationSummary = summary;
+  state.studioErrorDetail = detail;
+  rememberErrorDetail(detail);
+  $("validationOutputText").textContent = summary;
+  $("validationOutputText").title = detail;
+  $("validationOutput").hidden = false;
 }
 
 function setStudioStatus(text, error = false) {
@@ -2232,7 +2315,7 @@ async function deleteStudioAsset() {
   if (!(await confirmDialog({ title: `Delete ${label}?`, message: `Delete ${current.name}?${current.kind === "prompt" ? " Deletion is blocked if any Workflow Stage still uses this Prompt." : ""}`, confirmLabel: `Delete ${label}`, danger: true }))) return;
   const button = $("deleteStudioButton");
   await withButtonBusy(button, "Deleting…", async () => {
-    try { closeStudioAssetMenu(); await api("/api/studio/delete", { method: "POST", body: JSON.stringify({ id: current.id, project: state.project?.path || "" }) }); clearStudioEditor(); await refreshStudioFiles({ force: true }); showToast(`${label} deleted`); }
+    try { await api("/api/studio/delete", { method: "POST", body: JSON.stringify({ id: current.id, project: state.project?.path || "" }) }); if (state.studioFile?.id === current.id) clearStudioEditor({ returnToCard: false }); await refreshStudioFiles({ force: true }); showToast(`${label} deleted`); }
     catch (error) { setStudioStatus(error.message, true); showActionError(error.message, `${label} deletion failed`); }
   });
 }
@@ -2244,7 +2327,7 @@ async function setWorkflowVisibility(item, hidden) {
     const updated = await api("/api/studio/visibility", { method: "POST", body: JSON.stringify({ id: item.id, project: state.project?.path || "", hidden }) });
     if (state.studioFile?.id === item.id) state.studioFile = { ...state.studioFile, ...updated };
     const row = (state.studioFiles.workflows || []).find((entry) => entry.id === item.id); if (row) Object.assign(row, updated);
-    renderStudioFiles(); renderWorkflowPicker(); renderStudioVisibilityBadge(); updateDirtyState(); closeStudioAssetMenu(); closeWorkflowContextMenu();
+    renderStudioFiles(); renderWorkflowPicker(); renderStudioVisibilityBadge(); updateDirtyState(); closeWorkflowContextMenu();
     showToast(updated.hidden ? t("assets.hidden_from_chat", "Workflow hidden from Chat") : t("assets.visible_in_chat", "Workflow visible in Chat"));
   } catch (error) { showActionError(error.message, "Workflow visibility update failed"); }
 }
@@ -2252,16 +2335,13 @@ async function toggleWorkflowVisibility() {
   const item = state.studioFile; if (!item || item.kind !== "workflow") return;
   await setWorkflowVisibility(item, !item.hidden);
 }
-function closeStudioAssetMenu() { const menu = $("studioAssetMenu"), button = $("studioAssetMenuButton"); if (!menu || !button) return; menu.hidden = true; button.setAttribute("aria-expanded", "false"); }
-function toggleStudioAssetMenu() { const menu = $("studioAssetMenu"), button = $("studioAssetMenuButton"); if (!menu || !button || button.disabled) return; const open = menu.hidden; menu.hidden = !open; button.setAttribute("aria-expanded", String(open)); }
 async function renameStudioAsset() {
-  closeStudioAssetMenu(); const current = state.studioFile; if (!current || current.readonly || !state.studioGuard.editable) return; if (!(await confirmDiscardStudio())) return;
+  const current = state.studioFile; if (!current || current.readonly || !state.studioGuard.editable) return; if (!(await confirmDiscardStudio())) return;
   const label = current.kind === "prompt" ? "Prompt" : "Workflow"; const name = await inputDialog({ title: `Rename ${label}`, message: current.kind === "prompt" ? "Referenced Prompts must be unlinked before rename." : "Rename keeps the file in the same Global / Project scope.", label: `${label} name`, value: current.name, confirmLabel: "Rename" }); if (!name || name === current.name) return;
-  try { const result = await api("/api/studio/rename", { method: "POST", body: JSON.stringify({ id: current.id, project: state.project?.path || "", name }) }); await refreshStudioFiles({ force: true }); const list = result.item.kind === "prompt" ? state.studioFiles.prompts : state.studioFiles.workflows; const item = list.find((row) => row.id === result.item.id) || result.item; await openAssetItem(item); showToast(`${label} renamed`); }
+  try { const result = await api("/api/studio/rename", { method: "POST", body: JSON.stringify({ id: current.id, project: state.project?.path || "", name }) }); await refreshStudioFiles({ force: true }); const list = result.item.kind === "prompt" ? state.studioFiles.prompts : state.studioFiles.workflows; const item = list.find((row) => row.id === result.item.id) || result.item; if (state.studioFile?.id === current.id) { state.studioDirty = false; await openAssetItem(item); } showToast(`${label} renamed`); }
   catch (error) { setStudioStatus(error.message, true); showActionError(error.message, `${label} rename failed`); }
 }
 async function duplicateStudioAsset() {
-  closeStudioAssetMenu();
   const current = state.studioFile;
   if (!current || !state.studioGuard.editable) return;
   if (!(await confirmDiscardStudio())) return;
@@ -2384,7 +2464,20 @@ $("workflowContextRename").onclick = () => { const item = workflowContextItem();
 $("workflowContextDuplicate").onclick = () => { const item = workflowContextItem(); if (item) void duplicateWorkflowItem(item); };
 $("workflowContextExport").onclick = () => { const item = workflowContextItem(); if (item) void exportWorkflowItem(item); };
 $("workflowContextDelete").onclick = () => { const item = workflowContextItem(); if (item) void deleteWorkflowItem(item); };
-$("saveStudioButton").onclick = saveStudio; $("reloadStudioButton").onclick = reloadStudio; $("validateStudioButton").onclick = validateStudio; $("exportStudioButton").onclick = exportStudioAsset; $("deleteStudioButton").onclick = deleteStudioAsset; $("studioAssetMenuButton").onclick = (event) => { event.stopPropagation(); toggleStudioAssetMenu(); }; $("renameStudioButton").onclick = renameStudioAsset; $("duplicateStudioButton").onclick = duplicateStudioAsset; $("importAssetButton").onclick = openImportAssetModal; $("newWorkflowButton").onclick = () => state.studioSourceKind === "prompt" ? openNewPromptModal() : openNewWorkflowModal();
+$("closePromptEditorButton").onclick = closePromptEditor;
+$("promptEditorBackdrop").onclick = (event) => {
+  if (event.target === $("promptEditorBackdrop")) void closePromptEditor();
+};
+$("studioEditor").addEventListener("keydown", (event) => {
+  if (event.key !== "Tab") return;
+  const controls = [...$("studioEditor").querySelectorAll("button:enabled, textarea:enabled")]
+    .filter((control) => control.getClientRects().length);
+  const edge = event.shiftKey ? controls[0] : controls.at(-1);
+  if (event.target !== edge) return;
+  event.preventDefault();
+  (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+});
+$("saveStudioButton").onclick = saveStudio; $("reloadStudioButton").onclick = reloadStudio; $("validateStudioButton").onclick = validateStudio; $("exportStudioButton").onclick = exportStudioAsset; $("deleteStudioButton").onclick = deleteStudioAsset; $("renameStudioButton").onclick = renameStudioAsset; $("duplicateStudioButton").onclick = duplicateStudioAsset; $("importAssetButton").onclick = openImportAssetModal; $("newWorkflowButton").onclick = () => state.studioSourceKind === "prompt" ? openNewPromptModal() : openNewWorkflowModal();
 $("newWorkflowClose").onclick = () => closeNewWorkflowModal(); $("newWorkflowCancel").onclick = () => closeNewWorkflowModal(); $("newWorkflowConfirm").onclick = confirmNewWorkflow; $("newWorkflowBackdrop").addEventListener("click", (e) => { if (e.target === $("newWorkflowBackdrop")) closeNewWorkflowModal(); }); $("newWorkflowBackdrop").addEventListener("input", () => { state.newWorkflowDirty = true; }); $("newWorkflowName").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); confirmNewWorkflow(); } });
 $("newPromptClose").onclick = () => closeNewPromptModal(); $("newPromptCancel").onclick = () => closeNewPromptModal(); $("newPromptConfirm").onclick = confirmNewPrompt; $("newPromptBackdrop").addEventListener("click", (e) => { if (e.target === $("newPromptBackdrop")) closeNewPromptModal(); }); $("newPromptBackdrop").addEventListener("input", () => { state.newPromptDirty = true; });
 $("duplicateAssetClose").onclick = closeDuplicateAssetModal; $("duplicateAssetCancel").onclick = closeDuplicateAssetModal; $("duplicateAssetConfirm").onclick = confirmDuplicateAsset; $("duplicateAssetBackdrop").addEventListener("click", (e) => { if (e.target === $("duplicateAssetBackdrop")) closeDuplicateAssetModal(); });
@@ -2435,7 +2528,6 @@ document.addEventListener("click", (event) => {
   if (!picker?.contains(event.target) && !menu?.contains(event.target)) closeWorkflowDropdown();
   if (!backendPicker?.contains(event.target) && !backendMenu?.contains(event.target)) closeBackendDropdown();
   if (!event.target.closest?.(".project-tree") && !event.target.closest?.(".project-action-menu")) closeProjectMenus();
-  if (!event.target.closest?.(".studio-asset-menu-wrap")) closeStudioAssetMenu();
   if (!event.target.closest?.("#workflowContextMenu")) closeWorkflowContextMenu();
   if (!$("optionsPanel").hidden && !$("optionsPanel").contains(event.target) && !$("optionsButton").contains(event.target) && !backendMenu?.contains(event.target)) closeOptionsPanel();
 });
@@ -2548,7 +2640,7 @@ $("rerunButton").onclick = async () => {
     }
   });
 };
-window.addEventListener("keydown", (event) => { if (event.key !== "Escape") return; if (!$("validationDetailsBackdrop").hidden) return closeValidationDetails(); if (!$("workflowContextMenu").hidden) return closeWorkflowContextMenu(); if (!$("errorDetailsBackdrop").hidden) return closeErrorDetails(); if (!$("themePanel").hidden) return closeThemePanel(); if (!$("backendDropdownMenu").hidden) return closeBackendDropdown(); if (!$("optionsPanel").hidden) return closeOptionsPanel(); if (!$("workflowDropdownMenu").hidden) return closeWorkflowDropdown(); if (document.querySelector(".project-action-menu:not([hidden])")) return closeProjectMenus(); if (!$("generateWorkflowSaveBackdrop").hidden) return closeGenerateWorkflowSaveModal(); if (!$("importAssetBackdrop").hidden) return closeImportAssetModal(); if (!$("newPromptBackdrop").hidden) return closeNewPromptModal(); if (!$("newWorkflowBackdrop").hidden) return closeNewWorkflowModal(); if (!$("workflowGeneratorPage").hidden) { leaveGenerateWorkflowPage(); return; } if (!$("projectModalBackdrop").hidden) return closeProjectModal(); });
+window.addEventListener("keydown", (event) => { if (event.key !== "Escape") return; if (!$("validationDetailsBackdrop").hidden) return closeValidationDetails(); if (!$("workflowContextMenu").hidden) return closeWorkflowContextMenu(); if (!$("errorDetailsBackdrop").hidden) return closeErrorDetails(); if (!$("themePanel").hidden) return closeThemePanel(); if (!$("backendDropdownMenu").hidden) return closeBackendDropdown(); if (!$("optionsPanel").hidden) return closeOptionsPanel(); if (!$("workflowDropdownMenu").hidden) return closeWorkflowDropdown(); if (document.querySelector(".project-action-menu:not([hidden])")) return closeProjectMenus(); if (!$("generateWorkflowSaveBackdrop").hidden) return closeGenerateWorkflowSaveModal(); if (!$("importAssetBackdrop").hidden) return closeImportAssetModal(); if (!$("newPromptBackdrop").hidden) return closeNewPromptModal(); if (!$("newWorkflowBackdrop").hidden) return closeNewWorkflowModal(); if (!$("workflowGeneratorPage").hidden) { leaveGenerateWorkflowPage(); return; } if (!$("projectModalBackdrop").hidden) return closeProjectModal(); if (!$("duplicateAssetBackdrop").hidden) return closeDuplicateAssetModal(); if (!$("promptEditorBackdrop").hidden) return closePromptEditor(); });
 window.addEventListener("beforeunload", (event) => { if (state.studioDirty || state.generateWorkflowDirty) { event.preventDefault(); event.returnValue = ""; } });
 state.preferences = loadUiPreferences(); showEmpty(); resizeComposerInput(); renderRunConfigurationLock(); if (window.ResizeObserver) {
   const composerObserver = new ResizeObserver(syncComposerReserve);

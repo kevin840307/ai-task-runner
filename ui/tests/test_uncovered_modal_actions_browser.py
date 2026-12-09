@@ -714,7 +714,11 @@ def test_empty_workflow_and_prompt_library_create_ctas_open_real_modals() -> Non
             create_prompt.wait_for(state="visible")
             create_prompt.click()
             page.locator("#newPromptBackdrop").wait_for(state="visible")
-            assert page.locator("#newPromptName").is_visible()
+            for field in ("#newPromptName", "#newPromptDestination"):
+                page.locator(field).focus()
+                assert page.locator(field).evaluate(
+                    "(field) => field.matches(':focus-visible') && parseFloat(getComputedStyle(field).outlineOffset) < 0"
+                )
             page.click("#newPromptCancel")
             page.locator("#newPromptBackdrop").wait_for(state="hidden")
 
@@ -728,7 +732,10 @@ def test_empty_workflow_and_prompt_library_create_ctas_open_real_modals() -> Non
             create_workflow.wait_for(state="visible")
             create_workflow.click()
             page.locator("#newWorkflowBackdrop").wait_for(state="visible")
-            assert page.locator("#newWorkflowName").is_visible()
+            page.wait_for_function("document.activeElement?.id === 'newWorkflowName'")
+            assert page.locator("#newWorkflowName").evaluate(
+                "(field) => field.matches(':focus-visible') && parseFloat(getComputedStyle(field).outlineOffset) < 0"
+            )
             page.click("#newWorkflowCancel")
             page.locator("#newWorkflowBackdrop").wait_for(state="hidden")
 

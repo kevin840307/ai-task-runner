@@ -1214,6 +1214,7 @@ flow:
                 page.wait_for_url(
                     f"**/index.html?view=workflow&source=prompt&studio={quote(prompt['id'])}*"
                 )
+                page.get_by_role("dialog", name=prompt["name"]).wait_for()
                 page.locator("#studioPromptTextarea").wait_for(state="visible")
                 page.wait_for_function(
                     "() => document.querySelector('#studioPromptTextarea')?.value?.trim().length > 0"

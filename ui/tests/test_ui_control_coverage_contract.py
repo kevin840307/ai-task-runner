@@ -34,7 +34,8 @@ ENTRYPOINTS = {
     "runner_controls": ("sendButton", "stopButton", "resumeButton", "resetButton", "optionsButton"),
     "workflow_editor": (
         "newWorkflowButton", "saveStudioButton", "validateStudioButton",
-        "studioSearchInput", "studioAssetMenuButton",
+        "studioSearchInput", "renameStudioButton", "duplicateStudioButton",
+        "exportStudioButton", "deleteStudioButton",
     ),
     "workflow_generator": (
         "generateWorkflowButton", "generateWorkflowCancel",

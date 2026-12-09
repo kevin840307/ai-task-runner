@@ -266,7 +266,6 @@ html[data-appearance] { --surface: var(--panel); --surface-soft: var(--panel-2);
 html[data-appearance] .brand::before { background: linear-gradient(135deg, var(--accent), var(--accent-dark)); box-shadow: 0 10px 22px color-mix(in srgb, var(--accent) 28%, transparent); }
 html[data-appearance] .new-project-button { box-shadow: 0 10px 22px color-mix(in srgb, var(--accent) 22%, transparent); }
 html[data-appearance] .studio-search-wrap,
-html[data-appearance] .studio-asset-menu,
 html[data-appearance] .workflow-generator-input-card,
 html[data-appearance] .workflow-generator-workspace code,
 html[data-appearance] .workflow-generator-review-panel,
@@ -282,8 +281,7 @@ html[data-appearance] .workflow-generator-yaml,
 html[data-appearance] .workflow-generator-prompt-editor textarea { background: var(--input-bg); color: var(--text); }
 html[data-appearance] .workflow-generator-workspace code.workspace-copy-ready:hover,
 html[data-appearance] .workflow-generator-workspace code.workspace-copy-ready:focus-visible { background: var(--accent-softer); }
-html[data-appearance="dark"] .studio-search-clear:hover,
-html[data-appearance="dark"] .studio-asset-menu button:hover:not(:disabled) { background: var(--accent-soft); }
+html[data-appearance="dark"] .studio-search-clear:hover { background: var(--accent-soft); }
 html[data-appearance="dark"] .modal-card,
 html[data-appearance="dark"] .modal-scroll-body,
 html[data-appearance="dark"] .modal-head,
@@ -557,7 +555,7 @@ html[data-appearance="dark"] .designer-textarea:focus,
 html[data-appearance="dark"] .designer-select:focus {
   background: var(--input-bg) !important;
   border-color: var(--accent) !important;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent) !important;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent) !important;
 }
 
 /* Dialog title hierarchy is useful in both light and dark appearances. */
