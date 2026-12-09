@@ -427,7 +427,7 @@ def test_live_builtin_readonly_safety_contract_matches_bundled_workflows():
         },
         "mixed": {
             "planning": "observe",
-            "validate_ai": "observe",
+            "validate_ai": "restore",
             "dynamic_review": "observe",
         },
     }

@@ -22,7 +22,7 @@ stages:
     runs: 3
     required_passes: 2
     ai_validator_yolo: true
-    readonly_safety: observe
+    readonly_safety: restore
     routes:
       fail: planning
 

@@ -108,7 +108,7 @@ def test_final_ai_vote_contract_uses_independent_sessions():
         assert stage["runs"] == 3
         assert stage["required_passes"] == 2
         assert stage["ai_validator_yolo"] is True
-        assert stage["readonly_safety"] == "observe"
+        assert stage["readonly_safety"] == ("restore" if name == "mixed.yaml" else "observe")
 
 
 def test_editable_prompt_word_budgets_stay_bounded():

@@ -1029,13 +1029,13 @@ def builtin_review_max_failures_contract() -> dict[str, int]:
 
 
 def builtin_readonly_safety_contract() -> dict[str, dict[str, str | None]]:
-    """Verify static read-only stages and dynamic Plan Review children use observe."""
+    """Verify bundled read-only policies and dynamic Plan Review children."""
     from runner.workflow.loader import load_workflow
 
     expected = {
         "file": {"planning": "observe"},
         "ai": {"planning": "observe", "validate_ai": "observe"},
-        "mixed": {"planning": "observe", "validate_ai": "observe"},
+        "mixed": {"planning": "observe", "validate_ai": "restore"},
     }
     observed: dict[str, dict[str, str | None]] = {}
     for workflow, stages in expected.items():
@@ -7705,7 +7705,7 @@ def main() -> int:
         print_probe_pass("review-max-failures", "built-in Review max_failures=3 semantic FAIL cap preflight")
     if probe_enabled("readonly-safety", start_probe):
         readonly_contract = builtin_readonly_safety_contract()
-        print_probe_pass("readonly-safety", "built-in Workflow readonly_safety observe contract preflight")
+        print_probe_pass("readonly-safety", "built-in Workflow readonly_safety contract preflight")
     if probe_enabled("workflow-dryrun-negative", start_probe):
         workflow_dryrun_negative_preflight()
         print_probe_pass("workflow-dryrun-negative", "workflow dry-run negative/error preflight")

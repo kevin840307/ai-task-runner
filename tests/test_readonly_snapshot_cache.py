@@ -144,3 +144,27 @@ def test_stage_readonly_safety_observe_overrides_run_restore(
 
     assert target.read_text(encoding="utf-8") == "stage-observed"
     assert violations and "observed and not restored" in violations[0].message
+
+
+def test_mixed_final_validation_restores_the_file_validator_deliverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from runner.workflow.loader import WORKFLOWS, load_workflow
+    from runner.workflow.registry import create_stage
+
+    _runtime(monkeypatch, "observe")
+    stage = next(node for node in load_workflow(WORKFLOWS["mixed"]) if node["name"] == "validate_ai")
+    context = _context(tmp_path, "readonly", "validator")
+    context.stage = create_stage(stage)
+    target = tmp_path / "health.txt"
+    original = b"validated output"
+    target.write_bytes(original)
+
+    hook = _SafetyHook()
+    token = hook.before_execution(context)
+    target.write_bytes(b"\xef\xbb\xbf" + original)
+    violations = hook.after_execution(context, token)
+
+    assert target.read_bytes() == original
+    assert len(violations) == 1
+    assert violations[0].kind == "readonly"
