@@ -264,10 +264,17 @@ def test_cleanup_orphans_use_each_state_work_directory(tmp_path, monkeypatch):
     assert second_active.exists()
 
 
-def test_supervisor_writes_and_removes_runtime_process_marker(tmp_path, monkeypatch):
-    work = tmp_path / ".ai-task-runner"
-    work.mkdir()
-    request = _request(tmp_path)
+@pytest.mark.parametrize(
+    "long_path",
+    [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows path limit"))],
+)
+def test_supervisor_writes_and_removes_runtime_process_marker(tmp_path, monkeypatch, long_path):
+    project = tmp_path
+    if long_path:
+        project /= "x" * (222 - len(str(project)) - 1)
+    work = project / ".ai-task-runner"
+    work.mkdir(parents=True)
+    request = _request(project)
     worker = FakeWorker(0, 4242)
     seen = {}
 
@@ -299,7 +306,7 @@ def test_supervisor_writes_and_removes_runtime_process_marker(tmp_path, monkeypa
     assert seen["schema_version"] == 1
     assert seen["supervisor_pid"] == os.getpid()
     assert seen["worker_pid"] == 4242
-    assert seen["project_root"] == str(tmp_path.resolve())
+    assert seen["project_root"] == str(project.resolve())
     assert seen["work_dir"] == ".ai-task-runner"
     assert seen["started_at"] > 0
     assert not (work / supervisor_module.RUNNER_PROCESS_FILE).exists()

@@ -238,7 +238,7 @@ def _sleep_until_retry(seconds: float, stop_request: Path) -> bool:
 
 def _acquire_run_lock(path: Path) -> str:
     """Own one project_root + work_dir across CLI/UI launches and resumes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    io_path(path.parent).mkdir(parents=True, exist_ok=True)
     token = f"{os.getpid()}-{time.time_ns()}"
     payload = json.dumps({
         "schema_version": 1,
@@ -381,9 +381,9 @@ def _write_runtime_marker(
         "project_root": str(Path(request.project_root).resolve()),
         "work_dir": str(request.work_dir),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
+    io_path(path.parent).mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(
+    io_path(temporary).write_text(
         json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
         encoding="utf-8",
     )
