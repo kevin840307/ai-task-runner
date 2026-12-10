@@ -1312,6 +1312,31 @@ def test_qwen_capabilities_use_native_daemon_projection(monkeypatch, tmp_path):
     assert by_token[("/review", "skill")].source == "project"
 
 
+def test_qwen_capabilities_use_workspace_skills_when_session_resources_are_unavailable(monkeypatch, tmp_path):
+    from runner.agent import qwen as qwen_module
+
+    @contextmanager
+    def session(project):
+        assert project == tmp_path
+        yield "http://127.0.0.1:4170", "daemon-session", {
+            "session_supported_commands", "workspace_skills",
+        }
+
+    def http(_url, path):
+        if path == "/session/daemon-session/supported-commands":
+            return {"availableCommands": [{"name": "goal"}], "availableSkills": ["review"]}
+        assert path == "/workspace/skills"
+        return {"skills": [{"name": "review", "description": "Review code", "level": "project", "status": "ok"}]}
+
+    monkeypatch.setattr(qwen_module, "_qwen_daemon_session", session)
+    monkeypatch.setattr(qwen_module, "_qwen_http_json", http)
+    goal, skill = discover_capabilities("qwen", tmp_path)
+    assert (goal.token, goal.kind) == ("/goal", "command")
+    assert (skill.token, skill.kind, skill.description, skill.source) == (
+        "/review", "skill", "Review code", "project",
+    )
+
+
 def test_native_capability_discovery_failures_are_not_replaced_with_fake_entries(monkeypatch, tmp_path):
     from runner.agent import opencode as opencode_module
     from runner.agent import qwen as qwen_module
@@ -1452,6 +1477,7 @@ def test_qwen_native_ask_bridge_reads_and_resolves_same_live_session(
     from runner.agent import qwen as qwen_module
 
     session_id = QwenBackend.ensure_native_session(tmp_path, "")
+    daemon_id = QwenBackend.ensure_native_session(tmp_path, "")
     assert QwenBackend.ensure_native_session(tmp_path, session_id) == session_id
     payload = {
         "requestId": "ask/request-1",
@@ -1472,6 +1498,7 @@ def test_qwen_native_ask_bridge_reads_and_resolves_same_live_session(
         session_id,
         {
             "sessionId": session_id,
+            "nativeSessionId": daemon_id,
             "baseUrl": "http://127.0.0.1:4170",
             "clientId": "client-1",
             "pending": payload,
@@ -1487,11 +1514,15 @@ def test_qwen_native_ask_bridge_reads_and_resolves_same_live_session(
         qwen_module._qwen_chat_bridge_write(tmp_path, session_id, bridge)
         return {}
 
+    def fake_status(_url, path, **kwargs):
+        assert path == f"/session/{daemon_id}/status"
+        return 200, {"status": "busy"}
+
     monkeypatch.setattr(qwen_module, "_qwen_http_json", fake_http)
     monkeypatch.setattr(
         qwen_module,
         "_qwen_http_json_response",
-        lambda *args, **kwargs: (200, {"status": "busy"}),
+        fake_status,
     )
     try:
         assert pending_native_ask("qwen", tmp_path, session_id) == payload
@@ -1505,7 +1536,7 @@ def test_qwen_native_ask_bridge_reads_and_resolves_same_live_session(
         assert pending_native_ask("qwen", tmp_path, session_id) == next_payload
         assert calls == [(
             "http://127.0.0.1:4170",
-            f"/session/{session_id}/permission/ask%2Frequest-1",
+            f"/session/{daemon_id}/permission/ask%2Frequest-1",
             {
                 "method": "POST",
                 "body": {
@@ -1618,10 +1649,12 @@ def test_qwen_sse_stream_pairs_cursor_with_event_epoch(monkeypatch):
 
 
 @pytest.mark.parametrize("supports_reasoning", [False, True])
+@pytest.mark.parametrize("supports_id_override", [False, True])
 def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     tmp_path: Path,
     monkeypatch,
     supports_reasoning,
+    supports_id_override,
 ):
     from runner.agent import qwen as qwen_module
 
@@ -1630,6 +1663,11 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
         *qwen_module._QWEN_PROJECT_CHAT_FEATURES,
         "session_context",
     }
+    daemon_id = session_id
+    if supports_id_override:
+        features.add("session_id_override")
+    else:
+        daemon_id = QwenBackend.ensure_native_session(tmp_path, "")
     calls = []
 
     @contextmanager
@@ -1650,7 +1688,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
         calls.append(("http", base_url, path, kwargs))
         if path == "/session":
             return {
-                "sessionId": session_id,
+                "sessionId": daemon_id,
                 "clientId": "client-1",
             }
         if path.endswith("/context"):
@@ -1741,12 +1779,12 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     backend.configure_reasoning("medium")
     result = backend.ask("hello", session_id)
 
-    assert result == BackendResult("daemon reply", session_id)
+    assert result == BackendResult("daemon reply", daemon_id)
     create = next(
         row for row in calls
         if row[0] == "http" and row[2] == "/session"
     )
-    assert create[3]["body"]["sessionId"] == session_id
+    assert create[3]["body"].get("sessionId") == (session_id if supports_id_override else None)
     assert create[3]["body"]["approvalMode"] == "plan"
     assert create[3]["body"]["sessionScope"] == "thread"
     model = next(
@@ -1765,6 +1803,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     admission = next(row for row in calls if row[0] == "http" and row[2].endswith("/prompt"))
     assert calls.index(admission) < calls.index(stream)
     assert all(not row[2].endswith("/status") for row in calls if row[0] == "http")
+    assert stream[2] == daemon_id
     assert stream[3]["last_event_id"] == 17
     assert stream[3]["event_epoch"] == "epoch-1"
     assert QwenBackend.chat_activity(tmp_path, session_id) == {}
@@ -1803,6 +1842,8 @@ def test_qwen_project_chat_preserves_native_goal_lifecycle(
         yield object()
 
     def fake_http(_url, path, **kwargs):
+        if path == "/session":
+            return {"sessionId": QwenBackend.ensure_native_session(tmp_path, "")}
         if path.endswith("/prompt"):
             assert kwargs["body"]["prompt"][0]["text"] == command
             return {"promptId": "slash", "lastEventId": 0}

@@ -30,7 +30,6 @@ from .backend import BackendError, BackendMode, BackendResult, BaseBackend, Capa
 QWEN_DEFAULT_MAX_TOOL_CALLS = "-1"
 _QWEN_PROJECT_CHAT_FEATURES = frozenset({
     "session_create",
-    "session_id_override",
     "session_scope_override",
     "session_resume",
     "session_prompt",
@@ -808,17 +807,18 @@ def _qwen_is_ask_user_question(payload: dict[str, Any]) -> bool:
 
 def _qwen_daemon_snapshot(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     with _qwen_daemon_session(root) as (base_url, session_id, features):
-        required = {"session_supported_commands", "session_resources"}
-        missing = sorted(required - features)
-        if missing:
-            raise BackendError(
-                "Qwen capability daemon is missing: " + ", ".join(missing)
-            )
+        if "session_supported_commands" not in features:
+            raise BackendError("Qwen capability daemon is missing: session_supported_commands")
         commands = _qwen_http_json(
             base_url,
             f"/session/{session_id}/supported-commands",
         )
-        resources = _qwen_http_json(base_url, f"/session/{session_id}/resources")
+        if "session_resources" in features:
+            resources = _qwen_http_json(base_url, f"/session/{session_id}/resources")
+        elif "workspace_skills" in features:
+            resources = {"skills": _qwen_http_json(base_url, "/workspace/skills")}
+        else:
+            resources = {}
         return commands, resources
 
 
@@ -1143,10 +1143,11 @@ class QwenBackend(BaseBackend):
             if status == 404:
                 create_body: dict[str, Any] = {
                     "cwd": str(self.root),
-                    "sessionId": session_id,
                     "approvalMode": native_mode,
+                    "sessionScope": "thread",
                 }
-                create_body["sessionScope"] = "thread"
+                if "session_id_override" in features:
+                    create_body["sessionId"] = session_id
                 live = _qwen_http_json(
                     base_url,
                     "/session",
@@ -1162,11 +1163,14 @@ class QwenBackend(BaseBackend):
                     path=f"/session/{encoded_session}/resume",
                 )
 
-            actual_session = str(live.get("sessionId") or session_id)
-            if actual_session.lower() != session_id.lower():
-                raise BackendError(
-                    "Qwen daemon returned a different Project Chat session id"
-                )
+            actual_session = str(live.get("sessionId") or "").strip()
+            if status == 404 and not actual_session:
+                raise BackendError("Qwen daemon did not return a Project Chat session id")
+            actual_session = actual_session or session_id
+            expects_requested_id = status != 404 or "session_id_override" in features
+            if expects_requested_id and actual_session.lower() != session_id.lower():
+                raise BackendError("Qwen daemon returned a different Project Chat session id")
+            encoded_session = urllib.parse.quote(actual_session, safe="")
             client_id = str(live.get("clientId") or "")
             if model:
                 _qwen_http_json(
@@ -1205,6 +1209,7 @@ class QwenBackend(BaseBackend):
 
             bridge: dict[str, Any] = {
                 "sessionId": session_id,
+                "nativeSessionId": actual_session,
                 "baseUrl": base_url,
                 "clientId": client_id,
                 "ownerPid": os.getpid(),
@@ -1239,7 +1244,7 @@ class QwenBackend(BaseBackend):
                 event_epoch = str(admitted.get("eventEpoch") or "").strip()
                 with _qwen_sse_stream(
                     base_url,
-                    session_id,
+                    actual_session,
                     client_id=client_id,
                     last_event_id=cursor,
                     event_epoch=event_epoch,
@@ -1281,7 +1286,7 @@ class QwenBackend(BaseBackend):
                                     "achieved", "paused", "aborted", "failed", "cleared",
                                 }:
                                     reply = "\n\n".join(filter(None, ("".join(chunks).strip(), summary)))
-                                    return BackendResult(reply, session_id)
+                                    return BackendResult(reply, actual_session)
                             kind = update.get("sessionUpdate")
                             activity = None
                             if kind == "agent_message_chunk":
@@ -1381,7 +1386,7 @@ class QwenBackend(BaseBackend):
                                     "qwen returned an empty response",
                                     session_id=session_id,
                                 )
-                            return BackendResult(text, session_id)
+                            return BackendResult(text, actual_session)
                 raise BackendError(
                     "Qwen Project Chat event stream ended before turn completion",
                     session_id=session_id,
@@ -1472,7 +1477,8 @@ class QwenBackend(BaseBackend):
         pending = bridge.get("pending")
         if not isinstance(pending, dict):
             return None
-        encoded_session = urllib.parse.quote(session_id, safe="")
+        native_session = str(bridge.get("nativeSessionId") or session_id)
+        encoded_session = urllib.parse.quote(native_session, safe="")
         try:
             status, _ = _qwen_http_json_response(
                 str(bridge.get("baseUrl") or ""),
@@ -1523,7 +1529,8 @@ class QwenBackend(BaseBackend):
         )
         base_url = str(bridge.get("baseUrl") or "")
         client_id = str(bridge.get("clientId") or "")
-        encoded_session = urllib.parse.quote(session_id, safe="")
+        native_session = str(bridge.get("nativeSessionId") or session_id)
+        encoded_session = urllib.parse.quote(native_session, safe="")
         encoded_request = urllib.parse.quote(request_id, safe="")
         _qwen_http_json(
             base_url,
