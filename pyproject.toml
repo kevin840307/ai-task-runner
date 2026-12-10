@@ -28,6 +28,7 @@ packages = [
 py-modules = [
     "ai_task_runner",
     "ai_task_runner_validator",
+    "filesystem_paths",
     "product_settings",
 ]
 

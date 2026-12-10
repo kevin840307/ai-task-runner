@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from filesystem_paths import io_path
 from workspace import MergeManager, MergeResult, PreparedWorkspace, PublishManager, WorkspaceBlockedError, WorkspaceManager, WorkspaceSnapshot, resolve_workspace_mode
 
 try:
@@ -1002,7 +1004,7 @@ class TaskRunService:
         intent = str(item.get("prompt") or task.get("title") or "").strip()
         conflicts = ", ".join(failure.conflict_files) or "(validation/source failure)"
         try:
-            patch_label = patch_path.resolve().relative_to(recovery.project_root.resolve()).as_posix()
+            patch_label = patch_path.relative_to(recovery.project_root).as_posix()
         except ValueError:
             patch_label = str(patch_path)
         diagnostic = (
@@ -1039,13 +1041,13 @@ class TaskRunService:
         patch: str,
     ) -> Path:
         root = recovery.project_root / ".ai-task-runner" / "ui" / "merge-recovery"
-        root.mkdir(parents=True, exist_ok=True)
+        io_path(root).mkdir(parents=True, exist_ok=True)
         # Keep the runtime-owned patch name intentionally short. Recovery
         # worktree roots are already identity-scoped; repeating the full Task
         # id here can exceed Windows Git path limits before snapshot exclusions
         # are applied.
         path = root / f"f{int(failure_number)}.patch"
-        path.write_text(str(patch), encoding="utf-8")
+        io_path(path).write_text(str(patch), encoding="utf-8")
         return path
 
     def _finalize_merge_fallback(

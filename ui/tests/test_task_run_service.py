@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from runner.utils import io_path
 from ui.task_run_service import TaskRunService
 from ui.task_service import TaskService
 from workspace import PublishResult, WorkspaceError, WorkspaceManager
@@ -2002,6 +2005,20 @@ def test_reconcile_reuses_persisted_snapshot_instead_of_turning_pending_delivery
     assert second["run"]["workspace_result"]["snapshot"] == first_snapshot
     assert second["run"]["workspace_result"]["merge"]["status"] == "validation_required"
     assert not (repo / "result.txt").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy path length limit")
+def test_recovery_patch_uses_logical_path_beyond_windows_limit(tmp_path: Path):
+    project = tmp_path
+    while len(str(project)) < 239:
+        project /= "worktree-" + "x" * 21
+    io_path(project).mkdir(parents=True)
+
+    patch = TaskRunService._write_recovery_patch(SimpleNamespace(project_root=project), 1, "task diff")
+
+    assert len(str(patch)) > 260
+    assert patch == project / ".ai-task-runner" / "ui" / "merge-recovery" / "f1.patch"
+    assert io_path(patch).read_text(encoding="utf-8") == "task diff"
 
 
 def test_two_concurrent_main_tasks_same_file_auto_recover_and_merge(tmp_path: Path):

@@ -7,31 +7,10 @@ import os
 import shutil
 from pathlib import Path
 
+from filesystem_paths import io_path, windows_extended_path
 from project_registry import path_key
 
 DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024
-
-
-def _windows_extended_path(path: Path | str) -> Path:
-    value = Path(path)
-    if os.name != "nt" or not value.is_absolute():
-        return value
-    text = str(value)
-    if text.startswith("\\\\?\\"):
-        return value
-    if text.startswith("\\\\"):
-        return Path("\\\\?\\UNC\\" + text[2:])
-    return Path("\\\\?\\" + text)
-
-
-def io_path(path: Path | str) -> Path:
-    value = Path(path)
-    if os.name != "nt":
-        return value
-    text = str(value)
-    if text.startswith("\\\\?\\") or not value.is_absolute() or len(text) < 240:
-        return value
-    return _windows_extended_path(value)
 
 
 def same_path(left: Path | str, right: Path | str) -> bool:
@@ -79,7 +58,7 @@ def remove_path(path: Path) -> None:
     if value.is_symlink() or value.is_file():
         value.unlink(missing_ok=True)
         return
-    tree = _windows_extended_path(logical.absolute()) if os.name == "nt" else value
+    tree = windows_extended_path(logical.absolute()) if os.name == "nt" else value
     if tree.exists():
         shutil.rmtree(tree)
 
