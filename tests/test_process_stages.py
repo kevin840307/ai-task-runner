@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from filesystem_paths import io_path
 from runner.config.runtime import RuntimeConfig
 from runner.runtime.process_runner import ProcessResult
 from runner.runtime.run_state import RunState
@@ -39,16 +43,28 @@ def test_command_supports_python_and_validator_placeholders(monkeypatch, tmp_pat
     assert calls[1][2] == 20
 
 
-def test_command_validation_cleans_work_paths(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "long_path",
+    [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows path limit"))],
+)
+def test_command_validation_cleans_work_paths(monkeypatch, tmp_path, long_path):
     import runner.workflow.stages.command_stage as command_stage
-    ctx = context(tmp_path)
+
+    project = tmp_path
+    if long_path:
+        project /= "x" * (225 - len(str(project)) - 1)
+        project.mkdir()
+    ctx = context(project)
     reports = ctx.work / "validator-reports"
-    reports.mkdir()
-    (reports / "old.txt").write_text("old", encoding="utf-8")
+    old_report = reports / "validator" / "previous-validation.txt"
+    io_path(old_report.parent).mkdir(parents=True)
+    io_path(old_report).write_text("old", encoding="utf-8")
+    if long_path:
+        assert len(str(old_report)) > 260
     monkeypatch.setattr(command_stage, "run_process", lambda *a, **k: ProcessResult("OK", 0))
     stage = create_stage({"type":"command","name":"validate","status":"Validate","command":"fake","result_kind":"validation"})
     assert stage.run(ctx).status == "pass"
-    assert not reports.exists()
+    assert not io_path(reports).exists()
 
 
 def test_shared_process_runner_maps_nonzero_to_fail(monkeypatch, tmp_path):

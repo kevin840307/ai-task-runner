@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Sequence
 
 from ...errors import ConfigurationError, RunnerError
 from ...runtime.process_runner import run_process
+from ...utils import remove_path
 from ..contracts import MODE_WRITE, StageContext, StageMode, StageResult
 
 
@@ -174,10 +174,8 @@ def _clean_work_paths(work: Path, values: list[str]) -> None:
             path.relative_to(root)
         except ValueError as error:
             raise RunnerError(f"clean_work path escapes work directory: {value}") from error
-        if not path.exists() and not path.is_symlink():
-            continue
         try:
-            path.unlink() if path.is_symlink() or path.is_file() else shutil.rmtree(path)
+            remove_path(path)
         except OSError as error:
             raise RunnerError(f"failed to clean work path {value}: {error}") from error
 
