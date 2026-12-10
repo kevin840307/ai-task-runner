@@ -3670,7 +3670,13 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             for key in ("x", "y", "width", "height"):
                 assert abs(chat_before[key] - chat_during[key]) <= 1
 
-            page.locator(".task-workspace-row-edit").first.click()
+            active_field = page.locator(".task-workspace-row-edit").first.evaluate("""async (edit) => {
+                edit.click();
+                document.querySelector('#taskWorkspacePrompt').focus();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                return document.activeElement.id;
+            }""")
+            assert active_field == "taskWorkspacePrompt"
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK EDITOR'")
             assert page.evaluate(
                 "window.__sharedTaskWorkspaceShell === document.querySelector('#taskWorkspaceShell')"

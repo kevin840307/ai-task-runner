@@ -683,11 +683,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     });
   }
 
-  function focusEditorTitleSoon(owner = state) {
-    window.setTimeout(() => {
-      if (state !== owner || state?.route !== "editor") return;
-      byId("taskWorkspaceItemTitle")?.focus({ preventScroll: true });
-    }, 0);
+  function focusEditorTitle() {
+    byId("taskWorkspaceItemTitle")?.focus({ preventScroll: true });
   }
 
   async function openPromptsFromWorkspace() {
@@ -1036,9 +1033,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     state.editorMode = "edit";
     state.route = "editor";
     state.index = index;
-    const owner = state;
     render();
-    focusEditorTitleSoon(owner);
+    focusEditorTitle();
   }
 
   function taskMutationBlockedReason(task = state?.task) {
@@ -2199,9 +2195,9 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         setProjectDropdownOpen(true);
       });
       project.addEventListener("change", () => applyProject(project.value));
-      project.addEventListener("blur", () => setTimeout(() => {
-        if (!projectDropdown.matches(":hover")) setProjectDropdownOpen(false);
-      }, 0));
+      projectCombo.addEventListener("focusout", (event) => {
+        if (!projectCombo.contains(event.relatedTarget)) setProjectDropdownOpen(false);
+      });
       project.addEventListener("keydown", (event) => {
         if (event.key !== "Escape" || projectDropdown.hidden) return;
         event.preventDefault();
@@ -3143,9 +3139,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     state.editorReturn = "list";
     state.editorMode = "create";
     state.route = "editor";
-    const owner = state;
     render();
-    focusEditorTitleSoon(owner);
+    focusEditorTitle();
   }
 
   function addTaskListItem() {
@@ -3162,9 +3157,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     state.editorMode = "create";
     state.error = "";
     state.route = "editor";
-    const owner = state;
     render();
-    focusEditorTitleSoon(owner);
+    focusEditorTitle();
   }
 
   function renderDurableTaskList() {
@@ -3550,11 +3544,10 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     state.error = "";
     state.fieldErrors = {};
     state.route = "editor";
-    const owner = state;
     render();
     if (state.editorReturn === "list") captureDurableTaskEditorBaseline();
     else clearDurableTaskEditorBaseline();
-    focusEditorTitleSoon(owner);
+    focusEditorTitle();
   }
 
   function render() {
@@ -4065,7 +4058,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         title.select?.();
       }, 0);
     } else {
-      focusEditorTitleSoon(newDraftState);
+      focusEditorTitle();
     }
     void loadProjectOptions();
     void loadWorkspaceOptions();
@@ -4104,10 +4097,9 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       projectOptions: [],
       projectOptionsLoading: false,
     };
-    const draftState = state;
     showNow();
     render();
-    if (draftState.route === "editor") focusEditorTitleSoon(draftState);
+    if (state.route === "editor") focusEditorTitle();
     void loadProjectOptions();
     void loadWorkspaceOptions();
   }
