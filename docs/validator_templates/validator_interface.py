@@ -19,6 +19,11 @@ import traceback
 from pathlib import Path
 from typing import Iterable
 
+try:
+    from filesystem_paths import io_path
+except ModuleNotFoundError:  # A copied validator helper can run without the Runner.
+    from pathlib import Path as io_path
+
 
 DEFAULT_STDOUT_ITEMS = 8
 
@@ -76,10 +81,10 @@ class ValidatorReport:
         self.warnings.append(self._finding(code, title, details, fix, report_name, report_content))
 
     def write_report(self, name: str, content: str | Iterable[object]) -> Path:
-        self.report_dir.mkdir(parents=True, exist_ok=True)
+        io_path(self.report_dir).mkdir(parents=True, exist_ok=True)
         path = self.report_dir / name
         text = content if isinstance(content, str) else "\n".join(str(item) for item in content)
-        path.write_text(text.rstrip() + "\n", encoding="utf-8")
+        io_path(path).write_text(text.rstrip() + "\n", encoding="utf-8")
         return path
 
     def finish(self) -> int:

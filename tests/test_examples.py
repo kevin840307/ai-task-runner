@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
+from docs.validator_templates.validator_interface import ValidatorReport
+from filesystem_paths import io_path
 from runner.config.runtime import RuntimeConfig
 from runner.script import load_yaml_script
 from runner.script import build_script_item_config
@@ -25,6 +29,21 @@ EXPECTED = {
     "10_skill_prompt_review_workflow",
     "11_regression_workflow_demo",
 }
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path limit")
+def test_example_validator_report_supports_long_paths(tmp_path, monkeypatch):
+    monkeypatch.delenv("AI_TASK_RUNNER_WORK_DIR", raising=False)
+    project = tmp_path
+    while len(str(project)) < 215:
+        project /= "worktree-" + "x" * 21
+    io_path(project).mkdir(parents=True)
+    report = ValidatorReport(project)
+
+    assert report.finish() == 0
+    summary = report.report_dir / "summary.txt"
+    assert len(str(summary)) > 260
+    assert "VALIDATION_PASSED" in io_path(summary).read_text(encoding="utf-8")
 
 
 def test_example_inventory_and_batch_launcher():
