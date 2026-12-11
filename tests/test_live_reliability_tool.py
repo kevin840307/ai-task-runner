@@ -1761,15 +1761,24 @@ def test_yaml_list_endurance_failure_reports_first_failed_child(
     assert "health.txt=<missing>" in message
 
 
+@pytest.mark.parametrize(
+    "first_item_stage_retries",
+    [live.DEFAULT_PER_SESSION_ATTEMPTS, live.DEFAULT_STAGE_RETRIES],
+)
 def test_yaml_list_resume_probe_accepts_first_item_completion_event(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    first_item_stage_retries: int,
 ):
     class FakeProcess:
         pid = 12345
 
         def __init__(self, command, **options):
             batch = Path(command[command.index("--project-root") + 1])
+            script = Path(command[command.index("--script") + 1])
+            items = json.loads(script.read_text(encoding="utf-8"))
+            assert items[0]["stage_retries"] == first_item_stage_retries
+            assert "stage_retries" not in items[1]
             item = batch / "item-1"
             (item / "health.txt").write_text(live.EXPECTED, encoding="utf-8")
             options["stdout"].write(
@@ -1837,7 +1846,11 @@ def test_yaml_list_resume_probe_accepts_first_item_completion_event(
     monkeypatch.setattr(live, "terminate", fake_terminate)
     monkeypatch.setattr(live, "run_command", fake_run)
 
-    live.yaml_list_resume_probe(settings(tmp_path), tmp_path)
+    live.yaml_list_resume_probe(
+        settings(tmp_path),
+        tmp_path,
+        first_item_stage_retries=first_item_stage_retries,
+    )
 
 
 def test_yaml_list_resume_probe_reports_worker_exit_before_checkpoint(

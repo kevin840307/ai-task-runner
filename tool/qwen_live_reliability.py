@@ -31,7 +31,7 @@ LIVE_CONCURRENT_CONFLICT_DEMO = ROOT / "examples" / "13_concurrent_worktree_conf
 EXPECTED = "AI Task Runner live probe passed."
 
 from runner.agent.qwen import qwen_user_settings_path
-from runner.config.defaults import DEFAULT_PER_SESSION_ATTEMPTS, MAX_TRANSITION_HISTORY
+from runner.config.defaults import DEFAULT_PER_SESSION_ATTEMPTS, DEFAULT_STAGE_RETRIES, MAX_TRANSITION_HISTORY
 from runner.workflow.loader import WORKFLOWS as RUNNER_WORKFLOWS
 
 WORKFLOWS = {
@@ -4122,6 +4122,8 @@ def yaml_list_resume_probe(
     settings: Settings,
     root: Path,
     name: str = "yaml-list-resume-probe",
+    *,
+    first_item_stage_retries: int = DEFAULT_PER_SESSION_ATTEMPTS,
 ) -> None:
     batch = root / name
     batch.mkdir()
@@ -4135,8 +4137,7 @@ def yaml_list_resume_probe(
             "project_root": projects[0].name,
             "validator": str(projects[0] / "validation.py"),
             "validator_args": ["--case-token", "ITEM-1"],
-            # Leave one retry available after the first session is exhausted.
-            "stage_retries": DEFAULT_PER_SESSION_ATTEMPTS,
+            "stage_retries": first_item_stage_retries,
             "retry_delay": 0,
         },
         {
@@ -5333,11 +5334,13 @@ def soak(settings: Settings, root: Path, hours: float) -> SoakResult:
             )
 
         if every_nth(settings.soak_yaml_every, run_number):
+            # Exercise the normal session recovery policy under the probe's deadline.
             with run_endpoint(settings, sandboxed):
                 yaml_list_resume_probe(
                     run_settings,
                     root,
                     f"soak-yaml-{run_number:04d}",
+                    first_item_stage_retries=DEFAULT_STAGE_RETRIES,
                 )
             result = replace(result, yaml_runs=result.yaml_runs + 1)
 
