@@ -67,6 +67,7 @@ def test_live_qwen_conflict_demo_checks_file_before_delivery(
     assert "--validator-arg=BASE" in command
     assert "--validator-arg=TASK_A" in command
     assert command[command.index("--agent-timeout") + 1] == "123"
+    assert "--stage-retries" not in command
 
 
 def test_live_qwen_conflict_bat_calls_real_qwen_not_mock_agent() -> None:

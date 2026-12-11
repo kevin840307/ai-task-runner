@@ -130,8 +130,6 @@ def _runner_command(
         "--command",
         qwen_command,
         "--force-new",
-        "--stage-retries",
-        "1",
         "--max-cycles",
         "2",
         "--retry-delay",
