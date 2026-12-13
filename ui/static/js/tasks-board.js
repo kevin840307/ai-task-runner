@@ -1,3 +1,5 @@
+import { lifecycleStatus, renderRuntimeStatus, taskRuntimeStatus } from "./runtime-status.js";
+
 const FILTER_KEY = "ai-task-runner.tasks-project-filter.v1";
 const LIFECYCLES = ["new", "ongoing", "paused", "closed"];
 
@@ -19,6 +21,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
   let taskContextTask = null;
   let taskContextReturnFocus = null;
   const byId = (id) => document.getElementById(id);
+  const tr = (key, fallback) => window.I18n?.t?.(key, fallback) ?? fallback;
   const requestId = (prefix) => prefix + ":" + (globalThis.crypto?.randomUUID?.() || (Date.now() + "-" + Math.random().toString(16).slice(2)));
 
   function projects() {
@@ -98,9 +101,8 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
     const count = scoped.filter(taskIsRunning).length;
     const badge = byId("tasksRunningCount");
     const filter = byId("tasksRunningFilterButton");
-    if (badge) badge.textContent = count + " Running";
+    if (badge) badge.textContent = String(count);
     if (filter) {
-      filter.textContent = runningOnly ? "顯示全部" : "只看執行中";
       filter.classList.toggle("active", runningOnly);
       filter.setAttribute("aria-pressed", String(runningOnly));
     }
@@ -171,30 +173,23 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       || Boolean(workspace.worktree_path);
   }
 
-  function runtimeClass(task) {
-    const status = String(task?.status || "new");
-    const phase = String(task?.run?.phase || "").toLowerCase();
-    if (status === "closed") return "done";
-    if (status === "paused") return "stopped";
-    if (status === "ongoing" && /(recover|conflict|attention)/.test(phase)) return "recover";
-    if (status === "ongoing") return "running";
-    return "idle";
+  function taskRuntimeBadge(task, status, className) {
+    const badge = document.createElement("span");
+    badge.className = className;
+    if (status.key === "waiting_merge") badge.classList.add("pending");
+    if (status.key === "attention") badge.classList.add("attention");
+    renderRuntimeStatus(badge, status, tr);
+    const detail = String(task?.run?.error || task?.runner_runtime?.last_error || "").trim();
+    if (detail && (status.tone === "warning" || status.tone === "error")) badge.title = detail;
+    return badge;
   }
 
-  function runtimeLabel(task) {
-    const cls = runtimeClass(task);
-    if (cls === "done") return "Completed";
-    if (cls === "stopped") return "Stopped";
-    if (cls === "recover") return "Recovering";
-    if (cls === "running") return "Running";
-    return "Idle";
-  }
-
-  function taskProjectSummary(task) {
+  function taskProjectSummary(task, showSingle = true) {
     const items = taskItems(task);
     const refs = [...new Set(items.map((item) => String(item?.project || "").trim()).filter(Boolean))];
-    if (refs.length === 1) return shortProjectName(refs[0]);
     if (refs.length > 1) return refs.length + " Projects";
+    if (!showSingle) return "";
+    if (refs.length === 1) return shortProjectName(refs[0]);
     return String(task?._project_name || "Project");
   }
 
@@ -335,7 +330,8 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
   function taskCard(task) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "tasks-board-card" + (taskUsesWorktree(task) ? " worktree-card" : "");
+    const usesWorktree = taskUsesWorktree(task);
+    button.className = "tasks-board-card" + (usesWorktree ? " worktree-card" : "");
     button.dataset.taskId = String(task.task_id || "");
     button.draggable = true;
 
@@ -348,47 +344,35 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
     const handle = document.createElement("span");
     handle.className = "tasks-board-card-handle";
     handle.textContent = "⠿";
+    handle.setAttribute("aria-hidden", "true");
     const title = document.createElement("strong");
     title.className = "tasks-board-card-title";
     title.textContent = String(task.title || task.task_id || "Task");
-    const runtime = document.createElement("span");
-    runtime.className = "tasks-board-runtime " + runtimeClass(task);
-    runtime.textContent = runtimeLabel(task);
-    top.append(handle, title, runtime);
+    title.title = title.textContent;
+    const status = taskRuntimeStatus(task);
+    const runtime = taskRuntimeBadge(task, status, "tasks-board-runtime");
+    top.append(handle, title);
+    if (status.key !== "idle" && status.key !== "completed") top.append(runtime);
 
     const prompt = document.createElement("span");
     prompt.className = "tasks-board-card-prompt";
-    prompt.textContent = String(items[0]?.prompt || items[0]?.goal_file || "");
+    const description = String(items[0]?.prompt || "").trim();
+    if (description !== title.textContent.trim()) prompt.textContent = description;
 
     const meta = document.createElement("span");
     meta.className = "tasks-board-card-meta";
-    const workspaceTag = document.createElement("span");
-    workspaceTag.className = "tasks-board-tag" + (taskUsesWorktree(task) ? " worktree" : "");
-    workspaceTag.textContent = taskUsesWorktree(task)
-      ? "WORKTREE"
-      : String(items[0]?.workspace || "auto").toUpperCase();
-    meta.appendChild(workspaceTag);
-
-    const projectRefs = [...new Set(items.map((item) => String(item?.project || "").trim()).filter(Boolean))];
-    if (projectRefs.length > 1) {
-      const multi = document.createElement("span");
-      multi.className = "tasks-board-tag";
-      multi.textContent = projectRefs.length + " Projects";
-      multi.title = projectRefs.join(" · ");
-      meta.appendChild(multi);
+    if (usesWorktree) {
+      const workspaceTag = document.createElement("span");
+      workspaceTag.className = "tasks-board-tag worktree";
+      workspaceTag.textContent = "Worktree";
+      meta.append(workspaceTag);
     }
-    const workflow = String(items[0]?.workflow || "").trim();
-    if (workflow) {
-      const workflowTag = document.createElement("span");
-      workflowTag.className = "tasks-board-tag";
-      workflowTag.textContent = workflow;
-      meta.appendChild(workflowTag);
-    }
-    if (items.length > 1) {
-      const countTag = document.createElement("span");
-      countTag.className = "tasks-board-tag";
-      countTag.textContent = items.length + " tasks";
-      meta.appendChild(countTag);
+    const projectLabel = taskProjectSummary(task, selected.size > 1);
+    if (projectLabel) {
+      const projectTag = document.createElement("span");
+      projectTag.className = "tasks-board-tag";
+      projectTag.textContent = projectLabel;
+      meta.append(projectTag);
     }
 
     const foot = document.createElement("span");
@@ -403,17 +387,30 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
     const progressText = document.createElement("span");
     progressText.textContent = completed + " / " + items.length;
     progress.append(bar, progressText);
-    const id = document.createElement("span");
-    id.textContent = String(task.task_id || "");
-    foot.append(progress, id);
+    foot.append(progress);
 
-    button.append(top, prompt, meta, foot);
-    button.title = String(task?.status || "") === "new" ? "Open Task list" : "Open Task info";
+    button.append(top);
+    if (runtime.title) {
+      const detail = document.createElement("span");
+      detail.className = "tasks-board-card-detail";
+      detail.textContent = runtime.title;
+      button.append(detail);
+    } else if (prompt.textContent) {
+      button.append(prompt);
+    }
+    if (meta.childElementCount) button.append(meta);
+    if (items.length) button.append(foot);
+    button.title = status.action === "merge"
+      ? tr("runtime.merge_details", "View merge details")
+      : status.action === "validation"
+      ? tr("runtime.validation_details", "View validation details")
+      : (String(task?.status || "") === "new" ? "Open Task list" : "Open Task info");
     button.addEventListener("click", () => {
       if (!button.classList.contains("dragging")) {
         openTask?.(task, {
           returnFocus: button,
           route: String(task?.status || "") === "new" ? "list" : "info",
+          focus: status.action,
         });
       }
     });
@@ -538,7 +535,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
 
       const lifecycle = document.createElement("span");
       lifecycle.className = "tasks-list-status";
-      lifecycle.textContent = String(task.status || "new").toUpperCase();
+      renderRuntimeStatus(lifecycle, lifecycleStatus(task.status), tr);
 
       const copy = document.createElement("span");
       copy.className = "tasks-list-copy";
@@ -552,9 +549,8 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       count.className = "tasks-list-count";
       count.textContent = String(taskItems(task).length);
 
-      const runtime = document.createElement("span");
-      runtime.className = "tasks-list-runtime " + runtimeClass(task);
-      runtime.textContent = runtimeLabel(task);
+      const status = taskRuntimeStatus(task);
+      const runtime = taskRuntimeBadge(task, status, "tasks-list-runtime");
 
       const project = document.createElement("span");
       project.className = "tasks-list-project";
@@ -565,10 +561,15 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       progress.textContent = String(task.completed_item_count || 0) + " / " + String(taskItems(task).length);
 
       button.append(lifecycle, copy, count, runtime, project, progress);
-      button.title = String(task?.status || "") === "new" ? "Open Task list" : "Open Task info";
+      button.title = status.action === "merge"
+      ? tr("runtime.merge_details", "View merge details")
+      : status.action === "validation"
+      ? tr("runtime.validation_details", "View validation details")
+      : (String(task?.status || "") === "new" ? "Open Task list" : "Open Task info");
       button.addEventListener("click", () => openTask?.(task, {
         returnFocus: button,
         route: String(task?.status || "") === "new" ? "list" : "info",
+        focus: status.action,
       }));
       button.addEventListener("dblclick", () => openTask?.(task, {
         returnFocus: button,

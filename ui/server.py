@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from product_settings import GlobalSettingsStore
 import task_backend
+from workspace import WorkspaceProjectGitSetupError, WorkspaceProjectNotTrackedError
 
 
 try:
@@ -120,7 +121,7 @@ class UIState(ProjectRuntimeMixin, WorkflowStudioMixin, WorkflowBuilderMixin):
         self.chat_agent = ChatAgentService(self.repo_root)
         self.agent_capabilities = AgentCapabilityService(self.repo_root)
         self.agent_settings = AgentSettingsService(self.repo_root)
-        self.project_preferences = ProjectPreferences()
+        self.project_preferences = ProjectPreferences(self.global_settings.get)
         self.task_drafts = TaskDraftService(
             self.repo_root,
             workflow_requirements=self._task_workflow_requirements,
@@ -383,18 +384,7 @@ class Handler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/settings":
                 return self._json(self.state.global_settings.update(body))
             if parsed.path == "/api/projects/add":
-                project_info = self.state.add_project(str(body.get("path", "")))
-                project = Path(project_info["path"]).resolve()
-                if not self.state.project_preferences.get(project).get("exists"):
-                    defaults = self.state.global_settings.get()["defaults"]
-                    self.state.project_preferences.update(project, {
-                        "agent": defaults["agent"],
-                        "model": defaults["model"],
-                        "mode": defaults["mode"],
-                        "reasoning": defaults["reasoning"],
-                        "workflow": defaults["workflow"],
-                    })
-                return self._json(project_info)
+                return self._json(self.state.add_project(str(body.get("path", ""))))
             if parsed.path == "/api/projects/remove":
                 self.state.remove_project(str(body.get("path", "")))
                 return self._json({"ok": True})
@@ -622,6 +612,7 @@ class Handler(SimpleHTTPRequestHandler):
                     model=str(preferences.get("model") or ""),
                     mode=str(preferences.get("mode") or "auto"),
                     reasoning=str(preferences.get("reasoning") or ""),
+                    ask_enabled=preferences["chat_ask_enabled"],
                     request_id=str(body.get("request_id", "")),
                 ))
             if parsed.path == "/api/chat/turn/cancel":
@@ -633,6 +624,8 @@ class Handler(SimpleHTTPRequestHandler):
                 ))
             if parsed.path == "/api/chat/ask/demo":
                 project = self._project(body)
+                if not self.state.project_preferences.get(project)["chat_ask_enabled"]:
+                    raise ValueError("Interactive questions are disabled in this project's Chat settings")
                 return self._json(self.state.chat_service.create_ask(
                     project,
                     str(body.get("session_id", "")),
@@ -876,6 +869,18 @@ class Handler(SimpleHTTPRequestHandler):
                 project = self._optional_project(str(body.get("project", "")))
                 return self._json(self.state.studio_check(str(body.get("id", "")), str(body.get("content", "")), project))
             self.send_error(HTTPStatus.NOT_FOUND)
+        except WorkspaceProjectGitSetupError as exc:
+            self._api_error(
+                exc,
+                status=HTTPStatus.CONFLICT,
+                code=(
+                    "task_project_not_tracked"
+                    if isinstance(exc, WorkspaceProjectNotTrackedError)
+                    else "task_project_git_setup_required"
+                ),
+                retryable=False,
+                request_id=str(body.get("request_id", "")),
+            )
         except ValueError as exc:
             self._api_error(
                 exc,

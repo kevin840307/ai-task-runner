@@ -43,6 +43,8 @@ Chat state 依 Project 儲存在 `.ai-task-runner/ui/chat/`。Message history �
 | Task Workspace result / direct merge / explicit Publish / cleanup | `/api/tasks`、`/api/tasks/merge`、`/api/tasks/publish`、`/api/tasks/cleanup` |
 | Project Agent/Model/Mode/Reasoning/Workflow | Project preferences + backend capability/catalog APIs |
 
+專案執行設定沿用目前的全域預設，直到專案儲存自訂值。偏好設定回應會標示每個欄位的來源，分別為 `global`、`project` 或 `agent`。選擇的 Agent 或模型與全域值不相容時，相關設定採用 Agent 預設。提交 `inherit_defaults: true` 會清除專案執行設定的自訂值，並保留驗證器設定。
+
 Event feed 採 bounded durable polling，因為現有 UI 已擁有 non-overlapping polling。這不會建立第二套 SSE/WebSocket connection manager，而且 Chat event 與 Runner runtime event 保持分離。
 
 Qwen 對話執行時，Queue 狀態可包含有長度上限的公開回覆預覽與目前工具類別。預覽只屬於當前回合，回合結束即清除。最終回覆仍由既有的訊息流程保存。

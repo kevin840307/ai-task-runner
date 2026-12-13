@@ -14,6 +14,14 @@ class WorkspaceBlockedError(WorkspaceError):
     """Requested workspace policy is valid but cannot start right now."""
 
 
+class WorkspaceProjectGitSetupError(WorkspaceError):
+    """The selected Project needs a Git checkout with an initial commit."""
+
+
+class WorkspaceProjectNotTrackedError(WorkspaceProjectGitSetupError):
+    """A nested Project is absent from the Git commit used for its workspace."""
+
+
 @dataclass(frozen=True)
 class WorkspaceResolution:
     requested_mode: str
@@ -22,6 +30,28 @@ class WorkspaceResolution:
 
     def as_dict(self) -> dict[str, str]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class LocalWorkspace:
+    task_id: str
+    run_number: int
+    requested_mode: str
+    project_root: Path
+
+    effective_mode = "main"
+
+    @property
+    def work_dir(self) -> str:
+        return (Path(".ai-task-runner") / "task-runs" / f"{self.task_id}-r{self.run_number}").as_posix()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "kind": "local",
+            "project_root": str(self.project_root),
+            "effective_mode": self.effective_mode,
+        }
 
 
 @dataclass(frozen=True)

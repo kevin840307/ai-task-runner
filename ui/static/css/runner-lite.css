@@ -16,6 +16,7 @@ body {
      that behavior with production's html{overflow:hidden}. */
   scrollbar-gutter: stable;
 }
+body.projects-collapsed { grid-template-columns: var(--rail-collapsed) minmax(0, 1fr); }
 [hidden] { display: none !important; }
 
 /* One app view owns the full viewport-height workspace. This deliberately

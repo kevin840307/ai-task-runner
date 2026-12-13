@@ -1,0 +1,12 @@
+:root {
+  --ui-font: "Segoe UI", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif;
+  --ui-font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --ui-text-caption: 0.75rem;
+  --ui-text-label: 0.8125rem;
+  --ui-text-body: 0.875rem;
+  --ui-text-section: 1rem;
+  --ui-text-title: 1.25rem;
+  --ui-leading-body: 1.5;
+  --ui-leading-tight: 1.3;
+  --ui-control-height: 2.25rem;
+}

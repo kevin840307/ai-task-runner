@@ -1,4 +1,5 @@
-import { renderTaskRuntimePanel } from "./task-runtime-panel.js";
+import { lifecycleStatus as taskLifecycleStatus, mergeRuntimeStatus, renderRuntimeStatus, runtimeStatus, taskRuntimeStatus } from "./runtime-status.js";
+import { appendTaskRuntimeSummary, renderTaskRuntimePanel } from "./task-runtime-panel.js";
 
 function cloneDraft(value) {
   if (globalThis.structuredClone) return globalThis.structuredClone(value);
@@ -13,7 +14,6 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
   let restoreFocus = null;
   let createMenu = null;
   let createContext = null;
-  let createMenuOpenedAt = -Infinity;
   let taskContextMenu = null;
   let taskContextState = null;
   let workspaceOptionsToken = 0;
@@ -321,118 +321,286 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
   }
 
   function closeCreateMenu() {
+    if (createContext?.saving) return;
+    if (createMenu?.open) createMenu.close();
     if (createMenu) createMenu.hidden = true;
     createContext = null;
-    createMenuOpenedAt = -Infinity;
   }
 
   function ensureCreateMenu() {
     if (createMenu) return createMenu;
-    createMenu = document.createElement("div");
-    createMenu.id = "taskCreateMenu";
-    createMenu.className = "task-create-menu";
-    createMenu.hidden = true;
-    createMenu.setAttribute("role", "menu");
-    for (const [kind, iconText, labelKey, labelFallback, descriptionKey, descriptionFallback] of [
-      ["task", "＋", "task.type_task", "Task", "task.create_task_desc", "Create one Task. Opens the shared Task Editor."],
-      ["list", "≡", "task.type_list", "Task List", "task.create_list_desc", "Create a Task List workspace, then add Tasks inside it."],
-    ]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.dataset.taskCreateKind = kind;
-      button.setAttribute("role", "menuitem");
-      const icon = document.createElement("span");
-      icon.className = "task-create-menu-icon";
-      icon.setAttribute("aria-hidden", "true");
-      icon.textContent = iconText;
-      const copy = document.createElement("span");
-      copy.className = "task-create-menu-copy";
-      const strong = document.createElement("strong");
-      strong.dataset.taskCreateLabelKey = labelKey;
-      strong.dataset.taskCreateLabelFallback = labelFallback;
-      strong.textContent = tr(labelKey, labelFallback);
-      const small = document.createElement("small");
-      small.dataset.taskCreateDescriptionKey = descriptionKey;
-      small.dataset.taskCreateDescriptionFallback = descriptionFallback;
-      small.textContent = tr(descriptionKey, descriptionFallback);
-      copy.append(strong, small);
-      button.append(icon, copy);
-      button.addEventListener("click", () => {
-        const context = createContext;
-        closeCreateMenu();
-        if (!context) return;
-        openNew({ ...context, list: kind === "list" });
-      });
-      createMenu.appendChild(button);
-    }
-    document.body.appendChild(createMenu);
-    document.addEventListener("mousedown", (event) => {
-      if (!createMenu || createMenu.hidden) return;
-      if (createMenu.contains(event.target) || createContext?.anchor?.contains?.(event.target)) return;
+    const menu = document.createElement("dialog");
+    menu.id = "taskCreateMenu";
+    menu.className = "task-create-guide";
+    menu.hidden = true;
+    menu.setAttribute("aria-labelledby", "taskCreateTitle");
+    menu.innerHTML = `
+      <div class="task-create-guide-head">
+        <h2 id="taskCreateTitle" data-create-copy="task.new">New Task</h2>
+        <button id="taskCreateClose" type="button" aria-label="Close">×</button>
+      </div>
+      <label class="task-create-request">
+        <span data-create-copy="task.create_request">What do you want to do?</span>
+        <textarea id="taskCreateRequest" rows="4" maxlength="24000" required></textarea>
+      </label>
+      <div class="task-create-kinds" role="group" aria-labelledby="taskCreateTitle">
+        <button type="button" data-task-create-kind="task" aria-pressed="true" data-create-copy="task.create_single">Single task</button>
+        <button type="button" data-task-create-kind="list" aria-pressed="false" data-create-copy="task.type_list">Task List</button>
+      </div>
+      <div class="task-create-list" hidden>
+        <div class="task-create-list-items"></div>
+        <button id="taskCreateAddItem" type="button" data-create-copy="task.create_add_item">Add another task</button>
+      </div>
+      <details class="task-create-settings">
+        <summary>
+          <strong data-create-copy="task.create_settings">Run settings</strong>
+          <span class="task-create-setting-preview">
+            <span><span data-create-copy="task.workflow">Workflow</span> · <b id="taskCreateWorkflowSummary"></b></span>
+            <span><span data-create-copy="chat.agent">Agent</span> · <b id="taskCreateAgentSummary"></b></span>
+            <span><span data-create-copy="task.create_workspace">Execution mode</span> · <b id="taskCreateWorkspaceSummary"></b></span>
+          </span>
+        </summary>
+        <div class="task-create-settings-fields">
+          <label><span data-create-copy="task.workflow">Workflow</span><select id="taskCreateWorkflow"></select></label>
+          <label><span data-create-copy="chat.agent">Agent</span><select id="taskCreateAgent"></select></label>
+          <label><span data-create-copy="task.create_workspace">Execution mode</span><select id="taskCreateWorkspace"></select></label>
+        </div>
+      </details>
+      <p id="taskCreateSettingsError" role="status" hidden></p>
+      <p class="task-create-error" role="alert" hidden></p>
+      <div class="task-create-actions">
+        <button id="taskCreateAdvanced" type="button" class="ghost" data-create-copy="task.create_advanced">Advanced editor</button>
+        <button id="taskCreateSubmit" type="button" class="primary">Create Task</button>
+      </div>`;
+    document.body.appendChild(menu);
+    createMenu = menu;
+    menu.addEventListener("input", () => {
+      menu.querySelector(".task-create-error").hidden = true;
+      renderCreateSummary();
+    });
+    byId("taskCreateAddItem").addEventListener("click", () => addCreateListItem().focus());
+    byId("taskCreateAdvanced").addEventListener("click", () => openNew(readCreateOptions()));
+    byId("taskCreateSubmit").addEventListener("click", () => void submitSimpleTask());
+    byId("taskCreateClose").addEventListener("click", closeCreateMenu);
+    menu.addEventListener("cancel", (event) => {
+      event.preventDefault();
       closeCreateMenu();
     });
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && createMenu && !createMenu.hidden) {
-        event.preventDefault();
-        event.stopPropagation();
-        const anchor = createContext?.anchor;
-        closeCreateMenu();
-        anchor?.focus?.();
-      }
-    }, true);
-    window.addEventListener("resize", closeCreateMenu);
-    window.addEventListener("scroll", () => {
-      if (!createMenu || createMenu.hidden) return;
-      const now = globalThis.performance?.now?.() ?? Date.now();
-      if (now - createMenuOpenedAt < 80) return;
-      closeCreateMenu();
-    }, true);
-    return createMenu;
+    menu.querySelectorAll("[data-task-create-kind]").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (!createContext || button.disabled) return;
+        menu.querySelector(".task-create-error").hidden = true;
+        createContext.list = button.dataset.taskCreateKind === "list";
+        if (createContext.list && !menu.querySelector(".task-create-list-items textarea")) addCreateListItem();
+        renderCreateSummary();
+      });
+    });
+    return menu;
   }
 
   function syncCreateMenuCopy() {
     if (!createMenu) return;
-    createMenu.querySelectorAll("[data-task-create-label-key]").forEach((node) => {
-      node.textContent = tr(node.dataset.taskCreateLabelKey, node.dataset.taskCreateLabelFallback || "");
+    createMenu.querySelectorAll("[data-create-copy]").forEach((node) => {
+      node.textContent = tr(node.dataset.createCopy, node.textContent);
     });
-    createMenu.querySelectorAll("[data-task-create-description-key]").forEach((node) => {
-      node.textContent = tr(node.dataset.taskCreateDescriptionKey, node.dataset.taskCreateDescriptionFallback || "");
+    byId("taskCreateClose").setAttribute("aria-label", tr("common.close", "Close"));
+  }
+
+  function setCreateOptions(id, choices, selected) {
+    const select = byId(id);
+    select.replaceChildren(...choices.map(({ value, label, disabled }) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      option.disabled = !!disabled;
+      return option;
+    }));
+    if (choices.some((option) => option.value === selected)) select.value = selected;
+  }
+
+  function addCreateListItem() {
+    const row = document.createElement("div");
+    const label = document.createElement("label");
+    const caption = document.createElement("span");
+    caption.dataset.createItemLabel = "";
+    const field = document.createElement("textarea");
+    field.rows = 2;
+    field.maxLength = byId("taskCreateRequest").maxLength;
+    label.append(caption, field);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", tr("task.create_remove_item", "Remove task"));
+    remove.onclick = () => {
+      row.remove();
+      const fields = createMenu.querySelectorAll(".task-create-list-items textarea");
+      if (!fields.length) addCreateListItem().focus();
+      else {
+        renderCreateSummary();
+        byId("taskCreateAddItem").focus();
+      }
+    };
+    row.append(label, remove);
+    createMenu.querySelector(".task-create-list-items").appendChild(row);
+    renderCreateSummary();
+    return field;
+  }
+
+  function readCreateOptions() {
+    const fields = [byId("taskCreateRequest")];
+    if (createContext.list) fields.push(...createMenu.querySelectorAll(".task-create-list-items textarea"));
+    return {
+      ...createContext,
+      requests: fields.map((field) => field.value.trim()),
+      workflow: byId("taskCreateWorkflow").value,
+      backend: byId("taskCreateAgent").value,
+      workspace: byId("taskCreateWorkspace").value,
+    };
+  }
+
+  function persistNewTask(project, draft, requestId) {
+    return api("/api/tasks/create", {
+      method: "POST",
+      body: JSON.stringify({ project, draft, request_id: requestId }),
     });
   }
 
-  function openCreateMenu({ anchor, project, workflows = [], prompts = [], workflow = "" }) {
+  async function submitSimpleTask() {
+    const context = createContext;
+    if (!context || byId("taskCreateSubmit").disabled) return;
+    const options = readCreateOptions();
+    const fingerprint = JSON.stringify([options.requests, options.workflow, options.backend, options.workspace]);
+    if (context.fingerprint !== fingerprint) {
+      context.fingerprint = fingerprint;
+      context.requestId = newRequestId("task-create");
+      context.draft = buildNewTaskDraft(options);
+    }
+    const note = createMenu.querySelector(".task-create-error");
+    note.hidden = true;
+    context.saving = true;
+    renderCreateSummary();
+    try {
+      const task = await persistNewTask(context.project, context.draft, context.requestId);
+      context.saving = false;
+      closeCreateMenu();
+      openTask(task, options);
+      byId("taskWorkspaceStartTask")?.focus();
+      onTaskChanged?.(task);
+    } catch (error) {
+      note.textContent = error.message;
+      note.hidden = false;
+    } finally {
+      context.saving = false;
+      if (createContext === context) renderCreateSummary();
+    }
+  }
+
+  function renderCreateSummary() {
+    if (!createContext) return;
+    for (const field of ["Workflow", "Agent", "Workspace"]) {
+      const option = byId("taskCreate" + field).selectedOptions[0];
+      byId("taskCreate" + field + "Summary").textContent = option?.textContent || "—";
+    }
+    const { list, loading, saving } = createContext;
+    createMenu.setAttribute("aria-busy", String(!!saving));
+    createMenu.querySelector(".task-create-list").hidden = !list;
+    createMenu.querySelectorAll("[data-task-create-kind]").forEach((button) => {
+      button.disabled = !!saving;
+      button.setAttribute("aria-pressed", String((button.dataset.taskCreateKind === "list") === list));
+    });
+    createMenu.querySelectorAll("[data-create-item-label]").forEach((label, index) => {
+      label.textContent = trf("task.create_item_number", { number: index + 2 }, "Task {number}");
+    });
+    for (const control of createMenu.querySelectorAll("textarea, #taskCreateAddItem, #taskCreateClose, .task-create-list-items button")) {
+      control.disabled = !!saving;
+    }
+    for (const control of createMenu.querySelectorAll("select")) control.disabled = !!(loading || saving);
+    const submit = byId("taskCreateSubmit");
+    submit.textContent = tr(saving ? "task.creating" : list ? "task.create_list" : "task.create",
+      saving ? "Creating…" : list ? "Create Task List" : "Create Task");
+    submit.disabled = !!(loading || saving || !byId("taskCreateWorkflow").value || readCreateOptions().requests.some((value) => !value));
+    byId("taskCreateAdvanced").disabled = !!(loading || saving);
+  }
+
+  async function loadCreateSettings(context) {
+    try {
+      const query = "?project=" + encodeURIComponent(context.project);
+      const [preferences, catalog, workspace] = await Promise.all([
+        api("/api/project/preferences" + query),
+        api("/api/backends" + query),
+        api("/api/tasks/workspace-options" + query),
+      ]);
+      if (createContext !== context) return;
+      context.preferences = preferences;
+      const defaultAgent = preferences.agent || catalog.default;
+      setCreateOptions("taskCreateAgent", [
+        { value: "", label: tr("task.create_project_agent", "Project Agent") + (defaultAgent ? " · " + defaultAgent : "") },
+        ...(catalog.backends || []).map((name) => ({ value: name, label: name })),
+      ], "");
+      const workspaceOptions = (workspace.options || []).map((row) => ({
+        value: row.value,
+        label: row.reason === "local_folder"
+          ? (row.value === "auto" ? "Auto → " : "") + tr("task.workspace_local", "Project folder")
+          : row.reason === "git_required"
+            ? tr("task.workspace_git_required", "Worktree · Git required")
+          : row.value === "auto" && row.effective_mode
+          ? "Auto → " + (row.effective_mode === "worktree" ? "Worktree" : "Main")
+          : { auto: "Auto", worktree: "Worktree", main: "Main" }[row.value]
+            + (row.enabled === false ? " · " + tr("task.create_workspace_busy", "Unavailable now") : ""),
+        disabled: row.enabled === false,
+      }));
+      if (workspaceOptions.length) setCreateOptions("taskCreateWorkspace", workspaceOptions, "auto");
+      byId("taskCreateAgent").disabled = false;
+      byId("taskCreateWorkspace").disabled = false;
+      const workflowSelect = byId("taskCreateWorkflow");
+      if (workflowSelect.value === context.initialWorkflow && preferences.workflow) {
+        workflowSelect.value = resolveWorkflowSelection(context.workflows, preferences.workflow);
+      }
+    } catch (error) {
+      if (createContext !== context) return;
+      const note = byId("taskCreateSettingsError");
+      note.textContent = tr("task.create_defaults_unavailable", "Could not confirm the current Agent or execution target. Project defaults will apply.") + " " + error.message;
+      note.hidden = false;
+    } finally {
+      if (createContext === context) {
+        context.loading = false;
+        renderCreateSummary();
+      }
+    }
+  }
+
+  function openCreateMenu({ anchor, project, workflows = [], prompts = [], workflow = "", prompt = "" }) {
     const projectPath = String(project || "").trim();
     if (!projectPath) {
       showError?.("Select a Project before creating a Task.", "New Task unavailable");
       return;
     }
     const menu = ensureCreateMenu();
+    if (menu.open) return;
     syncCreateMenuCopy();
-    if (!menu.hidden && createContext?.anchor === anchor) {
-      closeCreateMenu();
-      return;
-    }
-    createContext = {
-      anchor,
-      project: projectPath,
-      workflows: Array.isArray(workflows) ? workflows.slice() : [],
-      prompts: Array.isArray(prompts) ? prompts.slice() : [],
-      workflow: String(workflow || ""),
-      returnFocus: anchor,
-    };
+    const rows = workflows.filter((row) => !row?.hidden);
+    const initialWorkflow = resolveWorkflowSelection(rows, workflow);
+    createContext = { project: projectPath, workflows: rows, prompts, returnFocus: anchor, initialWorkflow, loading: true, list: false };
+    setCreateOptions("taskCreateWorkflow", rows.map((row) => ({
+      value: String(row.path || row.id || ""),
+      label: String(row.display_name || row.name || row.path || ""),
+    })), initialWorkflow);
+    setCreateOptions("taskCreateAgent", [{ value: "", label: tr("task.create_project_agent", "Project Agent") }], "");
+    setCreateOptions("taskCreateWorkspace", [{ value: "auto", label: "Auto" }], "auto");
+    byId("taskCreateAgent").disabled = true;
+    byId("taskCreateWorkspace").disabled = true;
+    const note = byId("taskCreateSettingsError");
+    note.textContent = rows.length ? "" : tr("task.create_no_workflow", "No Workflow is available for this Project.");
+    note.hidden = !!rows.length;
+    byId("taskCreateRequest").value = prompt;
+    menu.querySelector(".task-create-list-items").replaceChildren();
+    menu.querySelector(".task-create-error").hidden = true;
+    menu.querySelector("details").open = false;
     menu.hidden = false;
-    menu.style.visibility = "hidden";
-    const rect = anchor?.getBoundingClientRect?.() || { left: 16, top: 16, bottom: 16, right: 160 };
-    const width = 250;
-    const height = 112;
-    const gap = 6;
-    const left = Math.min(window.innerWidth - width - 10, Math.max(10, rect.right - width));
-    let top = rect.bottom + gap;
-    if (top + height > window.innerHeight - 10) top = Math.max(10, rect.top - height - gap);
-    menu.style.left = left + "px";
-    menu.style.top = top + "px";
-    menu.style.visibility = "";
-    createMenuOpenedAt = globalThis.performance?.now?.() ?? Date.now();
+    menu.showModal();
+    byId("taskCreateRequest").focus();
+    renderCreateSummary();
+    void loadCreateSettings(createContext);
   }
 
   function isDraftState() { return state?.kind === "draft"; }
@@ -1744,6 +1912,13 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     const listHost = document.createElement("div");
     listHost.className = "task-workspace-plan-list";
     if (!items.length) {
+      const request = state.creationDefaults?.prompt;
+      if (request) {
+        const preview = document.createElement("p");
+        preview.className = "task-workspace-list-request";
+        preview.textContent = tr("task.create_list_first", "First task will use this request") + " · " + request;
+        listHost.appendChild(preview);
+      }
       listHost.appendChild(createTaskListAddButton({
         first: true,
         enabled: canAdd,
@@ -2418,6 +2593,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       previewCopy.textContent = state.workspaceOptionsError + " · " + tr("task.workspace_backend_unknown", "Auto/Main disabled until Backend availability is known.");
     } else if (selectedAvailability?.enabled === false) {
       previewCopy.textContent = String(selectedAvailability.error || tr("task.workspace_choice_unavailable", "This Workspace choice is currently unavailable."));
+    } else if (selectedAvailability?.reason === "local_folder") {
+      previewCopy.textContent = tr("task.workspace_local_help", "Changes are made directly in the project folder.");
     } else if (selectedAvailability?.effective_mode) {
       const effective = selectedAvailability.effective_mode === "main"
         ? tr("task.workspace_main", "Main")
@@ -2714,6 +2891,18 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     error.className = "task-workspace-error";
     error.hidden = !state.error;
     error.textContent = state.error || "";
+    const invalidField = body.querySelector('[aria-invalid="true"]');
+    if (state.error && invalidField) {
+      const badge = document.createElement("span");
+      renderRuntimeStatus(badge, runtimeStatus("validation_failed"), tr);
+      error.prepend(badge);
+      const jump = document.createElement("button");
+      jump.id = "taskWorkspaceInvalidField";
+      jump.type = "button";
+      jump.textContent = tr("runtime.open_field", "Go to invalid field");
+      jump.onclick = () => revealRuntimeTarget(invalidField);
+      error.appendChild(jump);
+    }
     body.appendChild(error);
     const prompts = promptsButton();
     if (prompts) {
@@ -2737,14 +2926,49 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       if (state !== owner || token !== taskProjectionToken) return;
       const latest = (Array.isArray(data?.tasks) ? data.tasks : []).find((row) => String(row?.task_id || "") === taskId);
       if (!latest) throw new Error("Task no longer exists");
+      const changed = JSON.stringify(owner.task) !== JSON.stringify(latest) || owner.infoRefreshError;
       owner.task = cloneDraft(latest);
       owner.infoRefreshError = "";
-      render();
+      if (changed && owner.route === "info") render();
     } catch (error) {
       if (state !== owner || token !== taskProjectionToken) return;
-      owner.infoRefreshError = String(error?.message || "Task projection refresh failed");
+      const message = String(error?.message || "Task projection refresh failed");
+      if (owner.infoRefreshError === message) return;
+      owner.infoRefreshError = message;
+      if (owner.route === "info") render();
+    }
+  }
+
+  function followTaskRun(owner) {
+    if (state !== owner || owner.route !== "info" || owner.task?.status !== "ongoing") return;
+    window.setTimeout(async () => {
+      if (state !== owner || owner.route !== "info") return;
+      await refreshTaskProjection();
+      if (owner.task?.status === "ongoing") followTaskRun(owner);
+      else await onTaskChanged?.();
+    }, 1500);
+  }
+
+  function revealRuntimeTarget(target) {
+    target?.scrollIntoView({ block: "start" });
+    target?.focus({ preventScroll: true });
+  }
+
+  function showMergeDetails() {
+    if (state.tab !== "overview") {
+      state.tab = "overview";
       render();
     }
+    revealRuntimeTarget(byId("taskWorkspaceMergeDetails"));
+  }
+
+  function openValidationStage(stage) {
+    const task = state?.task;
+    const item = task?.items?.[Number(task.run?.item_index || 0)];
+    const workflow = String(item?.workflow || task?.runner_runtime?.workflow || "").trim();
+    if (!workflow) return showError?.("Workflow asset is unavailable for this Task.", "Open Workflow failed");
+    openWorkflow?.({ workflow, project: item?.project || task.project, stage })
+      ?.catch((error) => showError?.(error.message, "Open Workflow failed"));
   }
 
   function renderTaskInfo() {
@@ -2770,12 +2994,13 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       button.onclick = () => {
         state.tab = id;
         render();
-        if (id !== "overview") void refreshTaskProjection();
+        void refreshTaskProjection();
       };
       tabs.appendChild(button);
     }
     body.appendChild(tabs);
 
+    const runtimeActions = { onMerge: showMergeDetails, onStage: openValidationStage };
     if (state.tab !== "overview") {
       renderTaskRuntimePanel({
         tab: state.tab,
@@ -2783,6 +3008,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         task,
         tr,
         trf,
+        actions: runtimeActions,
         refreshError: state.infoRefreshError || "",
       });
       return;
@@ -2790,20 +3016,30 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
 
     const overview = document.createElement("section");
     overview.className = "task-workspace-overview";
-    const status = document.createElement("div");
+    const status = document.createElement("section");
     status.className = "task-workspace-status";
+    status.setAttribute("aria-label", tr("task.tab_overview", "Overview"));
     const lifecycle = document.createElement("span");
     lifecycle.className = "task-workspace-status-pill";
-    lifecycle.textContent = String(task.status || "new").toUpperCase();
-    const identity = document.createElement("code");
-    identity.textContent = String(task.task_id || "");
-    status.append(lifecycle, identity);
+    renderRuntimeStatus(lifecycle, taskLifecycleStatus(task.status), tr);
+    status.appendChild(lifecycle);
+    appendTaskRuntimeSummary(status, task, tr, runtimeActions);
+    if (String(task.status || "new") === "new") {
+      const run = document.createElement("button");
+      run.id = "taskWorkspaceStartTask";
+      run.type = "button";
+      run.className = "primary";
+      run.textContent = tr("task.start_task", "Run Task");
+      run.onclick = () => void runTaskLifecycleAction("run");
+      status.appendChild(run);
+    }
     overview.appendChild(status);
 
     const meta = document.createElement("dl");
     meta.className = "task-workspace-meta-grid";
     for (const [label, value] of [
       [tr("task.meta_project", "Project"), String(task.project || "")],
+      [tr("task.meta_id", "Task ID"), String(task.task_id || "")],
       [tr("task.meta_type", "Type"), task.kind === "task_list" ? tr("task.type_list", "Task List") : tr("task.type_task", "Task")],
       [tr("task.meta_items", "Items"), String(Array.isArray(task.items) ? task.items.length : 0)],
     ]) {
@@ -2811,8 +3047,6 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       const dd = document.createElement("dd"); dd.textContent = value;
       meta.append(dt, dd);
     }
-    overview.appendChild(meta);
-
     const heading = document.createElement("div");
     heading.className = "task-workspace-intro";
     const headingTitle = document.createElement("strong");
@@ -2822,6 +3056,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     heading.append(headingTitle, headingCopy);
     overview.appendChild(heading);
     overview.appendChild(renderTaskRows(task.items));
+    overview.appendChild(meta);
 
     const workspaceResult = task?.run?.workspace_result && typeof task.run.workspace_result === "object"
       ? task.run.workspace_result
@@ -2829,8 +3064,23 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     const mergeResult = workspaceResult?.merge && typeof workspaceResult.merge === "object"
       ? workspaceResult.merge
       : null;
-    if (workspaceResult?.snapshot) {
+    const runtime = taskRuntimeStatus(task);
+    if (workspaceResult?.kind === "local") {
+      const result = document.createElement("section");
+      result.id = "taskWorkspaceMergeDetails";
+      result.tabIndex = -1;
+      result.className = "task-workspace-result-card";
+      const heading = document.createElement("strong");
+      heading.textContent = tr("task.workspace_local_result", "Result saved in the project folder");
+      const path = document.createElement("code");
+      path.textContent = workspaceResult.path;
+      result.append(heading, path);
+      overview.appendChild(result);
+    }
+    if (workspaceResult?.snapshot || runtime.action === "merge") {
       const resultCard = document.createElement("section");
+      resultCard.id = "taskWorkspaceMergeDetails";
+      resultCard.tabIndex = -1;
       resultCard.className = "task-workspace-result-card";
       const resultHead = document.createElement("div");
       resultHead.className = "task-workspace-result-head";
@@ -2839,7 +3089,9 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       const badge = document.createElement("span");
       badge.id = "taskWorkspaceWorktreeBadge";
       badge.className = "task-workspace-worktree-badge";
-      badge.textContent = String(workspaceResult.effective_mode || task?.run?.workspace?.effective_mode || "worktree").toUpperCase();
+      const recordedMode = String(workspaceResult?.effective_mode || task?.run?.workspace?.effective_mode || "");
+      badge.hidden = !recordedMode;
+      badge.textContent = recordedMode.toUpperCase();
       resultHead.append(resultTitle, badge);
       resultCard.appendChild(resultHead);
 
@@ -2859,16 +3111,34 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         ["Project", String(task.project || ""), "taskWorkspaceResultProject"],
         ["Task Run", runLabel, "taskWorkspaceRun"],
         ["Target branch", String(mergeSource.target_branch || prepared.target_branch || ""), "taskWorkspaceTargetBranch"],
-        ["Source branch", String(mergeSource.task_branch || workspaceResult.branch || prepared.task_branch || ""), "taskWorkspaceBranch"],
-        ["Source path", String(mergeSource.worktree_path || workspaceResult.path || prepared.worktree_path || ""), "taskWorkspacePath"],
+        ["Source branch", String(mergeSource.task_branch || workspaceResult?.branch || prepared.task_branch || ""), "taskWorkspaceBranch"],
         ["Merge", String(mergeResult?.status || run.phase || "ready"), "taskWorkspaceMergeStatus"],
         ["Merge failures", String(Number(task.merge_failure_count || 0)), "taskWorkspaceMergeFailures"],
       ]) {
         const dt = document.createElement("dt"); dt.textContent = label;
-        const dd = document.createElement("dd"); dd.id = id; dd.textContent = value || "—";
+        const dd = document.createElement("dd");
+        dd.id = id;
+        if (id === "taskWorkspaceMergeStatus") {
+          dd.dataset.mergeStatus = value;
+          const delivery = document.createElement("span");
+          renderRuntimeStatus(delivery, mergeRuntimeStatus(task), tr);
+          dd.append(delivery);
+        } else {
+          dd.textContent = value || "—";
+        }
         resultMeta.append(dt, dd);
       }
       resultCard.appendChild(resultMeta);
+
+      const sourceDetails = document.createElement("details");
+      sourceDetails.className = "task-workspace-source-details";
+      const sourceLabel = document.createElement("summary");
+      sourceLabel.textContent = tr("task.source_path", "Source path");
+      const sourcePath = document.createElement("code");
+      sourcePath.id = "taskWorkspacePath";
+      sourcePath.textContent = String(mergeSource.worktree_path || workspaceResult?.path || prepared.worktree_path || "—");
+      sourceDetails.append(sourceLabel, sourcePath);
+      resultCard.appendChild(sourceDetails);
 
       const fallback = workspaceResult?.delivery_fallback;
       if (fallback && typeof fallback === "object") {
@@ -2903,10 +3173,10 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         conflicts.className = "task-workspace-result-detail";
         conflicts.textContent = tr("task.conflicts", "Conflicts") + ": " + mergeResult.conflict_files.join(", ");
         resultCard.appendChild(conflicts);
-      } else if (mergeResult?.detail) {
+      } else if (mergeResult?.detail || run.error) {
         const detail = document.createElement("p");
         detail.className = "task-workspace-result-detail";
-        detail.textContent = String(mergeResult.detail);
+        detail.textContent = String(mergeResult?.detail || run.error);
         resultCard.appendChild(detail);
       }
 
@@ -2919,14 +3189,14 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       const mergeStatus = String(mergeResult?.status || "");
       const cleanupComplete = String(task?.workspace_cleanup?.status || "") === "cleaned";
       const mergeBlocked = new Set(["conflict", "source_fail", "technical_error", "validation_required", "waiting_target_history"]);
-      merge.disabled = cleanupComplete || mergeBlocked.has(mergeStatus) || mergeStatus === "merged" || mergeStatus === "no_changes";
+      merge.disabled = !workspaceResult?.snapshot || cleanupComplete || mergeBlocked.has(mergeStatus) || mergeStatus === "merged" || mergeStatus === "no_changes";
       merge.title = merge.disabled && mergeBlocked.has(mergeStatus)
         ? "Resolve this merge state before retrying direct Merge"
         : "";
       merge.onclick = () => void mergeTaskResult();
       resultActions.appendChild(merge);
 
-      const publishable = !cleanupComplete
+      const publishable = workspaceResult?.snapshot && !cleanupComplete
         && String(task.status || "") === "closed"
         && new Set(["merged", "no_changes", "worktree_ready"]).has(mergeStatus);
       if (publishable) {
@@ -2939,7 +3209,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         resultActions.appendChild(publish);
       }
 
-      if (typeof openMergeChat === "function") {
+      if (workspaceResult?.snapshot && typeof openMergeChat === "function") {
         const mergeChat = document.createElement("button");
         mergeChat.id = "taskWorkspaceMergeChat";
         mergeChat.type = "button";
@@ -3131,7 +3401,21 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       || ""
     );
     if (isNewTaskListDraft()) captureNewTaskListChildBaseline();
-    state.draft.items.push(blankItem(state.project, workflow));
+    const item = blankItem(state.project, workflow);
+    const defaults = state.creationDefaults;
+    if (defaults) {
+      item.workspace = defaults.workspace;
+      if (workflow === state.defaultWorkflow) {
+        item.validator = defaults.validator || "";
+        item.ai_validator_prompt_file = defaults.aiValidatorPrompt || "";
+      }
+      if (defaults.backend) item.backend = defaults.backend;
+      if (!state.draft.items.length) {
+        item.prompt = defaults.prompt;
+        item.title = defaults.title;
+      }
+    }
+    state.draft.items.push(item);
     state.index = state.draft.items.length - 1;
     state.error = "";
     state.fieldErrors = {};
@@ -3359,32 +3643,36 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
   }
 
   async function runTaskLifecycleAction(action) {
-    const task = state?.task;
-    if (!task || !["reset", "rerun"].includes(action)) return;
-    const status = String(task.status || "");
+    const owner = state;
+    const task = owner?.task;
+    const status = String(task?.status || "");
+    const buttonId = { run: "taskWorkspaceStartTask", reset: "taskWorkspaceResetTask", rerun: "taskWorkspaceRerunTask" }[action];
+    if (!buttonId || !task) return;
+    if (action === "run" && status !== "new") return;
     if (action === "reset" && status !== "paused") return;
     if (action === "rerun" && !["paused", "closed"].includes(status)) return;
 
-    const completed = status === "closed";
-    const options = action === "reset"
-      ? {
-          title: "Reset paused Task and move it to New?",
-          message: "The current resumable run is archived and retained. Progress returns to Task 1; existing worktree/branch output is not deleted.",
-          confirmLabel: "Reset & Move to New",
-          danger: true,
-        }
-      : {
-          title: completed ? "Rerun this completed Task?" : "Rerun this Task from the beginning?",
-          message: completed
-            ? "The completed run stays in History. A fresh Task Run/worktree starts again from Task 1."
-            : "The current run is archived and retained. A fresh Task Run/worktree starts again from Task 1.",
-          confirmLabel: "Rerun",
-          danger: true,
-        };
-    const ok = await confirmDialog?.(options);
-    if (!ok) return;
+    if (action !== "run") {
+      const completed = status === "closed";
+      const options = action === "reset"
+        ? {
+            title: "Reset paused Task and move it to New?",
+            message: "The current resumable run is archived and retained. Progress returns to Task 1; existing worktree/branch output is not deleted.",
+            confirmLabel: "Reset & Move to New",
+            danger: true,
+          }
+        : {
+            title: completed ? "Rerun this completed Task?" : "Rerun this Task from the beginning?",
+            message: completed
+              ? "The completed run stays in History. A fresh Task Run/worktree starts again from Task 1."
+              : "The current run is archived and retained. A fresh Task Run/worktree starts again from Task 1.",
+            confirmLabel: "Rerun",
+            danger: true,
+          };
+      if (!await confirmDialog?.(options) || state !== owner) return;
+    }
 
-    const button = byId(action === "reset" ? "taskWorkspaceResetTask" : "taskWorkspaceRerunTask");
+    const button = byId(buttonId);
     if (button) {
       button.disabled = true;
       button.setAttribute("aria-busy", "true");
@@ -3398,16 +3686,25 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
           request_id: newRequestId("task-" + action),
         }),
       });
-      state.task = cloneDraft(updated);
-      state.editDraft = null;
-      state.editOriginal = "";
-      state.saveRequestId = "";
-      state.error = "";
-      render();
+      if (state === owner) {
+        taskProjectionToken++;
+        owner.task = cloneDraft(updated);
+        owner.editDraft = null;
+        owner.editOriginal = "";
+        owner.saveRequestId = "";
+        owner.error = "";
+        if (action === "run") owner.tab = "runtime";
+        render();
+        followTaskRun(owner);
+      }
       await onTaskChanged?.();
     } catch (error) {
-      showError?.(error.message, action === "reset" ? "Reset Task failed" : "Rerun Task failed");
-      render();
+      const title = { run: tr("task.start_failed", "Could not run task"), reset: "Reset Task failed", rerun: "Rerun Task failed" }[action];
+      showError?.(error.message, title);
+      if (state === owner) {
+        render();
+        if (action === "run") void refreshTaskProjection();
+      }
     }
   }
 
@@ -3944,40 +4241,12 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       });
       const normalized = cloneDraft(data.draft || data);
       if (state.createOnSave) {
-        const task = await api("/api/tasks/create", {
-          method: "POST",
-          body: JSON.stringify({
-            project: state.project,
-            draft: normalized,
-            request_id: state.createRequestId,
-          }),
-        });
-        const workflows = state.workflows;
-        const prompts = state.prompts;
-        state = {
-          kind: "task",
-          task: cloneDraft(task),
-          workflows,
-          prompts,
-          route: "info",
-          tab: "overview",
-          editDraft: null,
-          editOriginal: "",
-          editorReturn: "info",
-          saveRequestId: "",
-          error: "",
-          yamlText: "",
-          yamlOriginal: "",
-          yamlReturn: "list",
-          workspaceOptions: null,
-          workspaceOptionsLoading: true,
-          workspaceOptionsError: "",
-          projectOptions: [],
-          projectOptionsLoading: false,
-        };
+        const { project, workflows, prompts, createRequestId } = state;
+        const task = await persistNewTask(project, normalized, createRequestId);
+        const expanded = byId("taskWorkspaceShell").classList.contains("expanded");
+        openTask(task, { workflows, prompts, returnFocus: restoreFocus });
+        if (expanded) setWorkspaceExpanded(true);
         onTaskChanged?.(task);
-        render();
-        void loadWorkspaceOptions();
         return;
       }
       await state.onSave?.(normalized);
@@ -4002,18 +4271,34 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     }
   }
 
-  function openNew({ project, workflows = [], prompts = [], workflow = "", list = false, returnFocus = null }) {
+  function buildNewTaskDraft({ project, workflow, requests, backend, workspace, preferences, workflows, list }) {
+    const row = workflows.find((entry) => (entry.path || entry.id) === workflow);
+    const aliases = [workflow, row?.reference, row?.id, row?.name].filter(Boolean);
+    const savedValue = (values) => aliases.map((key) => values?.[key]).find(Boolean) || "";
+    const items = requests.map((prompt) => ({
+      ...blankItem(project, workflow),
+      prompt,
+      title: prompt.split(/\r?\n/)[0].trim().slice(0, 240),
+      workspace,
+      ...(backend ? { backend } : {}),
+      validator: savedValue(preferences?.validators),
+      ai_validator_prompt_file: savedValue(preferences?.ai_validator_prompts),
+    }));
+    return {
+      schema_version: 1,
+      title: items[0]?.title || (list ? tr("task.new_list", "New Task List") : tr("task.new", "New Task")),
+      project,
+      items,
+    };
+  }
+
+  function openNew(options) {
     ensureMounted();
     closeCreateMenu();
-    const projectPath = String(project || "").trim();
-    const rows = Array.isArray(workflows) ? workflows.slice() : [];
-    const defaultWorkflow = resolveWorkflowSelection(rows, workflow);
-    const draft = {
-      schema_version: 1,
-      title: list ? tr("task.new_list", "New Task List") : tr("task.new", "New Task"),
-      project: projectPath,
-      items: list ? [] : [blankItem(projectPath, defaultWorkflow)],
-    };
+    const { project: projectPath, workflows: rows, prompts, workflow: defaultWorkflow, requests, list, returnFocus } = options;
+    const draft = buildNewTaskDraft({ ...options, requests: list ? requests.filter(Boolean) : requests });
+    const first = draft.items[0];
+    if (list && draft.items.length === 1) draft.items = [];
     restoreFocus = returnFocus || document.activeElement;
     state = {
       kind: "draft",
@@ -4022,6 +4307,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       original: draftSignature(draft),
       workflows: rows,
       defaultWorkflow,
+      creationDefaults: { backend: options.backend, workspace: options.workspace, prompt: first?.prompt || "", title: first?.title || "", validator: first?.validator, aiValidatorPrompt: first?.ai_validator_prompt_file },
       prompts: Array.isArray(prompts) ? prompts.slice() : [],
       sourceModes: {},
       onSave: null,
@@ -4104,7 +4390,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     void loadWorkspaceOptions();
   }
 
-  function openTask(task, { returnFocus, workflows = [], prompts = [], route = "info" } = {}) {
+  function openTask(task, { returnFocus, workflows = [], prompts = [], route = "info", focus = "" } = {}) {
     ensureMounted();
     const value = cloneDraft(task || {});
     if (!value.task_id || !Array.isArray(value.items) || !value.items.length) {
@@ -4121,7 +4407,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       sourceModes: {},
       route: initialRoute,
       listReturn: initialRoute === "list" ? "close" : "info",
-      tab: "overview",
+      tab: focus === "validation" ? "runtime" : "overview",
       editDraft: null,
       editOriginal: "",
       editorReturn: "info",
@@ -4139,12 +4425,16 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     };
     showNow();
     render();
+    followTaskRun(state);
+    if (focus === "merge") showMergeDetails();
+    if (focus === "validation") revealRuntimeTarget(byId("taskWorkspaceRuntimePanel")?.querySelector(".task-runtime-status-action"));
     void loadProjectOptions();
     void loadWorkspaceOptions();
   }
 
   window.addEventListener("app-language-changed", () => {
     syncCreateMenuCopy();
+    renderCreateSummary();
     if (state && overlay && !overlay.hidden) render();
   });
 

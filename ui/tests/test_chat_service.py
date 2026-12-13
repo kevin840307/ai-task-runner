@@ -18,6 +18,7 @@ from ui.chat_agent_service import (
     CHAT_AGENT_TIMEOUT_SECONDS,
     CHAT_AGENT_WRAPPER_GRACE_SECONDS,
     ChatAgentService,
+    _chat_prompt,
 )
 from ui.chat_service import ChatService, STATE_VERSION
 from ui.server import UIServer
@@ -476,6 +477,15 @@ def test_project_chat_turn_http_uses_project_preferences_without_runner_task(tmp
             "normal chat", "http reply"
         ]
         assert not (project / ".ai-task-runner" / "ui" / "messages.jsonl").exists()
+        assert server.state.project_preferences.get(project)["chat_ask_enabled"] is True
+        server.state.project_preferences.update(project, {"chat_ask_enabled": False})
+        _json_request(
+            f"http://127.0.0.1:{server.port}/api/chat/turn",
+            method="POST",
+            body={"project": str(project), "session_id": session_id, "message": "quiet turn", "request_id": "quiet-turn"},
+        )
+        assert calls[-1]["prompt"] == _chat_prompt("quiet turn", ask_enabled=False)
+        assert server.state.chat_service.ask(project, session_id)["ask"] is None
 
         server.state.chat_agent = ChatAgentService(
             repo,
@@ -623,7 +633,7 @@ def test_expired_chat_agent_session_is_cleared_without_replaying_failed_turn(
     )
 
     def fake_runner(**kwargs):
-        prompt = str(kwargs["prompt"])
+        prompt = str(kwargs["prompt"]).rsplit("\n\n", 1)[0]
         native_session = str(kwargs["session_id"])
         calls.append((prompt, native_session))
         if native_session:
@@ -721,7 +731,7 @@ def test_chat_agent_busy_turns_queue_and_drain_fifo(
     calls: list[str] = []
 
     def fake_runner(**kwargs):
-        prompt = kwargs["prompt"]
+        prompt = kwargs["prompt"].rsplit("\n\n", 1)[0]
         calls.append(prompt)
         if prompt == "one":
             started.set()
@@ -843,7 +853,7 @@ def test_chat_queue_recovers_dispatching_item_after_restart(tmp_path: Path) -> N
     service = ChatAgentService(
         repo,
         runner=lambda **kwargs: (
-            calls.append(kwargs["prompt"])
+            calls.append(kwargs["prompt"].rsplit("\n\n", 1)[0])
             or {"text": "ok", "session_id": "native"}
         ),
     )
@@ -892,7 +902,7 @@ def test_chat_queue_restart_does_not_repeat_completed_agent_turn(tmp_path: Path)
     service = ChatAgentService(
         repo,
         runner=lambda **kwargs: (
-            calls.append(kwargs["prompt"])
+            calls.append(kwargs["prompt"].rsplit("\n\n", 1)[0])
             or {"text": "should-not-run", "session_id": "native"}
         ),
     )
@@ -1281,6 +1291,86 @@ def test_chat_ask_multi_choice_requires_at_least_one_value_or_custom_answer(tmp_
         )
 
 
+@pytest.mark.parametrize("text", [
+    "What is the project status?",
+    "Do not ask me a question about the project.",
+    "隨便問我問題",
+])
+def test_same_ask_protocol_is_attached_to_every_message(text: str) -> None:
+    original, policy = _chat_prompt(text).rsplit("\n\n", 1)
+    assert "Decide whether a clarification" in policy
+    assert "chat_ask" in policy
+    assert original == text
+
+
+@pytest.mark.parametrize("fence", ["chat_ask", "json"])
+def test_model_ask_form_uses_agent_options_and_resumes_after_restart(tmp_path: Path, monkeypatch, fence) -> None:
+    project = tmp_path
+    chat = ChatService()
+    session = chat.sessions(project)["active_session_id"]
+    messages = []
+    question = "Which output format should be used?"
+    form = {"type": "chat_ask", "questions": [{
+        "id": "format", "header": "Output", "question": question, "kind": "choice",
+        "options": [{"value": "md", "label": "Markdown"}, {"value": "yaml", "label": "YAML"}],
+    }]}
+
+    monkeypatch.setattr("ui.chat_agent_service.chat_features", lambda *args: ChatFeatureSpec())
+
+    def fake_runner(**kwargs):
+        messages.append((kwargs["prompt"], kwargs["session_id"]))
+        if len(messages) == 1:
+            return {"text": f"```{fence}\n" + json.dumps(form) + "\n```", "session_id": "saved-agent-session"}
+        return {"text": "Continuing with the chosen format", "session_id": "saved-agent-session"}
+
+    service = ChatAgentService(project, runner=fake_runner)
+    text = "Generate an output example for my analysis"
+    result = service.turn(project, chat, session_id=session, backend="qwen", request_id="form-request", message=text)
+    assert result["status"] == "waiting_ask"
+    assert messages == [(_chat_prompt(text), "")]
+    ask = chat.ask(project, session)["ask"]
+    assert ask["turn_id"] == result["turn_id"]
+    assert ask["questions"][0]["prompt"] == question
+    assert [item["label"] for item in ask["questions"][0]["options"]] == ["Markdown", "YAML"]
+    assert ask["questions"][0]["allow_other"]
+    assert len(chat.messages(project, session)["messages"]) == 1
+
+    service.complete_ask(
+        project, chat, session_id=session, ask_id=ask["ask_id"], request_id="answer-form",
+        answers={"format": {"other": "Plain text"}},
+    )
+    reopened = ChatService()
+    resumed = ChatAgentService(project, runner=fake_runner)
+    assert resumed.drain(project, reopened, session_id=session)["status"] == "idle"
+    assert len(messages) == 2
+    continuation, resumed_session = messages[1]
+    assert resumed_session == "saved-agent-session"
+    assert "Plain text" in continuation and text not in continuation
+    assert reopened.turn_message(project, session, result["turn_id"], "assistant")["content"] == "Continuing with the chosen format"
+
+
+def test_disabled_ask_preserves_plain_question_without_opening_form(tmp_path: Path, chat_without_native_ask) -> None:
+    chat = ChatService()
+    session = chat.sessions(tmp_path)["active_session_id"]
+    form = {"type": "chat_ask", "questions": [{"id": "q", "header": "Question", "question": "Which one?", "kind": "text"}]}
+    service = ChatAgentService(tmp_path, runner=lambda **kwargs: {"text": json.dumps(form)})
+    result = service.turn(tmp_path, chat, session_id=session, backend="qwen", request_id="disabled-turn",
+                          message="Ask me anything", ask_enabled=False)
+    assert result["status"] == "idle"
+    assert chat.ask(tmp_path, session)["ask"] is None
+    assert chat.turn_message(tmp_path, session, result["turn_id"], "assistant")["content"] == "Which one?"
+
+
+def test_model_plain_answer_remains_plain_for_any_user_text(tmp_path: Path, chat_without_native_ask) -> None:
+    chat = ChatService()
+    session = chat.sessions(tmp_path)["active_session_id"]
+    service = ChatAgentService(tmp_path, runner=lambda **kwargs: {"text": "An ordinary answer"})
+    result = service.turn(tmp_path, chat, session_id=session, backend="qwen", request_id="plain-turn", message="隨便問我問題")
+    assert result["status"] == "idle"
+    assert chat.ask(tmp_path, session)["ask"] is None
+    assert chat.turn_message(tmp_path, session, result["turn_id"], "assistant")["content"] == "An ordinary answer"
+
+
 def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
@@ -1336,9 +1426,14 @@ def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch)
 
     def fake_runner(**kwargs):
         assert kwargs["session_id"] == "ses-native"
+        assert kwargs["prompt"] == _chat_prompt("問我一個問題，讓我選擇實作方式")
         started.set()
         assert resolved.wait(timeout=4)
-        return {"text": "continued after answer", "session_id": "ses-native"}
+        return {
+            "text": "continued after answer",
+            "session_id": "ses-native",
+            "activity": {"tools": [{"name": "read_file", "status": "completed", "rawOutput": "private output"}]},
+        }
 
     service = ChatAgentService(repo, runner=fake_runner)
     turn_result: list[dict] = []
@@ -1347,7 +1442,7 @@ def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch)
             project,
             chat,
             session_id=session_id,
-            message="Need a decision",
+            message="問我一個問題，讓我選擇實作方式",
             backend="opencode",
             request_id="native-turn-1",
         )),
@@ -1392,9 +1487,12 @@ def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch)
     assert turn_result[0]["status"] == "idle"
     assert service.status(project, chat, session_id=session_id)["activity"] == {}
     assert [row["content"] for row in chat.messages(project, session_id)["messages"]] == [
-        "Need a decision",
+        "問我一個問題，讓我選擇實作方式",
         "continued after answer",
     ]
+    assert chat.messages(project, session_id)["messages"][-1]["activity"] == {
+        "plan": [], "tools": [{"name": "read_file", "status": "completed"}],
+    }
     assert chat.agent_session(project, session_id, "opencode") == "ses-native"
 
 
@@ -1567,7 +1665,7 @@ def test_failed_native_ask_turn_is_cancelled_immediately_and_queue_unblocks(
     monkeypatch.setattr("ui.chat_agent_service.resolve_native_ask", resolve)
 
     def fake_runner(**kwargs):
-        if kwargs["prompt"] == "later":
+        if kwargs["prompt"] == _chat_prompt("later"):
             return {"text": "later reply", "session_id": "ses-native"}
         started.set()
         assert release_failure.wait(timeout=4)
@@ -1924,8 +2022,8 @@ def test_waiting_ask_blocks_new_turns_into_session_queue_until_resolved(tmp_path
     service = ChatAgentService(
         repo,
         runner=lambda **kwargs: (
-            calls.append(kwargs["prompt"])
-            or {"text": "reply-" + kwargs["prompt"], "session_id": "native"}
+            calls.append(kwargs["prompt"].rsplit("\n\n", 1)[0])
+            or {"text": "reply-" + kwargs["prompt"].rsplit("\n\n", 1)[0], "session_id": "native"}
         ),
     )
 
@@ -2268,7 +2366,7 @@ def test_chat_turn_cancel_marks_current_item_cancelled_and_runs_queued_next_turn
     )
 
     def fake_runner(**kwargs):
-        prompt = str(kwargs["prompt"])
+        prompt = str(kwargs["prompt"]).rsplit("\n\n", 1)[0]
         calls.append(prompt)
         if prompt == "first":
             started.set()
@@ -2425,7 +2523,7 @@ def test_stale_stop_after_item_execution_does_not_cancel_next_queue_item(
     )
 
     def fake_runner(**kwargs):
-        prompt = str(kwargs["prompt"])
+        prompt = str(kwargs["prompt"]).rsplit("\n\n", 1)[0]
         calls.append(prompt)
         return {"text": f"reply {prompt}", "session_id": "agent-session"}
 

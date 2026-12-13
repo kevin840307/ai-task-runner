@@ -43,6 +43,8 @@ Chat state is stored per Project under `.ai-task-runner/ui/chat/`. Message histo
 | Task Workspace result / direct merge / explicit Publish / cleanup | `/api/tasks`, `/api/tasks/merge`, `/api/tasks/publish`, `/api/tasks/cleanup` |
 | Project Agent/Model/Mode/Reasoning/Workflow | Project preferences + backend capability/catalog APIs |
 
+Project run preferences inherit the current global defaults until a Project saves an override. The preferences response exposes per-field sources as `global`, `project`, or `agent`. Backend-specific settings use Agent defaults when the selected Agent or model makes the global value inapplicable. Posting `inherit_defaults: true` clears Project run overrides and preserves validator configuration.
+
 The event feed is bounded durable polling because the existing UI already owns non-overlapping polling. It does not introduce a second SSE/WebSocket connection manager, and Chat events remain separate from Runner runtime events.
 
 While a Qwen turn is active, its queue status can include a bounded preview of public reply text and the current tool category. The preview is scoped to the running turn and cleared when the turn ends. The final reply is saved through the existing message flow.

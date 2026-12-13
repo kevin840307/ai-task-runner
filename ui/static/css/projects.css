@@ -836,6 +836,9 @@ body.projects-collapsed .new-project-button strong { display: none; }
 
 
 /* Final feature-sidebar parity: fixed brand/action/footer with one scrollable middle rail. */
+#toggleProjectsSidebar { flex: 0 0 28px; min-width: 28px; height: 28px; padding: 0; order: 1; color: var(--muted); }
+#toggleProjectsSidebar span::before { content: "\2039"; font-size: 20px; line-height: 1; }
+#toggleProjectsSidebar[aria-expanded="false"] span::before { content: "\203a"; }
 .projects .sidebar-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;padding-right:2px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--muted) 38%,transparent) transparent}
 .projects .sidebar-scroll::-webkit-scrollbar{width:6px}
 .projects .sidebar-scroll::-webkit-scrollbar-track{background:transparent}
@@ -844,9 +847,30 @@ body.projects-collapsed .new-project-button strong { display: none; }
 .projects .project-area{display:block;margin-top:10px;overflow:visible}
 .projects .project-list{display:grid;flex:none;min-height:0;align-content:start;grid-auto-rows:max-content;gap:1px;margin:0;padding:1px 2px 8px;overflow:visible!important;overflow-x:visible!important;overflow-y:visible!important;scrollbar-gutter:auto}
 .project-current-path{flex:0 0 auto;margin-top:6px;padding:7px 8px;border-top:1px solid color-mix(in srgb,var(--line) 82%,transparent);color:var(--muted);font:8px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.projects-collapsed .projects :is(.new-project-button, .project-nav.nav-compact .project-nav-link, .sidebar-global-settings .global-settings-button) {
+  width: 100%;
+  height: 40px;
+  min-height: 40px;
+  justify-content: center;
+  padding: 0;
+  gap: 0;
+}
+body.projects-collapsed .projects,
+body.projects-collapsed .sidebar-scroll { scrollbar-gutter: auto; }
 body.projects-collapsed .sidebar-scroll{overflow:hidden;padding-right:0}
 body.projects-collapsed .project-area,body.projects-collapsed .project-current-path{display:none}
 
 
 /* The feature reference owns one explicit brandmark; disable the legacy generated duplicate. */
 .projects .brand::before{display:none!important;content:none!important}
+.projects .brand > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.projects :is(.project-section-label, .navgroup-label, .project-copy small, .global-settings-copy small) {
+  font-size: var(--ui-text-caption);
+  line-height: var(--ui-leading-tight);
+}
+.projects :is(.new-project-button, .project-root strong, .project-nav.nav-compact .project-nav-link strong, .global-settings-copy strong) {
+  font-size: var(--ui-text-label);
+}
+.projects .project-root .project-copy small { font-size: var(--ui-text-caption); }
+.projects .project-current-path { font-family: var(--ui-font-mono); font-size: var(--ui-text-caption); }

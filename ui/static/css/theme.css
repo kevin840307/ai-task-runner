@@ -672,7 +672,7 @@ html[data-appearance] #projectChatMessages .project-chat-message.user{
   color:var(--text)!important;
   border-color:color-mix(in srgb,var(--accent) 38%,var(--line))!important;
 }
-html[data-appearance] #projectChatMessages .project-chat-message.assistant{
+html[data-appearance] #projectChatMessages .project-chat-message.assistant:not(.project-chat-answer){
   background:var(--panel)!important;
   color:var(--text)!important;
   border-color:var(--line)!important;

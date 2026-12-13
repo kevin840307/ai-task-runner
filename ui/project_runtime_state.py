@@ -374,11 +374,11 @@ class ProjectRuntimeMixin:
         tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.projects_file)
 
-    def runtime_dir(self, project: Path) -> Path:
-        return project / RUNTIME_DIR
+    def runtime_dir(self, project: Path, work_dir: str = "") -> Path:
+        return project / (work_dir or RUNTIME_DIR)
 
-    def _launch_state_path(self, project: Path) -> Path:
-        return project / UI_STATE_DIR / LAUNCH_STATE_FILE
+    def _launch_state_path(self, project: Path, work_dir: str = "") -> Path:
+        return self.runtime_dir(project, work_dir) / "ui" / LAUNCH_STATE_FILE
 
     @staticmethod
     def _marker_pid(value: object) -> int:
@@ -387,9 +387,9 @@ class ProjectRuntimeMixin:
         except (TypeError, ValueError):
             return 0
 
-    def _active_launch_reservation(self, project: Path, alive_pids: set[int] | None = None) -> dict:
+    def _active_launch_reservation(self, project: Path, alive_pids: set[int] | None = None, *, work_dir: str = "") -> dict:
         """Return a live UI launch reservation, removing stale reservations."""
-        path = self._launch_state_path(project)
+        path = self._launch_state_path(project, work_dir)
         marker = self._read_json(path)
         if marker is None:
             if not path.exists():
@@ -437,8 +437,8 @@ class ProjectRuntimeMixin:
             pass
         return {}
 
-    def _reserve_launch(self, project: Path, mode: str) -> tuple[str, dict]:
-        path = self._launch_state_path(project)
+    def _reserve_launch(self, project: Path, mode: str, *, work_dir: str = "") -> tuple[str, dict]:
+        path = self._launch_state_path(project, work_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex
         payload = {
@@ -449,7 +449,7 @@ class ProjectRuntimeMixin:
             "mode": mode,
         }
         for _ in range(2):
-            if self._active_launch_reservation(project):
+            if self._active_launch_reservation(project, work_dir=work_dir):
                 raise ValueError("This project already has an active runtime")
             try:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -467,8 +467,8 @@ class ProjectRuntimeMixin:
             return token, payload
         raise ValueError("This project already has an active runtime")
 
-    def _update_launch_reservation(self, project: Path, token: str, payload: dict) -> None:
-        path = self._launch_state_path(project)
+    def _update_launch_reservation(self, project: Path, token: str, payload: dict, *, work_dir: str = "") -> None:
+        path = self._launch_state_path(project, work_dir)
         current = self._read_json(path) or {}
         if current.get("token") != token:
             raise ValueError("Launch reservation was lost before Runner startup")
@@ -476,8 +476,8 @@ class ProjectRuntimeMixin:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
 
-    def _clear_launch_reservation(self, project: Path, token: str = "") -> None:
-        path = self._launch_state_path(project)
+    def _clear_launch_reservation(self, project: Path, token: str = "", *, work_dir: str = "") -> None:
+        path = self._launch_state_path(project, work_dir)
         if token:
             marker = self._read_json(path) or {}
             if marker.get("token") not in {None, token}:
@@ -495,7 +495,7 @@ class ProjectRuntimeMixin:
             return ">"
         return " "
 
-    def _runtime_display(self, project: Path) -> tuple[Path, Path, dict, dict]:
+    def _runtime_display(self, project: Path, work_dir: str = "") -> tuple[Path, Path, dict, dict]:
         """Resolve the Runner-owned runtime currently visible for one Project.
 
         Direct runs use the root runtime. YAML List runs publish only a small
@@ -503,7 +503,7 @@ class ProjectRuntimeMixin:
         durable state under ``script/NNN``. The UI follows that pointer instead
         of inventing a second aggregate workflow state.
         """
-        runtime = self.runtime_dir(project)
+        runtime = self.runtime_dir(project, work_dir)
         script_view = self._read_json(runtime / "console-view.json") or {}
         display_runtime = runtime
         if script_view.get("mode") == "script":
@@ -774,19 +774,19 @@ class ProjectRuntimeMixin:
             visit(event)
         return rows[-max(1, int(limit or 1)):]
 
-    def read_runtime(self, project: Path) -> dict:
-        runtime, display_runtime, script_view, state = self._runtime_display(project)
+    def read_runtime(self, project: Path, *, work_dir: str = "") -> dict:
+        runtime, display_runtime, script_view, state = self._runtime_display(project, work_dir)
         marker = self._read_json(runtime / "runner-process.json") or {}
-        request = self._latest_run_request(project)
+        request = {} if work_dir else self._latest_run_request(project)
         raw_stream = self._read_text(display_runtime / "stream.log", limit=12000)
         stream = self._display_stream(raw_stream)
         supervisor_pid = self._marker_pid(marker.get("supervisor_pid"))
         supervisor_running = bool(supervisor_pid and self._pid_alive(supervisor_pid))
         if supervisor_running:
-            self._clear_launch_reservation(project)
+            self._clear_launch_reservation(project, work_dir=work_dir)
             launch = {}
         else:
-            launch = self._active_launch_reservation(project)
+            launch = self._active_launch_reservation(project, work_dir=work_dir)
         launching = bool(launch)
         running = supervisor_running or launching
         stale = bool(marker and not supervisor_running and not launching)
@@ -1089,13 +1089,13 @@ class ProjectRuntimeMixin:
                 raise
             self.append_message(project, "user", message)
 
-    def resume(self, project: Path) -> None:
+    def resume(self, project: Path, *, work_dir: str = "") -> None:
         """Resume only a durable stopped run; launch() remains the process owner."""
         with self._runtime_lock:
-            runtime = self.read_runtime(project)
+            runtime = self.read_runtime(project, work_dir=work_dir) if work_dir else self.read_runtime(project)
             if not runtime.get("actions", {}).get("resume"):
                 raise ValueError("This project does not have a stopped run to Continue")
-            request = self._latest_run_request(project)
+            request = {} if work_dir else self._latest_run_request(project)
             self.launch(
                 project,
                 None,
@@ -1105,6 +1105,7 @@ class ProjectRuntimeMixin:
                 validator=str(request.get("validator") or ""),
                 workflow=str(request.get("workflow") or ""),
                 readonly_safety=str(request.get("readonly_safety") or "restore"),
+                **({"work_dir": work_dir} if work_dir else {}),
             )
 
     def rerun_last(self, project: Path, *, backend: str = "", model: str = "", validator: str = "", workflow: str = "", ai_validator_prompt_file: str = "", readonly_safety: str = "restore") -> None:
@@ -1150,12 +1151,19 @@ class ProjectRuntimeMixin:
         goal_file: str = "",
         ai_validator_prompt_file: str = "",
         readonly_safety: str = "restore",
+        work_dir: str = "",
     ) -> None:
         with self._launch_lock:
-            runtime = self.read_runtime(project)
+            runtime = self.read_runtime(project, work_dir=work_dir) if work_dir else self.read_runtime(project)
+            if work_dir and self.read_runtime(project).get("running"):
+                raise ValueError("This project already has an active runtime")
+            if not work_dir and self.tasks.has_local_runtime(project):
+                raise ValueError("This project already has an active Task")
             if runtime["running"]:
                 raise ValueError("This project already has an active runtime")
             command = [sys.executable, str(self.repo_root / "ai_task_runner.py"), "--project-root", str(project)]
+            if work_dir:
+                command += ["--work-dir", work_dir, "--no-ui-project-register"]
             if mode == "resume":
                 command.append("--resume")
             else:
@@ -1178,17 +1186,17 @@ class ProjectRuntimeMixin:
                 command += ["--ai-validator-prompt-file", ai_validator_prompt_file]
             if readonly_safety == "observe":
                 command += ["--readonly-safety", "observe"]
-            token, reservation = self._reserve_launch(project, mode)
+            token, reservation = self._reserve_launch(project, mode, work_dir=work_dir)
             try:
                 kwargs = _background_process_kwargs()
                 kwargs["cwd"] = str(self.repo_root)
                 process = subprocess.Popen(command, **kwargs)
             except Exception:
-                self._clear_launch_reservation(project, token)
+                self._clear_launch_reservation(project, token, work_dir=work_dir)
                 raise
             reservation["child_pid"] = self._marker_pid(getattr(process, "pid", 0))
             try:
-                self._update_launch_reservation(project, token, reservation)
+                self._update_launch_reservation(project, token, reservation, work_dir=work_dir)
             except (OSError, ValueError):
                 # The pre-launch owner reservation is already durable. Do not report
                 # a failed launch after Popen succeeded; Runner will shortly publish
@@ -1285,12 +1293,13 @@ class ProjectRuntimeMixin:
         os.replace(tmp, request_dir / "request.json")
         return {**manifest, "request_dir": str(request_dir)}
 
-    def stop(self, project: Path) -> dict:
+    def stop(self, project: Path, *, work_dir: str = "") -> dict:
         """Request stop only for an active owner; repeated/stale Stop is harmless."""
         with self._runtime_lock:
-            if not self.read_runtime(project).get("actions", {}).get("stop"):
+            runtime_state = self.read_runtime(project, work_dir=work_dir) if work_dir else self.read_runtime(project)
+            if not runtime_state.get("actions", {}).get("stop"):
                 return {"ok": True, "requested": False}
-            runtime = self.runtime_dir(project)
+            runtime = self.runtime_dir(project, work_dir)
             runtime.mkdir(parents=True, exist_ok=True)
             (runtime / "stop.request").write_text("stop\n", encoding="utf-8")
             return {"ok": True, "requested": True}

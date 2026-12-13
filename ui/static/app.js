@@ -1,3 +1,4 @@
+import { renderRuntimeStatus, taskRuntimeStatus, validationStage } from "./js/runtime-status.js";
 import { autosizeTextarea, setControlLocked, createLatestActionGate } from "./js/ui-lifecycle.js";
 import { createWorkflowGenerator } from "./js/workflow-generator.js";
 import { createProjectChatController } from "./js/project-chat.js";
@@ -14,6 +15,7 @@ function loadUiPreferences() {
     return {
       lastProject: String(raw.lastProject || ""),
       builderBackend: String(raw.builderBackend || ""),
+      projectsCollapsed: raw.projectsCollapsed === true,
       legacyProjects: raw.projects && typeof raw.projects === "object" ? raw.projects : {},
     };
   } catch (_) { return { lastProject: "", builderBackend: "", legacyProjects: {} }; }
@@ -21,7 +23,7 @@ function loadUiPreferences() {
 function saveUiPreferences() {
   try {
     const prefs = state.preferences || { lastProject: "", builderBackend: "", legacyProjects: {} };
-    const value = { lastProject: String(prefs.lastProject || ""), builderBackend: String(prefs.builderBackend || "") };
+    const value = { lastProject: String(prefs.lastProject || ""), builderBackend: String(prefs.builderBackend || ""), projectsCollapsed: prefs.projectsCollapsed === true };
     if (prefs.legacyProjects && Object.keys(prefs.legacyProjects).length) value.projects = prefs.legacyProjects;
     localStorage.setItem(UI_PREFS_KEY, JSON.stringify(value));
   } catch (_) {}
@@ -32,6 +34,8 @@ function projectPreferencesProjection(data = {}) {
     model: String(data.model || ""),
     mode: String(data.mode || "auto"),
     reasoning: String(data.reasoning || "medium"),
+    chat_ask_enabled: data.chat_ask_enabled !== false,
+    sources: data.sources || {},
     workflow: String(data.workflow || ""),
     validators: data.validators && typeof data.validators === "object" ? { ...data.validators } : {},
     aiValidatorPrompts: data.ai_validator_prompts && typeof data.ai_validator_prompts === "object" ? { ...data.ai_validator_prompts } : {},
@@ -65,10 +69,14 @@ function persistProjectPreferences(patch) {
   const projectPath = state.project?.path || ""; if (!projectPath) return;
   const write = async () => {
     try {
-      await api("/api/project/preferences", {
+      const saved = await api("/api/project/preferences", {
         method: "POST",
         body: JSON.stringify({ project: projectPath, ...patch }),
       });
+      if (sameProjectPath(state.project?.path, projectPath)) {
+        state.projectPreferences = projectPreferencesProjection(saved);
+        projectChat.syncPreferences(state.projectPreferences);
+      }
     } catch (error) {
       if (sameProjectPath(state.project?.path, projectPath)) {
         try { await refreshProjectPreferences(projectPath); renderBackendPicker(); renderWorkflowPicker(); }
@@ -160,6 +168,15 @@ async function updateGlobalSettings(patch) {
     });
     state.globalSettings = value;
     applyGlobalSettings(value);
+    if (patch.defaults && state.project?.path) {
+      const path = state.project.path;
+      await refreshProjectPreferences(path).then((preferences) => {
+        if (!sameProjectPath(state.project?.path, path)) return;
+        projectChat.syncPreferences(preferences);
+        renderBackendPicker();
+        renderWorkflowPicker();
+      }).catch((error) => showActionError(error.message, "Project defaults refresh failed"));
+    }
     return value;
   };
   const pending = state.globalSettingsWrite.then(write, write);
@@ -264,6 +281,7 @@ async function refreshGlobalDefaultWorkflows() {
 function renderGlobalSettingsForm() {
   const value = state.globalSettings; if (!value) return;
   const execution = value.execution || {}, defaults = value.defaults || {};
+  if ($("globalDefaultChatAsk")) $("globalDefaultChatAsk").checked = defaults.chat_ask_enabled !== false;
   if ($("globalAutoWorkspacePolicy")) $("globalAutoWorkspacePolicy").value = execution.auto_workspace_policy || "busy-worktree";
   if ($("globalMergeFailureLimit")) $("globalMergeFailureLimit").value = String(execution.merge_failure_limit ?? 3);
   if ($("globalAllowConcurrentMain")) $("globalAllowConcurrentMain").checked = !!execution.allow_concurrent_main_tasks;
@@ -355,8 +373,10 @@ async function api(path, options = {}) {
     });
     const data = await response.json();
     if (!response.ok) {
-      const error = new Error(data?.message || `HTTP ${response.status}`);
-      error.code = String(data?.code || "http_error");
+      const code = String(data?.code || "http_error");
+      const message = data?.message || `HTTP ${response.status}`;
+      const error = new Error(t("api.error." + code, message));
+      error.code = code;
       error.retryable = Boolean(data?.retryable);
       error.requestId = String(data?.request_id || "");
       throw error;
@@ -452,25 +472,27 @@ async function openTaskCreateMenuFromAnchor(anchor, projectPath = state.project?
 
 let tasksBoard = null;
 let projectChat = null;
+async function openTaskWorkflow({ workflow, project, stage }) {
+  const projectPath = String(project || "").trim();
+  if (projectPath && !sameProjectPath(state.project?.path || "", projectPath)) {
+    const targetProject = state.projects.find((item) => sameProjectPath(item.path, projectPath));
+    if (!targetProject) return showActionError("Task Project is unavailable.", "Open Workflow failed");
+    await selectProject(targetProject);
+  }
+  const assets = await refreshStudioFiles({ force: true, projectPath: projectPath || state.project?.path });
+  const wanted = normalizedPath(workflow);
+  const item = (assets?.workflows || []).find((row) =>
+    [row?.path, row?.id, row?.reference, row?.name].some((value) => normalizedPath(value) === wanted)
+  );
+  if (!item) return showActionError("Workflow asset is unavailable for this Task.", "Open Workflow failed");
+  openWorkflowEditorItem(item, { project: projectPath || state.project?.path, stage });
+}
 const taskWorkspace = createTaskWorkspaceController({
   api,
   confirmDialog,
   showError: showActionError,
   onTaskChanged: () => tasksBoard?.refresh(),
-  openWorkflow: async ({ workflow, project }) => {
-    const projectPath = String(project || "").trim();
-    if (projectPath && !sameProjectPath(state.project?.path || "", projectPath)) {
-      const targetProject = state.projects.find((item) => sameProjectPath(item.path, projectPath));
-      if (targetProject) await selectProject(targetProject);
-    }
-    const assets = await refreshStudioFiles({ force: true, projectPath: state.project?.path || projectPath });
-    const wanted = normalizedPath(workflow);
-    const item = (assets?.workflows || []).find((row) =>
-      [row?.path, row?.id, row?.reference, row?.name].some((value) => normalizedPath(value) === wanted)
-    );
-    if (!item) return showActionError("Workflow asset is unavailable for this Task.", "Open Workflow failed");
-    openWorkflowEditorItem(item);
-  },
+  openWorkflow: openTaskWorkflow,
   openPrompts: async () => {
     await switchView("prompt");
     showToast("Prompt assets are managed in Prompts");
@@ -921,9 +943,8 @@ function renderRuntimeActivity(runtime) {
   }
 }
 function runtimeStatusLabel(runtime) {
-  return String(runtime?.view?.label || runtime?.status || "Idle")
-    .replaceAll("_", " ")
-    .replace(/\b\w/g, (value) => value.toUpperCase());
+  const status = taskRuntimeStatus({ runner_runtime: runtime });
+  return t(status.labelKey, status.fallback);
 }
 function runtimeScriptLabel(runtime) {
   const index = Number(runtime?.script_index || 0), total = Number(runtime?.script_total || 0);
@@ -1084,13 +1105,13 @@ function renderRuntime(runtime) {
   }
   updateRuntimeFreshness();
   const badge = $("statusBadge");
-  badge.className = "runtime-badge";
-  const label = runtimeStatusLabel(runtime);
-  if (status === "recovering") badge.classList.add("recovering");
-  else if (status === "running") badge.classList.add("running");
-  else if (status === "needs_attention") badge.classList.add("needs-attention");
-  else if (status === "stopped") badge.classList.add("failed");
-  else if (status === "completed") badge.classList.add("completed");
+  renderRuntimeStatus(badge, taskRuntimeStatus({ runner_runtime: runtime }), t);
+  const label = badge.textContent;
+  const stageLink = $("runtimeOpenFailedStage");
+  const stage = validationStage({ runner_runtime: runtime });
+  stageLink.hidden = !stage || !runtime.workflow;
+  stageLink.onclick = () => void openTaskWorkflow({ workflow: runtime.workflow, project: state.project?.path, stage })
+    .catch((error) => showActionError(error.message, "Open Workflow failed"));
 
   const baseStage = String(runtime.cli_status || runtime.stage || "").trim();
   const scriptStage = runtimeScriptLabel(runtime);
@@ -1498,7 +1519,8 @@ function appendStudioItem(root, item) {
       ? t("assets.hidden_from_chat", "Hidden from Chat")
       : t("assets.visible_in_chat", "Visible in Chat");
     const modifiedAt = Number(item.mtime || 0) * 1000;
-    metaNode.textContent = modifiedAt ? `${assetState} · ${formatFreshness(modifiedAt)}` : assetState;
+    metaNode.classList.add("workflow-chat-visibility");
+    metaNode.textContent = assetState;
     if (modifiedAt) metaNode.title = `Modified: ${new Date(modifiedAt).toLocaleString()}`;
     if (item.hidden) metaNode.classList.add("hidden-state");
     button.appendChild(metaNode);
@@ -1631,11 +1653,12 @@ function renderStudioFiles() {
   body?.classList.toggle("workflow-manager-mode", workflowManager);
   body?.classList.toggle("prompt-manager-mode", !workflowManager);
   root.innerHTML = "";
-  $("studioListTitle").textContent =
-    state.studioSourceKind === "prompt" ? "Prompts" : "Workflows";
-  $("newWorkflowButton").hidden = false;
-  $("newWorkflowButton").title =
-    state.studioSourceKind === "prompt" ? "New prompt" : "New workflow";
+  $("newWorkflowButton").textContent = isPrompt
+    ? t("assets.new_prompt", "New Prompt")
+    : t("assets.new_workflow", "New Workflow");
+  $("importAssetButton").textContent = isPrompt
+    ? t("assets.import_prompt", "Import Prompt")
+    : t("assets.import_yaml", "Import YAML");
   syncStudioSearch();
 
   const items = filteredStudioFiles();
@@ -1699,7 +1722,10 @@ function setPromptEditorVisible(visible) {
     surface.inert = visible;
   });
   backdrop.hidden = !visible;
-  if (visible) $("closePromptEditorButton").focus();
+  if (visible) {
+    selectPromptReferenceTab($("promptParamsTab"));
+    $("closePromptEditorButton").focus();
+  }
 }
 
 function clearStudioEditor({ returnToCard = true } = {}) {
@@ -1711,6 +1737,11 @@ function clearStudioEditor({ returnToCard = true } = {}) {
   state.studioFile = null; state.studioOriginal = ""; state.studioHash = ""; state.studioDirty = false;
   $("validationOutput").hidden = true; state.validationDetail = ""; state.validationSummary = "";
   $("studioPromptTextarea").value = "";
+  $("studioPromptFind").value = "";
+  $("studioPromptParamSearch").value = "";
+  $("returnToWorkflowButton").hidden = true;
+  promptReturn = null;
+  updatePromptSourceTools();
   setStudioStatus("");
   promptDiagnostics(null);
   renderStudioVisibilityBadge(); updateDirtyState(); renderStudioPanels();
@@ -1837,11 +1868,21 @@ async function openStudioFile(item, { reload = false } = {}) {
   } catch (error) { if (token === state.studioOpenToken) setStudioStatus(error.message, true); }
   finally { if (token === state.studioOpenToken) setStudioContentLoading(false); }
 }
-function openWorkflowEditorItem(item) {
+function openWorkflowEditorItem(item, { project = state.project?.path, stage, viewport, restoreDraft } = {}) {
   if (!item || item.kind !== "workflow") return;
   const params = new URLSearchParams({ id: item.id });
-  if (state.project?.path) params.set("project", state.project.path);
-  window.location.href = `/workflow-studio-app/index.html?${params}`;
+  if (project) params.set("project", project);
+  if (stage) params.set("stage", stage);
+  if (viewport) params.set("viewport", viewport);
+  if (restoreDraft) params.set("restore_draft", "1");
+  window.location.href = "/workflow-studio-app/index.html?" + params;
+}
+
+let promptReturn = null;
+
+async function goToPromptWorkflow(target) {
+  if (!target || !(await closePromptEditor())) return;
+  openWorkflowEditorItem({ kind: "workflow", id: target.id }, target);
 }
 
 async function openAssetItem(item) {
@@ -1870,7 +1911,15 @@ async function restoreWorkflowStudioNavigation() {
   const studioId = params.get("studio") || "";
   if (studioId && source === "prompt") {
     const item = (state.studioFiles.prompts || []).find((row) => row.id === studioId);
-    if (item) await openAssetItem(item);
+    if (item) {
+      await openAssetItem(item);
+      const id = params.get("return_workflow"), stage = params.get("return_stage");
+      if (id && stage && !$("promptEditorBackdrop").hidden) {
+        promptReturn = { id, stage, project: projectPath, viewport: params.get("viewport"),
+          restoreDraft: params.get("restore_draft") === "1" };
+        $("returnToWorkflowButton").hidden = false;
+      }
+    }
   }
   window.history.replaceState({}, "", window.location.pathname);
 }
@@ -1907,30 +1956,121 @@ function renderPromptUsage() {
     root.appendChild(empty);
     return;
   }
-  usages.forEach((usage) => {
-    const chip = document.createElement("span");
+  const links = state.studioFile?.usage_links || [];
+  for (const usage of links.length ? links : usages.map((label) => ({ label }))) {
+    const linked = Boolean(usage.workflow_id);
+    const chip = document.createElement(linked ? "button" : "span");
     chip.className = "prompt-used-by-chip";
-    chip.textContent = String(usage);
-    chip.title = String(usage);
+    chip.textContent = usage.label;
+    chip.title = usage.label;
+    if (linked) {
+      chip.type = "button";
+      chip.onclick = () => goToPromptWorkflow({ id: usage.workflow_id, stage: usage.stage, project: usage.project });
+    }
     root.appendChild(chip);
-  });
+  }
 }
 
 function renderPromptTags() {
   const root = $("studioPromptParamList"); if (!root) return; root.innerHTML = "";
-  for (const tag of state.promptTags || []) {
+  const filter = $("studioPromptParamSearch").value.trim().toLowerCase();
+  const tags = (state.promptTags || []).filter((tag) =>
+    [tag.key, tag.description].some((text) => String(text || "").toLowerCase().includes(filter)));
+  if (filter && !tags.length) root.textContent = t("prompt.no_params", "No matching parameters");
+  for (const tag of tags) {
     const button = document.createElement("button"); button.type = "button"; button.className = "designer-param-chip"; button.dataset.param = tag.key; button.textContent = `{{${tag.key}}}`; button.title = tag.description || tag.key; button.disabled = $("studioPromptTextarea").readOnly || state.studioFile?.kind !== "prompt"; button.onclick = () => insertPromptTag(tag.key); root.appendChild(button);
   }
 }
 function insertPromptTag(key) {
   const ta = $("studioPromptTextarea"); if (!ta || ta.readOnly) return; const token = `{{${key}}}`; const start = ta.selectionStart, end = ta.selectionEnd; ta.setRangeText(token, start, end, "end"); ta.focus(); ta.dispatchEvent(new Event("input"));
 }
-function promptDiagnostics(result) {
-  const target = $("studioPromptDiagnostics"), badge = $("promptSyntaxBadge"); if (!target || !badge) return;
-  if (!result) { target.textContent = ""; target.hidden = true; badge.className = "studio-syntax-badge neutral"; badge.textContent = "Jinja"; return; }
-  badge.className = `studio-syntax-badge ${result.ok ? "valid" : "invalid"}`; badge.textContent = result.ok ? "Prompt valid" : (result.line ? `Jinja line ${result.line}` : "Prompt invalid");
-  target.hidden = !!result.ok; target.innerHTML = result.ok ? "" : `<span class="designer-template-warning">${escapeHtml(result.summary || "Prompt validation failed")}</span>`;
+function selectPromptReferenceTab(tab, focus = false) {
+  const tabs = $("promptReferenceTabs").querySelectorAll('[role="tab"]');
+  for (const option of tabs) {
+    const selected = option === tab;
+    option.setAttribute("aria-selected", String(selected));
+    option.tabIndex = selected ? 0 : -1;
+    $(option.getAttribute("aria-controls")).hidden = !selected;
+  }
+  if (focus) tab.focus();
 }
+
+let promptLineCount = 0;
+
+function syncPromptLineScroll() {
+  const editor = $("studioPromptTextarea");
+  $("studioPromptLines").style.transform = "translateY(-" + editor.scrollTop + "px)";
+}
+
+function promptMatches() {
+  const query = $("studioPromptFind").value;
+  if (!query) return [];
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return [...$("studioPromptTextarea").value.matchAll(new RegExp(escaped, "giu"))];
+}
+
+function updatePromptSourceTools() {
+  const count = $("studioPromptTextarea").value.split("\n").length;
+  if (promptLineCount !== count) {
+    promptLineCount = count;
+    $("studioPromptLines").textContent = Array.from({ length: count }, (_, index) => index + 1).join("\n");
+  }
+  syncPromptLineScroll();
+  const matchCount = promptMatches().length;
+  $("studioPromptFindNext").disabled = !matchCount;
+  $("studioPromptFindStatus").textContent = $("studioPromptFind").value
+    ? t("prompt.match_count", "{count} matches").replace("{count}", String(matchCount)) : "";
+}
+
+function focusPromptRange(start, end) {
+  const editor = $("studioPromptTextarea");
+  editor.focus();
+  editor.setSelectionRange(start, end);
+  const row = editor.value.slice(0, start).split("\n").length - 1;
+  editor.scrollTop = row * parseFloat(getComputedStyle(editor).lineHeight) - editor.clientHeight / 3;
+  syncPromptLineScroll();
+}
+
+function focusPromptLine(line) {
+  const lines = $("studioPromptTextarea").value.split("\n");
+  if (!Number.isInteger(line) || line < 1 || line > lines.length) return;
+  const start = lines.slice(0, line - 1).reduce((offset, text) => offset + text.length + 1, 0);
+  focusPromptRange(start, start + lines[line - 1].length);
+}
+
+function findPromptMatch(backward) {
+  const editor = $("studioPromptTextarea");
+  const matches = promptMatches();
+  if (!matches.length) return;
+  const match = backward
+    ? matches.findLast((item) => item.index < editor.selectionStart) || matches.at(-1)
+    : matches.find((item) => item.index >= editor.selectionEnd) || matches[0];
+  focusPromptRange(match.index, match.index + match[0].length);
+  $("studioPromptFindStatus").textContent = (matches.indexOf(match) + 1) + " / " + matches.length;
+}
+
+function promptDiagnostics(result) {
+  const target = $("studioPromptDiagnostics"), badge = $("promptSyntaxBadge");
+  if (!target || !badge) return;
+  target.replaceChildren();
+  target.hidden = !result || !!result.ok;
+  badge.className = `studio-syntax-badge ${!result ? "neutral" : result.ok ? "valid" : "invalid"}`;
+  badge.textContent = !result ? "Jinja" : result.ok ? "Prompt valid" : (result.line ? `Jinja line ${result.line}` : "Prompt invalid");
+  if (target.hidden) return;
+  const message = document.createElement("span");
+  message.className = "designer-template-warning";
+  message.textContent = result.output || result.summary || "Prompt validation failed";
+  target.append(message);
+  const line = Number(result.line);
+  if (Number.isInteger(line) && line > 0) {
+    const jump = document.createElement("button");
+    jump.type = "button";
+    jump.textContent = t("prompt.go_to_line", "Go to line {line}").replace("{line}", String(line));
+    jump.onclick = () => focusPromptLine(line);
+    target.append(jump);
+  }
+}
+
 async function checkPromptSyntax() {
   if (state.studioFile?.kind !== "prompt" || !state.studioHash) return;
   const token = state.studioOpenToken;
@@ -1952,6 +2092,7 @@ function scheduleSyntaxCheck() {
   state.syntaxTimer = setTimeout(checkPromptSyntax, 320);
 }
 function updateDirtyState() {
+  updatePromptSourceTools();
   state.studioDirty = !!state.studioFile && currentEditorContent() !== state.studioOriginal;
   const dirtyBadge = $("dirtyBadge");
   if (dirtyBadge) {
@@ -1972,7 +2113,6 @@ function updateDirtyState() {
   $("validateStudioButton").disabled = !state.studioHash || state.studioValidating;
   $("newWorkflowButton").disabled = !state.studioGuard.editable;
   $("importAssetButton").disabled = !state.studioGuard.editable;
-  $("importAssetButton").textContent = state.studioSourceKind === "workflow" ? "Import YAML" : "Import Prompt";
   const loaded = !!state.studioHash;
   $("exportStudioButton").disabled = !loaded;
   $("deleteStudioButton").hidden = !loaded || !!state.studioFile?.readonly;
@@ -2063,6 +2203,7 @@ async function validateStudio() {
   button.setAttribute("aria-busy", "true");
   try {
     const result = await api("/api/studio/validate", { method: "POST", body: JSON.stringify(body) });
+    if (currentEditorContent() !== body.content) return;
     promptDiagnostics(result);
     if (!result.ok) {
       showPromptValidationFailure(result.output || result.summary);
@@ -2459,12 +2600,28 @@ $("workflowContextDuplicate").onclick = () => { const item = workflowContextItem
 $("workflowContextExport").onclick = () => { const item = workflowContextItem(); if (item) void exportWorkflowItem(item); };
 $("workflowContextDelete").onclick = () => { const item = workflowContextItem(); if (item) void deleteWorkflowItem(item); };
 $("closePromptEditorButton").onclick = closePromptEditor;
+$("returnToWorkflowButton").onclick = () => goToPromptWorkflow(promptReturn);
+$("studioPromptFind").oninput = updatePromptSourceTools;
+$("studioPromptFindNext").onclick = () => findPromptMatch(false);
+$("studioPromptParamSearch").oninput = renderPromptTags;
+$("studioPromptTextarea").addEventListener("scroll", syncPromptLineScroll);
 $("promptEditorBackdrop").onclick = (event) => {
   if (event.target === $("promptEditorBackdrop")) void closePromptEditor();
 };
 $("studioEditor").addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    $("studioPromptFind").focus();
+    $("studioPromptFind").select();
+    return;
+  }
+  if (event.key === "F3" || (event.key === "Enter" && event.target === $("studioPromptFind"))) {
+    event.preventDefault();
+    findPromptMatch(event.shiftKey);
+    return;
+  }
   if (event.key !== "Tab") return;
-  const controls = [...$("studioEditor").querySelectorAll("button:enabled, textarea:enabled")]
+  const controls = [...$("studioEditor").querySelectorAll("button:enabled, textarea:enabled, input:enabled")]
     .filter((control) => control.getClientRects().length);
   const edge = event.shiftKey ? controls[0] : controls.at(-1);
   if (event.target !== edge) return;
@@ -2567,12 +2724,18 @@ $("globalDefaultModel")?.addEventListener("change", (event) => {
 });
 $("globalDefaultMode")?.addEventListener("change", (event) => void updateGlobalSettings({ defaults: { mode: event.currentTarget.value } }).catch((error) => showActionError(error.message, "Settings update failed")));
 $("globalDefaultReasoning")?.addEventListener("change", (event) => void updateGlobalSettings({ defaults: { reasoning: event.currentTarget.value } }).catch((error) => showActionError(error.message, "Settings update failed")));
+$("globalDefaultChatAsk")?.addEventListener("change", (event) => void updateGlobalSettings({ defaults: { chat_ask_enabled: event.currentTarget.checked } }).catch((error) => showActionError(error.message, "Settings update failed")));
 $("globalDefaultWorkflow")?.addEventListener("change", (event) => void updateGlobalSettings({ defaults: { workflow: event.currentTarget.value } }).catch((error) => showActionError(error.message, "Settings update failed")));
 document.querySelectorAll("[data-theme-option]").forEach((button) => { button.onclick = () => void updateGlobalSettings({ interface: { theme: button.dataset.themeOption } }).catch((error) => showActionError(error.message, "Settings update failed")); });
 document.querySelectorAll("[data-appearance-option]").forEach((button) => { button.onclick = () => void updateGlobalSettings({ interface: { appearance: button.dataset.appearanceOption } }).catch((error) => showActionError(error.message, "Settings update failed")); });
 document.querySelectorAll("[data-motion-option]").forEach((button) => { button.onclick = () => applyMotionPreference(button.dataset.motionOption, { persist: true }); });
 document.querySelectorAll("[data-language-option]").forEach((button) => { button.onclick = () => void updateGlobalSettings({ language: button.dataset.languageOption }).catch((error) => showActionError(error.message, "Settings update failed")); });
-window.addEventListener("app-language-changed", () => { renderThemeControls(); if (state?.projects) renderProjects(); });
+window.addEventListener("app-language-changed", () => {
+  renderThemeControls();
+  if (state?.projects) renderProjects();
+  if (!$("workflowView").hidden) renderStudioFiles();
+  if (!$("tasksBoardView").hidden) tasksBoard?.render();
+});
 if (systemColorScheme) { const onSystemAppearanceChanged = () => { if ((document.documentElement.dataset.appearancePreference || "system") === "system") applyThemePreferences(document.documentElement.dataset.theme || "teal", "system"); }; if (systemColorScheme.addEventListener) systemColorScheme.addEventListener("change", onSystemAppearanceChanged); else if (systemColorScheme.addListener) systemColorScheme.addListener(onSystemAppearanceChanged); }
 applyThemePreferences(document.documentElement.dataset.theme || "teal", document.documentElement.dataset.appearancePreference || "system"); applyMotionPreference(document.documentElement.dataset.motion || "full");
 $("sendButton").onclick = sendMessage;
@@ -2601,6 +2764,19 @@ $("browseAiValidatorPromptButton").onclick = browseAiValidatorPrompt;
 $("clearAiValidatorPromptButton").onclick = () => { if (runConfigurationLocked()) return; $("aiValidatorPrompt").value = ""; rememberAiValidatorPrompt($("workflowSelect")?.value || "", ""); updateAiValidatorPromptPicker(); };
 $("errorDetailsButton").onclick = showErrorDetails;
 $("validationDetailsButton").onclick = openValidationDetails;
+$("promptReferenceTabs").onclick = (event) => {
+  const tab = event.target.closest('[role="tab"]');
+  if (tab) selectPromptReferenceTab(tab);
+};
+$("promptReferenceTabs").onkeydown = (event) => {
+  const tabs = [...event.currentTarget.querySelectorAll('[role="tab"]')];
+  const index = tabs.indexOf(event.target);
+  if (index === -1) return;
+  const keys = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 };
+  if (!Object.hasOwn(keys, event.key)) return;
+  event.preventDefault();
+  selectPromptReferenceTab(tabs[keys[event.key]], true);
+};
 $("validationDetailsClose").onclick = closeValidationDetails;
 $("validationDetailsOk").onclick = closeValidationDetails;
 $("validationDetailsBackdrop").onclick = (event) => { if (event.target === $("validationDetailsBackdrop")) closeValidationDetails(); };
@@ -2636,7 +2812,19 @@ $("rerunButton").onclick = async () => {
 };
 window.addEventListener("keydown", (event) => { if (event.key !== "Escape") return; if (!$("validationDetailsBackdrop").hidden) return closeValidationDetails(); if (!$("workflowContextMenu").hidden) return closeWorkflowContextMenu(); if (!$("errorDetailsBackdrop").hidden) return closeErrorDetails(); if (!$("themePanel").hidden) return closeThemePanel(); if (!$("backendDropdownMenu").hidden) return closeBackendDropdown(); if (!$("optionsPanel").hidden) return closeOptionsPanel(); if (!$("workflowDropdownMenu").hidden) return closeWorkflowDropdown(); if (document.querySelector(".project-action-menu:not([hidden])")) return closeProjectMenus(); if (!$("generateWorkflowSaveBackdrop").hidden) return closeGenerateWorkflowSaveModal(); if (!$("importAssetBackdrop").hidden) return closeImportAssetModal(); if (!$("newPromptBackdrop").hidden) return closeNewPromptModal(); if (!$("newWorkflowBackdrop").hidden) return closeNewWorkflowModal(); if (!$("workflowGeneratorPage").hidden) { leaveGenerateWorkflowPage(); return; } if (!$("projectModalBackdrop").hidden) return closeProjectModal(); if (!$("duplicateAssetBackdrop").hidden) return closeDuplicateAssetModal(); if (!$("promptEditorBackdrop").hidden) return closePromptEditor(); });
 window.addEventListener("beforeunload", (event) => { if (state.studioDirty || state.generateWorkflowDirty) { event.preventDefault(); event.returnValue = ""; } });
-state.preferences = loadUiPreferences(); showEmpty(); resizeComposerInput(); renderRunConfigurationLock(); if (window.ResizeObserver) {
+state.preferences = loadUiPreferences();
+function renderSidebarExpansion() {
+  const collapsed = state.preferences.projectsCollapsed;
+  document.body.classList.toggle("projects-collapsed", Boolean(collapsed));
+  $("toggleProjectsSidebar").setAttribute("aria-expanded", String(!collapsed));
+}
+$("toggleProjectsSidebar").onclick = () => {
+  state.preferences.projectsCollapsed = !state.preferences.projectsCollapsed;
+  saveUiPreferences();
+  renderSidebarExpansion();
+};
+renderSidebarExpansion();
+showEmpty(); resizeComposerInput(); renderRunConfigurationLock(); if (window.ResizeObserver) {
   const composerObserver = new ResizeObserver(syncComposerReserve);
   composerObserver.observe($("composePanel"));
   composerObserver.observe(document.querySelector(".workspace"));

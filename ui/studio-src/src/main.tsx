@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Background,
@@ -152,7 +152,9 @@ const DESIGNER_I18N: Record<DesignerLanguage, Record<string, string>> = {
     back: "← Workflows", mode: "Workflow Editor", unsaved: "未儲存草稿", saved: "已儲存", designer_view: "Designer", yaml_view: "YAML",
     reset: "重設排列", reload: "重新載入", save: "儲存", saving: "驗證與儲存中…",
     snap_grid: "網格吸附", snap_on: "開", snap_off: "關", snap_enabled: "網格吸附已開啟：拖曳積木會對齊 20px 格線。", snap_disabled: "網格吸附已關閉：積木可自由拖曳。",
-    palette: "Stage Palette", add_stage: "新增積木", drag_hint: "拖曳積木到畫布才會新增",
+    palette: "Stage Palette", add_stage: "新增積木",
+    expand_palette: "展開 Stage 元件庫", collapse_palette: "收合 Stage 元件庫",
+    drag_hint: "拖曳積木到畫布才會新增",
     search_stage: "搜尋 Stage…", custom_stage: "自訂 Stage", draft_hint: "畫布上的修改會先保留為草稿，按「儲存」後才更新 YAML。",
     stage_settings: "Stage 設定", form: "Form", basic: "基本", parameters: "參數", yaml_stage: "YAML", routing: "連線", test: "測試", apply_yaml: "套用 YAML",
     close: "關閉", duplicate: "複製積木", remove: "移除積木", draft_only: "修改先存為草稿",
@@ -187,6 +189,7 @@ const DESIGNER_I18N: Record<DesignerLanguage, Record<string, string>> = {
     stage_pasted: "Stage 已貼上；結果連線未複製。", stage_duplicated: "Stage 已複製；結果連線不會一起複製。", stage_removed: "Stage 已從草稿移除。",
     layout_reset_done: "已重設畫布位置；Workflow 執行順序沒有變動。", reset_layout_title: "只重設畫布位置，不變更 YAML",
     fail_soft_next_detail: "下一次進入 → 直接 PASS（不呼叫 Agent，counter 清 0）",
+    stage_yaml_draft_changed: "工作流程草稿已變更，請再套用一次 Stage YAML。",
     draft_recovery_title: "本機草稿", draft_recovery_saved: "儲存於", draft_recovery_unchanged: "尚未寫入 Workflow",
     restore_draft: "還原", discard_draft: "捨棄",
     stage_backend_help: "Stage-level Backend 與 Model 必須一起設定；只作用於目前 Stage。", stage_model_help: "只能從所選 Backend 的可用模型清單選擇；只作用於目前 Stage。",
@@ -196,7 +199,9 @@ const DESIGNER_I18N: Record<DesignerLanguage, Record<string, string>> = {
     back: "← Workflows", mode: "Workflow Editor", unsaved: "Unsaved draft", saved: "Saved", designer_view: "Designer", yaml_view: "YAML",
     reset: "Reset layout", reload: "Reload", save: "Save", saving: "Validating & saving…",
     snap_grid: "Grid snap", snap_on: "On", snap_off: "Off", snap_enabled: "Grid snap is on: dragged nodes align to the 20px grid.", snap_disabled: "Grid snap is off: nodes can move freely.",
-    palette: "Stage Palette", add_stage: "Add Stage", drag_hint: "Drag a Stage onto the canvas to add it",
+    palette: "Stage Palette", add_stage: "Add Stage",
+    expand_palette: "Expand Stage Palette", collapse_palette: "Collapse Stage Palette",
+    drag_hint: "Drag a Stage onto the canvas to add it",
     search_stage: "Search Stage…", custom_stage: "Custom Stage", draft_hint: "Canvas changes stay as a draft until you Save.",
     stage_settings: "Stage Settings", form: "Form", basic: "Basic", parameters: "Parameters", yaml_stage: "YAML", routing: "Routing", test: "Test", apply_yaml: "Apply YAML",
     close: "Close", duplicate: "Duplicate", remove: "Remove", draft_only: "Changes stay in draft",
@@ -231,6 +236,7 @@ const DESIGNER_I18N: Record<DesignerLanguage, Record<string, string>> = {
     stage_pasted: "Stage pasted; result connections were not copied.", stage_duplicated: "Stage duplicated; result connections were not copied.", stage_removed: "Stage removed from draft.",
     layout_reset_done: "Canvas layout reset; Workflow execution order is unchanged.", reset_layout_title: "Reset canvas positions only; do not change YAML",
     fail_soft_next_detail: "Next entry → direct PASS (no Agent call; counter resets)",
+    stage_yaml_draft_changed: "The Workflow draft changed. Apply Stage YAML again.",
     draft_recovery_title: "Local draft", draft_recovery_saved: "Saved", draft_recovery_unchanged: "Workflow unchanged",
     restore_draft: "Restore", discard_draft: "Discard",
     stage_backend_help: "Stage backend and model must be configured together and apply only to this Stage.", stage_model_help: "Choose only from models exposed by the selected backend; the choice applies only to this Stage.",
@@ -299,7 +305,8 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
 
 function query() {
   const p = new URLSearchParams(location.search);
-  return { id: p.get("id") || "", project: p.get("project") || "" };
+  return { id: p.get("id") || "", project: p.get("project") || "", stage: p.get("stage") || "",
+    restoreDraft: p.get("restore_draft") === "1", viewport: p.get("viewport") || "" };
 }
 
 function endpoint(path: string) {
@@ -316,9 +323,11 @@ function workflowStudioUrl() {
   return `/index.html?${p}`;
 }
 
-function promptEditorUrl(promptId: string) {
-  const { project } = query();
-  const p = new URLSearchParams({ view: "workflow", source: "prompt", studio: promptId });
+function promptEditorUrl(promptId: string, stage: string, viewport: string, restoreDraft: boolean) {
+  const { id, project } = query();
+  const p = new URLSearchParams({ view: "workflow", source: "prompt", studio: promptId,
+    return_workflow: id, return_stage: stage, viewport });
+  if (restoreDraft) p.set("restore_draft", "1");
   if (project) p.set("project", project);
   return `/index.html?${p}`;
 }
@@ -480,8 +489,11 @@ function readWorkflowDraft(id: string): WorkflowLocalDraft | null {
   }
 }
 
-function writeWorkflowDraft(draft: WorkflowLocalDraft): void {
-  try { localStorage.setItem(workflowDraftKey(draft.visual.id), JSON.stringify(draft)); } catch { /* Draft recovery is best-effort only. */ }
+function writeWorkflowDraft(draft: WorkflowLocalDraft): boolean {
+  try {
+    localStorage.setItem(workflowDraftKey(draft.visual.id), JSON.stringify(draft));
+    return true;
+  } catch { return false; }
 }
 
 function clearWorkflowDraft(id: string): void {
@@ -828,7 +840,17 @@ function App() {
     layoutRef.current = Object.fromEntries(graph.nodes.map((node) => [node.id, node.position]));
     return graph;
   }, []);
-  const { screenToFlowPosition } = useReactFlow();
+  const { screenToFlowPosition, getViewport, setViewport, fitView } = useReactFlow();
+  const stageNavigation = useRef(query());
+  const leavingWithDraft = useRef(false);
+  const [canvasReady, setCanvasReady] = useState(false);
+  const [wideCanvas, setWideCanvas] = useState(() => matchMedia("(min-width: 1100px)").matches);
+  useEffect(() => {
+    const media = matchMedia("(min-width: 1100px)");
+    const sync = () => setWideCanvas(media.matches);
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, []);
   const [visual, setVisual] = useState<Visual | null>(null);
   const [editorView, setEditorView] = useState<WorkflowEditorView>("designer");
   const [yamlContent, setYamlContent] = useState("");
@@ -839,6 +861,10 @@ function App() {
   const [nodes, setNodes] = useState<Node<StudioNodeData>[]>([]);
   const [edges, setEdges] = useState<Edge[]>([]);
   const [selected, setSelected] = useState<string>("");
+  const activeStage = useRef({ selected, visual });
+  useLayoutEffect(() => {
+    activeStage.current = { selected, visual };
+  }, [selected, visual]);
   const [dirtyGraph, setDirtyGraph] = useState(false);
   const [recoveryDraft, setRecoveryDraft] = useState<WorkflowLocalDraft | null>(null);
   const [busy, setBusy] = useState(false);
@@ -875,6 +901,13 @@ function App() {
   const [edgeContextMenu, setEdgeContextMenu] = useState<{ x: number; y: number; edge: Edge } | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<DesignerConfirmDialog | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [preferDock, setPreferDock] = useState(false);
+  const stageDockTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(stageDockTimer.current), []);
+  const docked = editorOpen && preferDock && wideCanvas;
+  const [paletteExpandedWithInspector, setPaletteExpandedWithInspector] = useState(false);
+  const compactPalette = docked && Boolean(selected) && !paletteExpandedWithInspector;
+  const stageModalOpen = editorOpen && !docked && Boolean(selected) && editorView === "designer";
   const [language, setLanguage] = useState<DesignerLanguage>(initialDesignerLanguage());
   const tx = useCallback((key: string) => DESIGNER_I18N[language]?.[key] || DESIGNER_I18N["zh-TW"][key] || key, [language]);
   const syncGraphProjection = useCallback((next: Visual, nextCatalog: Catalog | null = catalog) => {
@@ -883,7 +916,7 @@ function App() {
     setEdges(graph.edges);
     return graph;
   }, [catalog, graphFor]);
-  const anyModalOpen = addStageOpen || Boolean(pendingCreate) || Boolean(confirmDialog) || editorOpen;
+  const anyModalOpen = addStageOpen || Boolean(pendingCreate) || Boolean(confirmDialog) || stageModalOpen;
   const closeAddStageCommand = useCallback(() => {
     setAddStageOpen(false);
     setPendingEdgeCreate(null);
@@ -904,10 +937,10 @@ function App() {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      if (editorOpen) setEditorOpen(false);
-      else if (confirmDialog) setConfirmDialog(null);
+      if (confirmDialog) setConfirmDialog(null);
       else if (pendingCreate) { setPendingCreate(null); setPendingEdgeCreate(null); }
       else if (addStageOpen) closeAddStageCommand();
+      else if (editorOpen) setEditorOpen(false);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -946,23 +979,30 @@ function App() {
       ]);
       const canonicalYaml = String(file.content || "");
       const localDraft = readWorkflowDraft(v.id);
+      const navigation = stageNavigation.current;
+      let recovered: WorkflowLocalDraft | null = null;
+      let dirty = false;
       if (localDraft && localDraft.hash !== v.hash) {
         clearWorkflowDraft(v.id);
         setRecoveryDraft(null);
       } else {
         const graphChanged = Boolean(localDraft) && JSON.stringify(graphDraft(localDraft!.visual)) !== JSON.stringify(graphDraft(v));
         const yamlChanged = Boolean(localDraft) && localDraft!.yamlContent !== canonicalYaml;
-        setRecoveryDraft(localDraft && (graphChanged || yamlChanged) ? localDraft : null);
+        const available = localDraft && (graphChanged || yamlChanged) ? localDraft : null;
+        recovered = navigation.stage && navigation.restoreDraft ? available : null;
+        dirty = Boolean(recovered && graphChanged);
+        setRecoveryDraft(recovered ? null : available);
       }
-      setVisual(v);
-      setYamlContent(canonicalYaml);
+      const initial = recovered?.visual || v;
+      setVisual(initial);
+      setYamlContent(recovered?.yamlContent ?? canonicalYaml);
       setYamlOriginal(canonicalYaml);
       setYamlError("");
       setCatalog(c);
       setPrompts(files.prompts || []);
       layoutRef.current = readLayout(v.id);
-      syncGraphProjection(v, c);
-      setDirtyGraph(false);
+      syncGraphProjection(initial, c);
+      setDirtyGraph(dirty);
       undoStackRef.current = [];
       redoStackRef.current = [];
       setEditorView("designer");
@@ -982,6 +1022,25 @@ function App() {
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
+    if (!visual || !canvasReady || !stageNavigation.current.stage) return;
+    const { stage, viewport } = stageNavigation.current;
+    stageNavigation.current = { ...stageNavigation.current, stage: "" };
+    const url = new URL(location.href);
+    for (const key of ["stage", "restore_draft", "viewport"]) url.searchParams.delete(key);
+    history.replaceState(history.state, "", url);
+    if (!stageByName(visual, stage)) return;
+    setSelected(stage);
+    setPreferDock(true);
+    setEditorOpen(true);
+    const [x, y, zoom] = viewport.split(",").map(Number);
+    if ([x, y, zoom].every(Number.isFinite) && zoom >= 0.25 && zoom <= 1.8) {
+      void setViewport({ x, y, zoom });
+    } else {
+      const frame = requestAnimationFrame(() => { void fitView({ nodes: [{ id: stage }], maxZoom: 1 }); });
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [visual, canvasReady, setViewport, fitView]);
+  useEffect(() => {
     const syncLanguage = (event: StorageEvent) => {
       if (event.key !== DESIGNER_LANGUAGE_KEY) return;
       setLanguage(event.newValue === "en" ? "en" : "zh-TW");
@@ -994,12 +1053,20 @@ function App() {
       const target = event.target as HTMLElement | null;
       const typing = Boolean(target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable));
       if (event.key === "Escape") {
+        window.clearTimeout(stageDockTimer.current);
         setContextMenu(null);
         if (addStageOpen) closeAddStageCommand();
         else if (editorOpen) setEditorOpen(false);
         return;
       }
-      if (typing || editorOpen || addStageOpen) return;
+      const ctrl = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (ctrl && key === "s" && editorView === "designer" && !addStageOpen && !confirmDialog && !pendingCreate) {
+        event.preventDefault();
+        if (editorDirty && !busy) void saveCurrent();
+        return;
+      }
+      if (typing || stageModalOpen || addStageOpen || target?.closest(".inspector")) return;
       if (event.key === "/") {
         event.preventDefault();
         setAddStageOpen(true);
@@ -1011,8 +1078,6 @@ function App() {
         openStageEditor(selected);
         return;
       }
-      const ctrl = event.ctrlKey || event.metaKey;
-      const key = event.key.toLowerCase();
       if (ctrl && (key === "y" || (key === "z" && event.shiftKey))) {
         event.preventDefault();
         redoVisualDraft();
@@ -1049,21 +1114,34 @@ function App() {
 
   useEffect(() => {
     if (!editorDirty) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    const warn = (event: BeforeUnloadEvent) => {
+      if (leavingWithDraft.current) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [editorDirty]);
 
+  const persistWorkflowDraft = useCallback(() => visual && writeWorkflowDraft({
+    hash: visual.hash, visual, yamlContent, editorView, savedAt: Date.now(),
+  }), [visual, yamlContent, editorView]);
+
   useEffect(() => {
-    if (!editorDirty || !visual) return;
-    writeWorkflowDraft({
-      hash: visual.hash,
-      visual: structuredClone(visual),
-      yamlContent,
-      editorView,
-      savedAt: Date.now(),
-    });
-  }, [editorDirty, visual, yamlContent, editorView]);
+    if (editorDirty) persistWorkflowDraft();
+  }, [editorDirty, persistWorkflowDraft]);
+
+  useEffect(() => {
+    const reset = () => { leavingWithDraft.current = false; };
+    window.addEventListener("pageshow", reset);
+    return () => window.removeEventListener("pageshow", reset);
+  }, []);
+
+  function editStagePrompt(promptId: string, stage: string) {
+    leavingWithDraft.current = Boolean(editorDirty && persistWorkflowDraft());
+    const { x, y, zoom } = getViewport();
+    window.location.href = promptEditorUrl(promptId, stage, [x, y, zoom].join(","), leavingWithDraft.current);
+  }
 
   const draft = useMemo(
     () => (visual && selected ? stageByName(visual, selected) || null : null),
@@ -1076,6 +1154,8 @@ function App() {
     setTestResult(null);
     setTestError("");
     setTestInput("");
+    setPathTestResult(null);
+    setPathTestError("");
     setTestScenario("pass");
     setStageYaml("");
     setStageYamlError("");
@@ -1108,7 +1188,8 @@ function App() {
     id,
     options: parameterOptions.filter((option) => (option.section || "advanced") === id),
   })).filter((section) => section.options.length);
-  const visibleParameters = parameterOptions.length > 8
+  const groupParameters = parameterOptions.length > 8 || (docked && parameterGroups.length > 1);
+  const visibleParameters = groupParameters
     ? (parameterGroups.find((section) => section.id === parameterSection) || parameterGroups[0])?.options || []
     : parameterOptions;
   async function loadStageYaml() {
@@ -1126,8 +1207,10 @@ function App() {
           fields: draft,
         }),
       });
+      if (activeStage.current.selected !== draft.name) return;
       setStageYaml(result.source || "");
     } catch (error) {
+      if (activeStage.current.selected !== draft.name) return;
       setStageYamlError(error instanceof Error ? error.message : String(error));
     } finally {
       setStageYamlLoading(false);
@@ -1150,9 +1233,15 @@ function App() {
           source: stageYaml,
         }),
       });
+      if (activeStage.current.selected !== draft.name) return;
+      if (activeStage.current.visual !== visual) {
+        setStageYamlError(tx("stage_yaml_draft_changed"));
+        return;
+      }
       editDraft({ ...result.fields, name: draft.name });
       setMessage("Stage YAML applied to draft");
     } catch (error) {
+      if (activeStage.current.selected !== draft.name) return;
       setStageYamlError(error instanceof Error ? error.message : String(error));
     } finally {
       setStageYamlLoading(false);
@@ -1257,9 +1346,11 @@ function App() {
           graph: graphDraft(visual), test_id: testId,
         }),
       });
+      if (activeStage.current.selected !== draft.name) return;
       if (result.cancelled) setTestError(tx("test_stopped"));
       else setTestResult(result);
     } catch (error) {
+      if (activeStage.current.selected !== draft.name) return;
       setTestError(error instanceof Error ? error.message : String(error));
     } finally {
       if (stageTestIdRef.current === testId) stageTestIdRef.current = "";
@@ -1275,8 +1366,9 @@ function App() {
         method: "POST",
         body: JSON.stringify({ test_id: testId }),
       });
-      setTestError(tx("test_stopped"));
+      if (activeStage.current.selected === draft?.name) setTestError(tx("test_stopped"));
     } catch (error) {
+      if (activeStage.current.selected !== draft?.name) return;
       setTestError(error instanceof Error ? error.message : String(error));
     }
   }
@@ -1300,8 +1392,10 @@ function App() {
           stage: stageName,
         }),
       });
+      if (activeStage.current.selected !== stageName) return;
       setPathTestResult(result);
     } catch (error) {
+      if (activeStage.current.selected !== stageName) return;
       setPathTestError(error instanceof Error ? error.message : String(error));
     } finally {
       setPathTesting(false);
@@ -1508,6 +1602,7 @@ function App() {
     }
     syncGraphProjection(next, catalog);
     setSelected(name);
+    setPreferDock(false);
     setEditorOpen(true);
     setPendingCreate(null);
     setPendingEdgeCreate(null);
@@ -1721,8 +1816,10 @@ function App() {
   }
 
   function openStageEditor(name: string) {
+    window.clearTimeout(stageDockTimer.current);
     setSelected(name);
     setInspectorTab("form");
+    setPreferDock(false);
     setEditorOpen(true);
     requestAnimationFrame(() => {
       titleInputRef.current?.focus();
@@ -1730,7 +1827,11 @@ function App() {
     });
   }
 
-if (!visual) return <main className="loading">{message || "Loading Workflow Studio…"}</main>;
+  if (!visual) return <main className="loading">{message || "Loading Workflow Studio…"}</main>;
+  const saveWorkflowButton = <button type="button" className="primary" onClick={() => void saveCurrent()} disabled={busy || !editorDirty}
+    title={!editorDirty ? tx("saved") : busy ? tx("saving") : tx("save") + " (Ctrl+S)"}>
+    {busy ? tx("saving") : tx("save")}
+  </button>;
 
   return (
     <main className="studio-shell">
@@ -1757,10 +1858,7 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
             }}>{tx("snap_grid")} · {snapEnabled ? tx("snap_on") : tx("snap_off")}</button>}
           {editorView === "designer" && <button onClick={resetLayout} disabled={busy} title={tx("reset_layout_title")}>{tx("reset")}</button>}
           <button onClick={reloadStudio} disabled={busy}>{tx("reload")}</button>
-          <button className="primary" onClick={() => void saveCurrent()} disabled={busy || !editorDirty}
-            title={!editorDirty ? tx("saved") : busy ? tx("saving") : tx("save")}>
-            {busy ? tx("saving") : tx("save")}
-          </button>
+          {saveWorkflowButton}
         </div>
       </header>
 
@@ -1797,50 +1895,64 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
         </div>
       </section>}
 
-      {editorView === "designer" ? <section className="studio-body">
-        <aside className="palette">
+      {editorView === "designer" ? <section className={["studio-body", docked && draft && "with-stage-inspector", compactPalette && "with-compact-palette"].filter(Boolean).join(" ")}>
+        <aside className={compactPalette ? "palette compact-palette" : "palette"} aria-label={tx("palette")}>
           <div className="palette-head">
-            <div className="palette-title-row"><span><span className="palette-eyebrow">{tx("palette")}</span><strong>{tx("add_stage")}</strong></span>
-              <button ref={addStageTriggerRef} type="button" className="palette-command-add" title="Add Stage (/)" onClick={() => { setAddStageOpen(true); setAddStageQuery(""); }}>＋</button>
-            </div>
-            <small>{tx("drag_hint")}</small>
-          </div>
-          <input className="palette-search" value={paletteQuery} onChange={(e) => setPaletteQuery(e.target.value)}
-            placeholder={tx("search_stage")} aria-label={tx("search_stage")} />
-          {(() => {
-            const q = paletteQuery.trim().toLowerCase();
-            const allTypes = Object.keys(catalog?.stage_types || {});
-            const matches = (type: string) => {
-              if (!q) return true;
-              const meta = catalogStageMeta(catalog, type);
-              return [type, meta.title, meta.description].some((value) => String(value || "").toLowerCase().includes(q));
-            };
-            const item = (type: string, icon = "◇") => {
-              const meta = catalogStageMeta(catalog, type);
-              return <div key={type} className="palette-item" draggable={!busy} title={meta.description}
-                onDragStart={(event) => dragStage(event, type)}>
-                <span className={`palette-icon type-${type}`} aria-hidden="true">{icon}</span>
-                <span className="palette-copy"><strong>{meta.title}</strong></span>
-                <button type="button" className="palette-quick-add" disabled={busy}
-                  aria-label={`Add ${meta.title}`} title={`Add ${meta.title}`}
-                  onMouseDown={(event) => event.stopPropagation()}
-                  onClick={(event) => { event.stopPropagation(); void addStage(type); }}>＋</button>
-              </div>;
-            };
-            const stageTypes = allTypes.filter((type) => catalogStageMeta(catalog, type).category !== "extensions" && matches(type));
-            const extensionTypes = allTypes.filter((type) => catalogStageMeta(catalog, type).category === "extensions" && matches(type));
-            const groups = [
-              ...(stageTypes.length ? [{ id: "stages", title: "Stages", types: stageTypes }] : []),
-              ...(extensionTypes.length ? [{ id: "extensions", title: tx("extensions"), types: extensionTypes }] : []),
-            ];
-            return groups.map((group) => <div className="palette-section" key={group.id}>
-              <div className="palette-section-head static">
-                <span>{group.title}</span><small>{group.types.length}</small>
+            <div className="palette-title-row">
+              {!compactPalette && <span><span className="palette-eyebrow">{tx("palette")}</span><strong>{tx("add_stage")}</strong></span>}
+              <div className="palette-actions">
+                {!compactPalette && <button ref={addStageTriggerRef} type="button" className="palette-command-add" title={tx("add_stage") + " (/)"} aria-label={tx("add_stage")} onClick={() => { setAddStageOpen(true); setAddStageQuery(""); }}>
+                  <span aria-hidden="true">＋</span>
+                </button>}
+                {docked && draft && <button ref={compactPalette ? addStageTriggerRef : undefined} type="button" className="palette-toggle"
+                  aria-controls="designer-stage-palette-content" aria-expanded={!compactPalette}
+                  aria-label={tx(compactPalette ? "expand_palette" : "collapse_palette")}
+                  title={tx(compactPalette ? "expand_palette" : "collapse_palette")}
+                  onClick={() => setPaletteExpandedWithInspector(compactPalette)}>
+                  <span aria-hidden="true">{compactPalette ? "›" : "‹"}</span>
+                </button>}
               </div>
-              <div className="palette-list">{group.types.map((type) => item(type, "◇"))}</div>
-            </div>);
-          })()}
-          <div className="palette-note compact"><small>{tx("drag_hint")} · ＋ / = quick add · Enter = edit · Ctrl+Z/Y = undo/redo</small></div>
+            </div>
+            {!compactPalette && <small>{tx("drag_hint")}</small>}
+          </div>
+          <div id="designer-stage-palette-content" hidden={compactPalette}>
+            <input className="palette-search" value={paletteQuery} onChange={(e) => setPaletteQuery(e.target.value)}
+              placeholder={tx("search_stage")} aria-label={tx("search_stage")} />
+            {(() => {
+              const q = paletteQuery.trim().toLowerCase();
+              const allTypes = Object.keys(catalog?.stage_types || {});
+              const matches = (type: string) => {
+                if (!q) return true;
+                const meta = catalogStageMeta(catalog, type);
+                return [type, meta.title, meta.description].some((value) => String(value || "").toLowerCase().includes(q));
+              };
+              const item = (type: string, icon = "◇") => {
+                const meta = catalogStageMeta(catalog, type);
+                return <div key={type} className="palette-item" draggable={!busy} title={meta.description}
+                  onDragStart={(event) => dragStage(event, type)}>
+                  <span className={`palette-icon type-${type}`} aria-hidden="true">{icon}</span>
+                  <span className="palette-copy"><strong>{meta.title}</strong></span>
+                  <button type="button" className="palette-quick-add" disabled={busy}
+                    aria-label={`Add ${meta.title}`} title={`Add ${meta.title}`}
+                    onMouseDown={(event) => event.stopPropagation()}
+                    onClick={(event) => { event.stopPropagation(); void addStage(type); }}>＋</button>
+                </div>;
+              };
+              const stageTypes = allTypes.filter((type) => catalogStageMeta(catalog, type).category !== "extensions" && matches(type));
+              const extensionTypes = allTypes.filter((type) => catalogStageMeta(catalog, type).category === "extensions" && matches(type));
+              const groups = [
+                ...(stageTypes.length ? [{ id: "stages", title: "Stages", types: stageTypes }] : []),
+                ...(extensionTypes.length ? [{ id: "extensions", title: tx("extensions"), types: extensionTypes }] : []),
+              ];
+              return groups.map((group) => <div className="palette-section" key={group.id}>
+                <div className="palette-section-head static">
+                  <span>{group.title}</span><small>{group.types.length}</small>
+                </div>
+                <div className="palette-list">{group.types.map((type) => item(type, "◇"))}</div>
+              </div>);
+            })()}
+            <div className="palette-note compact"><small>{tx("drag_hint")} · ＋ / = quick add · Enter = edit · Ctrl+Z/Y = undo/redo</small></div>
+          </div>
         </aside>
         <div
           ref={canvasRef}
@@ -1872,11 +1984,20 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
                 edge,
               });
             }}
+            onInit={() => setCanvasReady(true)}
             onNodeDragStop={rememberPosition}
             onNodeClick={(_e, n) => {
               if (n.data.kind !== "stage") return;
               setSelected(n.id);
               setEdgeContextMenu(null);
+              window.clearTimeout(stageDockTimer.current);
+              if (!wideCanvas || docked) return;
+              // Keep the node under the pointer until a possible double-click opens the dialog.
+              stageDockTimer.current = window.setTimeout(() => {
+                if (activeStage.current.selected !== n.id) return;
+                setPreferDock(true);
+                setEditorOpen(true);
+              }, 220);
             }}
             onNodeDoubleClick={(_e, n) => n.data.kind === "stage" && openStageEditor(n.id)}
             onNodeContextMenu={(event, n) => {
@@ -1893,7 +2014,7 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
               });
             }}
             onPaneContextMenu={(event) => { event.preventDefault(); setContextMenu(null); setEdgeContextMenu(null); }}
-            onPaneClick={() => { setSelected(""); setContextMenu(null); setEdgeContextMenu(null); }}
+            onPaneClick={() => { setContextMenu(null); setEdgeContextMenu(null); if (!docked) setSelected(""); }}
             connectionLineStyle={{ strokeWidth: 2.5 }}
             defaultEdgeOptions={{ interactionWidth: 24, style: { strokeWidth: 2 } }}
             fitView
@@ -2045,8 +2166,10 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
           </div>
         </div>}
 
-        {editorOpen && draft && <div className="stage-editor-backdrop" role="dialog" aria-modal="true" aria-label={tx("stage_settings")} onMouseDown={(e) => { if (e.target === e.currentTarget) setEditorOpen(false); }}>
-          <aside className="inspector stage-editor-modal">
+        {editorOpen && draft && <div className={docked ? "stage-editor-dock" : "stage-editor-backdrop"}
+          role={docked ? undefined : "dialog"} aria-modal={docked ? undefined : true} aria-label={docked ? undefined : tx("stage_settings")}
+          onMouseDown={(e) => { if (!docked && e.target === e.currentTarget) setEditorOpen(false); }}>
+          <aside className={docked ? "inspector stage-editor-panel" : "inspector stage-editor-modal"} aria-label={tx("stage_settings")}>
               <div className="inspector-head">
                 <div><small>STAGE</small><h2>{draft.name}</h2></div>
                 <div className="inspector-head-actions"><span>{draft.type}</span><button type="button" className="modal-close-button" onClick={() => setEditorOpen(false)} aria-label={tx("close")} title={tx("close")}>×</button></div>
@@ -2138,7 +2261,7 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
                 <section className="stage-form-section">
                   <div className="stage-form-section-head"><strong>{tx("parameters")}</strong><small>{parameterOptions.length} fields</small></div>
                 {parameterOptions.length === 0 && <p className="section-empty">{tx("no_parameters")}</p>}
-                {parameterOptions.length > 8 && <div className="parameter-sections" role="tablist" aria-label="Parameter sections">
+                {groupParameters && <div className="parameter-sections" role="tablist" aria-label="Parameter sections">
                   {parameterGroups.map((section) => <button key={section.id} type="button" role="tab"
                     aria-selected={visibleParameters === section.options}
                     className={visibleParameters === section.options ? "active" : ""}
@@ -2159,7 +2282,7 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
                         const ref = String(draft.prompt || effectivePrompt(catalog, draft) || "").trim();
                         const item = prompts.find((prompt) => String(prompt.reference || prompt.display_name || prompt.name) === ref);
                         return item ? <button type="button" className="inline-prompt-edit"
-                          onClick={() => { window.location.href = promptEditorUrl(item.id); }}>Edit Prompt</button> : null;
+                          onClick={() => editStagePrompt(item.id, draft.name)}>Edit Prompt</button> : null;
                       })()}
                     </label>
                   ) : (
@@ -2328,7 +2451,12 @@ if (!visual) return <main className="loading">{message || "Loading Workflow Stud
                   <button onClick={() => void duplicateStage()} disabled={busy} title={tx("duplicate_hint")}>{tx("duplicate")}</button>
                   <button className="danger" onClick={() => void deleteStage()} disabled={busy}>{tx("remove")}</button>
                 </div>
-                <span className="draft-hint">{tx("draft_only")}</span>
+                {docked
+                  ? <div className="stage-editor-save">
+                      <span className="draft-hint">{editorDirty ? tx("unsaved") : tx("saved")}</span>
+                      {saveWorkflowButton}
+                    </div>
+                  : <span className="draft-hint">{tx("draft_only")}</span>}
               </footer>
           </aside>
         </div>}

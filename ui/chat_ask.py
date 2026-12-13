@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+MODEL_ASK_SOURCE = "agent_form"
 MAX_QUESTIONS = 12
 MAX_OPTIONS = 4
 MAX_HEADER = 80
@@ -175,6 +176,31 @@ def validate_answers(
         result[question_id] = {"value": selected_text}
     return result
 
+
+
+def normalize_agent_questions(raw: Any) -> list[dict[str, Any]]:
+    """Validate Agent-provided fields before normalizing them for the Ask UI."""
+    if not isinstance(raw, list):
+        raise ValueError("Agent Ask questions must be an array")
+    for item in raw:
+        if not isinstance(item, dict) or set(item) - {"id", "header", "question", "kind", "options"}:
+            raise ValueError("Invalid Agent Ask question fields")
+        for field in ("id", "header", "question", "kind"):
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                raise ValueError(f"Agent Ask question {field} must be a non-empty string")
+        if item["kind"] not in {"choice", "multi_choice", "text"}:
+            raise ValueError("Invalid Agent Ask question kind")
+        if "options" in item:
+            if not isinstance(item["options"], list):
+                raise ValueError("Agent Ask options must be an array")
+            for option in item["options"]:
+                if not isinstance(option, dict) or set(option) - {"value", "label", "description"}:
+                    raise ValueError("Invalid Agent Ask option fields")
+                if any(not isinstance(option.get(field), str) or not option[field].strip() for field in ("value", "label")):
+                    raise ValueError("Agent Ask options require string values and labels")
+                if "description" in option and not isinstance(option["description"], str):
+                    raise ValueError("Agent Ask option description must be a string")
+    return normalize_questions(raw)
 
 
 def demo_questions() -> list[dict[str, Any]]:

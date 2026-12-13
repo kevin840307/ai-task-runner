@@ -15,10 +15,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from chat_activity_schema import public_chat_activity
+
 try:
-    from .chat_ask import normalize_questions, validate_answers
+    from .chat_ask import MODEL_ASK_SOURCE, normalize_questions, validate_answers
 except ImportError:  # pragma: no cover - script import compatibility
-    from chat_ask import normalize_questions, validate_answers
+    from chat_ask import MODEL_ASK_SOURCE, normalize_questions, validate_answers
 
 CHAT_DIR = ".ai-task-runner/ui/chat"
 STATE_FILE = "state.json"
@@ -171,6 +173,7 @@ class ChatService:
         content: str,
         *,
         turn_id: str = "",
+        activity: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         text = str(content or "")
         if not text.strip():
@@ -201,6 +204,9 @@ class ChatService:
             }
             if turn:
                 row["turn_id"] = turn
+            details = public_chat_activity(activity) if role == "assistant" else {}
+            if details:
+                row["activity"] = details
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -438,6 +444,14 @@ class ChatService:
                 if ask.get("resolution_kind") == "cancel"
                 else "answered"
             )
+            if ask["status"] == "answered" and ask["source"] == MODEL_ASK_SOURCE:
+                for item in session["queue"]:
+                    if item["turn_id"] == ask["turn_id"]:
+                        item.setdefault("ask_replies", []).append({
+                            "questions": ask["questions"],
+                            "answers": ask["answers"],
+                        })
+                        break
             ask["resolved_at"] = time.time()
             session["updated_at"] = ask["resolved_at"]
             self._record_event(session, "ask_resolved", {
@@ -589,6 +603,7 @@ class ChatService:
         model: str = "",
         mode: str = "auto",
         reasoning: str = "",
+        ask_enabled: bool = True,
     ) -> dict[str, Any]:
         text = str(content or "").strip()
         if not text:
@@ -622,6 +637,7 @@ class ChatService:
                 "model": str(model or "").strip(),
                 "mode": str(mode or "auto").strip(),
                 "reasoning": str(reasoning or "").strip(),
+                "ask_enabled": ask_enabled,
             }
             session["queue"].append(item)
             session["updated_at"] = item["created_at"]
@@ -853,6 +869,12 @@ class ChatService:
                 ):
                     raise ValueError("Chat state contains an invalid Queue item")
                 queue_seen.add(queue_item_id)
+                ask_replies = item.get("ask_replies")
+                if ask_replies is not None and not isinstance(ask_replies, list):
+                    raise ValueError("Chat Queue contains invalid Ask replies")
+                legacy_topic = item.get("conversation_topic")
+                if not ask_replies and isinstance(legacy_topic, str) and legacy_topic.strip():
+                    ask_replies = [{"answers": {"topic": legacy_topic}}]
                 queue_rows.append({
                     "queue_item_id": queue_item_id,
                     "turn_id": turn_id,
@@ -864,6 +886,8 @@ class ChatService:
                     "model": str(item.get("model") or ""),
                     "mode": str(item.get("mode") or "auto"),
                     "reasoning": "" if legacy_before_reasoning else str(item.get("reasoning") or ""),
+                    "ask_enabled": item.get("ask_enabled") is not False,
+                    **({"ask_replies": ask_replies} if ask_replies else {}),
                 })
             ask = None if legacy_before_ask else self._normalize_ask(row.get("ask"))
             event_seq = 0 if legacy_before_events else self._event_seq(row.get("event_seq"))
@@ -1010,7 +1034,7 @@ class ChatService:
             "answers": answers,
             "answer_request_id": str(raw.get("answer_request_id") or ""),
             "resolution_kind": resolution_kind,
-            "source": str(raw.get("source") or "local"),
+            "source": MODEL_ASK_SOURCE if raw.get("source") == "conversation_starter" else str(raw.get("source") or "local"),
             "backend": str(raw.get("backend") or ""),
             "agent_session_id": str(raw.get("agent_session_id") or ""),
             "native_request_id": str(raw.get("native_request_id") or ""),

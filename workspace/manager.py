@@ -7,7 +7,7 @@ from typing import Any
 
 from product_settings import AUTO_WORKSPACE_POLICIES
 
-from .model import PreparedWorkspace, WorkspaceBlockedError, WorkspaceCleanupResult, WorkspaceError, WorkspaceResolution, WorkspaceSnapshot
+from .model import LocalWorkspace, PreparedWorkspace, WorkspaceBlockedError, WorkspaceCleanupResult, WorkspaceError, WorkspaceProjectGitSetupError, WorkspaceProjectNotTrackedError, WorkspaceResolution, WorkspaceSnapshot
 from .worktree import (
     add_or_reuse_worktree,
     branch_head,
@@ -89,11 +89,30 @@ def _recovery_identity(task_id: str, run_number: int, failure_number: int) -> tu
     return identity, failure
 
 
+def _require_project_tree(repo: Path, commit: str, relative_project: Path) -> None:
+    if relative_project == Path("."):
+        return
+    path = relative_project.as_posix()
+    entry = git(repo, "ls-tree", "--full-tree", commit, "--", ":(literal)" + path).stdout
+    if not entry.startswith("040000 tree "):
+        raise WorkspaceProjectNotTrackedError(
+            "Select a project tracked in Git, or use a standalone Git project with a first commit. "
+            f"The selected folder is missing from the workspace base commit: {path}"
+        )
+
+
 class WorkspaceManager:
     """Prepare isolated Task worktrees without importing Runner internals."""
 
     def __init__(self, *, worktree_root: Path | None = None) -> None:
         self._worktree_root = Path(worktree_root).expanduser().resolve() if worktree_root else None
+
+    @staticmethod
+    def git_target(project: Path) -> tuple[Path, str, str]:
+        repo = repository_root(project)
+        target_branch, target_head = capture_target(repo)
+        _require_project_tree(repo, target_head, project.relative_to(repo))
+        return repo, target_branch, target_head
 
     def prepare(
         self,
@@ -104,18 +123,26 @@ class WorkspaceManager:
         requested_mode: str,
         execution_settings: dict[str, Any],
         main_running: bool,
-    ) -> PreparedWorkspace:
+    ) -> PreparedWorkspace | LocalWorkspace:
         execution = execution_settings if isinstance(execution_settings, dict) else {}
+        identity = _run_identity(task_id, run_number)
+        project = Path(project_root).expanduser().resolve()
+        requested = str(requested_mode or "auto").strip().lower()
+        if requested not in _REQUESTED_MODES:
+            raise WorkspaceError(f"Unsupported workspace mode: {requested}")
+        try:
+            repo, target_branch, target_head = self.git_target(project)
+        except WorkspaceProjectGitSetupError:
+            if requested not in {"auto", "main"}:
+                raise
+            return self.restore(LocalWorkspace(str(task_id).strip(), int(run_number), requested, project).as_dict())
+
         resolution = resolve_workspace_mode(
-            requested_mode,
+            requested,
             auto_policy=str(execution.get("auto_workspace_policy") or ""),
             main_running=bool(main_running),
             allow_concurrent_main_tasks=bool(execution.get("allow_concurrent_main_tasks", False)),
         )
-        identity = _run_identity(task_id, run_number)
-        project = Path(project_root).expanduser().resolve()
-        repo = repository_root(project)
-        target_branch, target_head = capture_target(repo)
         relative_project = project.relative_to(repo)
         root = self._worktree_root or (repo.parent / ".worktrees" / repo.name)
         worktree = (root / identity).resolve()
@@ -173,6 +200,9 @@ class WorkspaceManager:
         if not is_ancestor(repo, current.task_base_sha, latest_target):
             raise WorkspaceError("Captured target history no longer contains the current merge-source base")
 
+        relative_project = current.source_project_root.resolve().relative_to(repo)
+        _require_project_tree(repo, latest_target, relative_project)
+
         identity, failure = _recovery_identity(
             current.task_id,
             current.run_number,
@@ -186,7 +216,6 @@ class WorkspaceManager:
             branch=recovery_branch,
             base_sha=latest_target,
         )
-        relative_project = current.source_project_root.resolve().relative_to(repo)
         recovery_project = (recovery_path / relative_project).resolve()
         if not recovery_project.is_dir():
             raise WorkspaceError(
@@ -233,8 +262,21 @@ class WorkspaceManager:
             raise WorkspaceError("Current merge source has no committed diff to recover")
         return patch
 
-    def restore(self, value: PreparedWorkspace | dict[str, Any]) -> PreparedWorkspace:
+    def restore(self, value: PreparedWorkspace | dict[str, Any]) -> PreparedWorkspace | LocalWorkspace:
         """Restore the original durable Task Run workspace identity."""
+        if isinstance(value, dict) and value.get("kind") == "local":
+            task_id = str(value.get("task_id") or "")
+            run_number = value.get("run_number")
+            _run_identity(task_id, run_number)
+            requested = str(value.get("requested_mode") or "")
+            path = Path(str(value.get("project_root") or "")).expanduser()
+            if requested not in {"auto", "main"} or not path.is_absolute() or not path.is_dir():
+                raise WorkspaceError("Local workspace metadata is invalid")
+            local = LocalWorkspace(task_id, int(run_number), requested, path.resolve())
+            expected = local.project_root / local.work_dir
+            if expected.resolve() != expected:
+                raise WorkspaceError("Local runtime directory has changed")
+            return local
         return self._restore(value, allow_recovery=False)
 
     def restore_merge_source(

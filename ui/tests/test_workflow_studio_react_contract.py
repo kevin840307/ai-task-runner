@@ -475,7 +475,7 @@ def test_ai_stage_profile_first_create_and_quick_shortcuts():
     assert 'profiles[profile]?.defaults || {}' in text
     assert 'event.key === "/"' in text
     assert 'event.key === "Enter" && selected' in text
-    assert 'title="Add Stage (/)"' in text
+    assert 'title={tx("add_stage") + " (/)"} aria-label={tx("add_stage")}' in text
 
 
 def test_stage_form_sections_and_test_examples_are_catalog_driven():
@@ -665,7 +665,8 @@ def test_designer_modals_share_escape_and_close_accessibility_contract():
     assert 'window.addEventListener("keydown", onKeyDown, true)' in text
     assert 'if (event.key !== "Escape") return' in text
     assert 'if (editorOpen) setEditorOpen(false)' in text
-    assert 'else if (confirmDialog) setConfirmDialog(null)' in text
+    assert 'if (confirmDialog) setConfirmDialog(null)' in text
+    assert text.index('if (confirmDialog) setConfirmDialog(null)') < text.index('else if (editorOpen) setEditorOpen(false)')
     assert 'else if (pendingCreate) { setPendingCreate(null); setPendingEdgeCreate(null); }' in text
     assert 'else if (addStageOpen) closeAddStageCommand()' in text
     assert 'aria-label={tx("close")} title={tx("close")}' in text
@@ -692,7 +693,8 @@ def test_handles_stay_interactive_after_existing_edges():
 def test_designer_modal_focus_return_and_confirmation_order_contract():
     text = SOURCE.read_text(encoding="utf-8")
 
-    assert "const anyModalOpen = addStageOpen || Boolean(pendingCreate) || Boolean(confirmDialog) || editorOpen" in text
+    assert "const anyModalOpen = addStageOpen || Boolean(pendingCreate) || Boolean(confirmDialog) || stageModalOpen" in text
+    assert "const stageModalOpen = editorOpen && !docked" in text
     assert "const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null" in text
     assert "if (trigger?.isConnected) requestAnimationFrame(() => trigger.focus())" in text
     assert 'aria-label="Dismiss Workflow problems" title="Dismiss Workflow problems"' in text
@@ -724,7 +726,8 @@ def test_workflow_draft_recovery_is_local_hash_gated_and_save_cleared():
     assert "localDraft.hash !== v.hash" in text
     assert "clearWorkflowDraft(v.id)" in text
     assert "writeWorkflowDraft({" in text
-    assert "if (!editorDirty || !visual) return" in text
+    assert "visual && writeWorkflowDraft({" in text
+    assert "if (editorDirty) persistWorkflowDraft()" in text
     assert 'draft_recovery_unchanged: "尚未寫入 Workflow"' in text
     assert 'tx("discard_draft")' in text
     assert 'tx("restore_draft")' in text

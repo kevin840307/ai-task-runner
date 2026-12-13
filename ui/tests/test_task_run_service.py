@@ -122,9 +122,9 @@ def _service(
         backend_default=lambda _project: "qwen",
         resolve_workflow=lambda _project, selected: Path(selected),
         launch=launch,
-        read_runtime=lambda _project: dict(runtime),
-        stop_runtime=lambda project: stops.append(Path(project)),
-        resume_runtime=lambda project: resumes.append(Path(project)),
+        read_runtime=lambda _project, **_kwargs: dict(runtime),
+        stop_runtime=lambda project, **_kwargs: stops.append(Path(project)),
+        resume_runtime=lambda project, **_kwargs: resumes.append(Path(project)),
         validate_merge=merge_validator,
         workspace_manager=WorkspaceManager(worktree_root=repo.parent / "worktrees"),
         publish_manager=publish_manager,
@@ -239,6 +239,201 @@ def test_invalid_run_request_is_rejected_before_workspace_creation(tmp_path: Pat
     assert not [name for name in branches if name.startswith("local/task/")]
     worktree_root = repo.parent / "worktrees"
     assert not worktree_root.exists() or not any(worktree_root.iterdir())
+
+
+@pytest.mark.parametrize(("project_state", "code", "message_fragment"), [
+    ("ignored", "task_project_not_tracked", "scratch/local-project"),
+    ("no_git", "task_project_git_setup_required", "checked-out branch and an initial commit"),
+    ("unborn", "task_project_git_setup_required", "no initial commit"),
+])
+def test_http_run_explains_project_git_prerequisites_without_creating_worktree(
+    tmp_path: Path,
+    project_state: str,
+    code: str,
+    message_fragment: str,
+):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from ui.server import UIServer
+
+    repo = _repo(tmp_path)
+    project = repo / "scratch" / "local-project" if project_state == "ignored" else tmp_path / "local-project"
+    project.mkdir(parents=True)
+    (project / "input.txt").write_text("local input\n", encoding="utf-8")
+    if project_state == "ignored":
+        ignore = repo / ".git" / "info" / "exclude"
+        with ignore.open("a", encoding="utf-8") as file:
+            file.write("\n/scratch/\n")
+    elif project_state == "unborn":
+        _git(project, "init", "-b", "main")
+    server = UIServer(repo, "127.0.0.1", 0)
+    server.state.add_project(str(project))
+    tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
+    created = _task(tasks, project, workspace="worktree")
+    launches = []
+    server.state.task_runs = _service(tasks, repo, runtime={}, launches=launches, stops=[], resumes=[])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/api/tasks/run",
+            data=json.dumps({
+                "project": str(project),
+                "task_id": created["task_id"],
+                "request_id": "project-preflight",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(request, timeout=5)
+        assert error.value.code == 409
+        payload = json.loads(error.value.read())
+        assert payload["code"] == code
+        assert payload["retryable"] is False
+        assert payload["request_id"] == "project-preflight"
+        assert message_fragment in payload["message"]
+
+        assert launches == []
+        assert tasks.get(project, created["task_id"])["status"] == "new"
+        assert not (tmp_path / "worktrees").exists()
+        assert not _git(repo, "branch", "--list", "local/task/*")
+        if project_state == "unborn":
+            assert not _git(project, "branch", "--list")
+        assert (project / "input.txt").read_text(encoding="utf-8") == "local input\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_local_task_list_runs_in_project_with_independent_runtime_history(tmp_path: Path):
+    project = tmp_path / "plain"
+    project.mkdir()
+    tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
+    created = _task_list(tasks, project, workspaces=("auto", "main"))
+    other = _task(tasks, project, workspace="auto")
+    runtime = {}
+    launches = []
+    service = _service(tasks, project, runtime=runtime, launches=launches, stops=[], resumes=[], settings={
+        "auto_workspace_policy": "always-worktree",
+        "allow_concurrent_main_tasks": True,
+        "merge_failure_limit": 3,
+    })
+
+    options = {row["value"]: row for row in service.workspace_options(project)["options"]}
+    assert options["auto"]["reason"] == "local_folder"
+    assert options["auto"]["enabled"]
+    assert options["main"]["enabled"]
+    assert not options["worktree"]["enabled"]
+    first = service.start(project, created["task_id"], request_id="local-list")
+    assert first["run"]["workspace"]["kind"] == "local"
+    assert launches[0][0] == project
+    assert len(launches) == 1
+    with pytest.raises(ValueError, match="other active Task"):
+        service.start(project, other["task_id"], request_id="parallel-local")
+
+    runtime.update(completed=True)
+    second = service.reconcile(project, created["task_id"])
+    assert second["completed_item_count"] == 1
+    assert launches[1][0] == project
+    assert launches[0][2]["work_dir"] != launches[1][2]["work_dir"]
+    closed = service.reconcile(project, created["task_id"])
+    assert closed["status"] == "closed"
+    assert closed["run"]["phase"] == "local_completed"
+    assert closed["run"]["workspace_result"] == {"kind": "local", "path": str(project)}
+    assert not closed["edit_policy"]["can_cleanup"]
+    assert closed["edit_policy"]["can_delete"]
+    assert not (project / ".git").exists()
+    assert not (tmp_path / "worktrees").exists()
+
+
+def test_http_runs_real_command_workflow_in_plain_project(tmp_path: Path):
+    import threading
+    import time
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    from ui.server import UIServer
+
+    app = tmp_path / "app"
+    app.mkdir()
+    source = Path(__file__).resolve().parents[2]
+    (app / "ai_task_runner.py").write_text(
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(source)!r})\n"
+        f"runpy.run_path({str(source / 'ai_task_runner.py')!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    project = tmp_path / "plain"
+    project.mkdir()
+    (project / "write_result.py").write_text(
+        "from pathlib import Path\nPath('result.txt').write_text('done', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    workflow = project / "workflow.yaml"
+    workflow.write_text(
+        "stages:\n  write:\n    type: command\n    status: Run local command\n"
+        "    command: ['{python}', '{project_root}/write_result.py']\nflow: [write]\n",
+        encoding="utf-8",
+    )
+    app_workflows = app / "runner" / "assets" / "workflows"
+    app_workflows.mkdir(parents=True)
+    (app_workflows / workflow.name).write_text(workflow.read_text(encoding="utf-8"), encoding="utf-8")
+    server = UIServer(app, "127.0.0.1", 0)
+    server.state.add_project(str(project))
+    server.state.project_preferences.update(project, {"agent": "qwen"})
+    created = server.state.tasks.create(project, {
+        "title": "Run local command",
+        "items": [{
+            "title": "Run local command",
+            "prompt": "Run the command in the existing folder",
+            "workflow": str(app_workflows / workflow.name),
+            "project": str(project),
+            "workspace": "auto",
+        }],
+    }, request_id="create-real-local")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.port}/api/tasks"
+        request = urllib.request.Request(
+            url + "/run",
+            data=json.dumps({
+                "project": str(project),
+                "task_id": created["task_id"],
+                "request_id": "run-real-local",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                started = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            pytest.fail(exc.read().decode("utf-8"))
+        assert started["run"]["workspace"]["kind"] == "local"
+        query = urllib.parse.urlencode({"project": str(project)})
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            with urllib.request.urlopen(url + "?" + query, timeout=5) as response:
+                task = json.loads(response.read())["tasks"][0]
+            if task["status"] != "ongoing":
+                break
+            time.sleep(0.2)
+        assert task["status"] == "closed", task
+        assert task["runner_runtime"]["completed"]
+        assert task["run"]["workspace_result"] == {"kind": "local", "path": str(project)}
+        assert (project / "result.txt").read_text(encoding="utf-8") == "done"
+        assert not (project / ".git").exists()
+        assert not (project / ".ai-task-runner" / "state.json").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_task_list_runs_children_in_order_with_distinct_run_workspaces(tmp_path: Path):

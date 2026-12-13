@@ -139,7 +139,7 @@ body.details-collapsed .panel { display: none !important; }
 
   body.projects-collapsed,
   body.projects-collapsed.details-collapsed {
-    grid-template-columns: 1fr;
+    grid-template-columns: var(--rail-collapsed) minmax(0, 1fr);
     height: 100vh;
     min-height: 0;
   }
@@ -155,8 +155,6 @@ body.details-collapsed .panel { display: none !important; }
     border-right: 1px solid var(--line);
     border-bottom: 0;
   }
-
-  body.projects-collapsed .projects { display: none; }
 
   .header { grid-template-columns: minmax(0, 1fr) auto; }
   .header-tools { gap: 6px; }

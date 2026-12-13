@@ -70,7 +70,7 @@ def _install_main_ui_styles(page, static_root: Path) -> None:
 def _install_main_ui_scripts(page, static_root: Path) -> None:
     # app.js is a real ES module. Route the module graph through the same HTTP
     # origin as the document instead of injecting app.js as a classic script.
-    for relative in ("app.js", "js/ui-lifecycle.js", "js/workflow-generator.js", "js/project-chat.js", "js/task-workspace.js", "js/task-runtime-panel.js", "js/tasks-board.js"):
+    for relative in ("app.js", "js/ui-lifecycle.js", "js/workflow-generator.js", "js/project-chat.js", "js/chat-message-format.js", "js/task-workspace.js", "js/task-runtime-panel.js", "js/runtime-status.js", "js/tasks-board.js"):
         source = static_root / relative
         page.route(
             f"http://local.test/{relative}",
@@ -399,16 +399,6 @@ def _bridge_for(state: UIState):
                     data = state.global_settings.update(body)
                 elif path == "/api/projects/add":
                     data = state.add_project(str(body.get("path", "")))
-                    added_project = Path(data["path"]).resolve()
-                    if not state.project_preferences.get(added_project).get("exists"):
-                        defaults = state.global_settings.get()["defaults"]
-                        state.project_preferences.update(added_project, {
-                            "agent": defaults["agent"],
-                            "model": defaults["model"],
-                            "mode": defaults["mode"],
-                            "reasoning": defaults["reasoning"],
-                            "workflow": defaults["workflow"],
-                        })
                 elif path == "/api/projects/rename":
                     data = state.rename_project(str(body.get("path", "")), str(body.get("name", "")))
                 elif path == "/api/projects/remove":
@@ -574,6 +564,12 @@ def _bridge_for(state: UIState):
                     )
                 elif path == "/api/tasks/delete":
                     data = state.tasks.delete(
+                        Path(body["project"]),
+                        str(body.get("task_id", "")),
+                        request_id=str(body.get("request_id", "")),
+                    )
+                elif path == "/api/tasks/run":
+                    data = state.task_runs.start(
                         Path(body["project"]),
                         str(body.get("task_id", "")),
                         request_id=str(body.get("request_id", "")),
@@ -957,7 +953,7 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
         paused = lifecycle_task("Paused Reset", "browser-paused-reset", status="paused", phase="stopped")
         failed = lifecycle_task("Failed Rerun", "browser-failed-rerun", status="paused", phase="launch_failed")
         completed = lifecycle_task("Completed Rerun", "browser-completed-rerun", status="closed", phase="worktree_ready")
-        ongoing = lifecycle_task("Ongoing Filter", "browser-ongoing-filter", status="ongoing", phase="running")
+        ongoing = lifecycle_task("Ongoing Filter", "browser-ongoing-filter", status="ongoing", phase="pending_merge")
         closed_move = lifecycle_task("Completed Move", "browser-closed-move", status="closed", phase="worktree_ready")
         state._browser_task_lifecycle_actions = []
 
@@ -1032,11 +1028,26 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
             ) == "145px"
             page.set_viewport_size({"width": 1280, "height": 800})
 
-            assert page.locator("#tasksRunningCount").inner_text() == "1 Running"
+            assert page.locator(".tasks-board-content").evaluate("(board) => board.scrollWidth === board.clientWidth")
+            assert page.locator("#tasksBoardOngoing .tasks-board-runtime.pending").is_visible()
+            assert page.locator("#tasksBoardPaused .tasks-board-runtime.attention").is_visible()
+            assert page.locator("#tasksRunningFilterButton #tasksRunningCount").inner_text() == "1"
+            assert ongoing["task_id"] not in page.locator("#tasksBoardOngoing").inner_text()
             page.click("#tasksRunningFilterButton")
             assert page.locator("#tasksRunningFilterButton").get_attribute("aria-pressed") == "true"
-            assert page.locator("#tasksBoardOngoing .tasks-board-card").filter(has_text=ongoing["task_id"]).is_visible()
-            assert page.locator("#tasksBoardPaused .tasks-board-card").filter(has_text=paused["task_id"]).is_hidden()
+            assert page.locator(f"#tasksBoardOngoing .tasks-board-card[data-task-id='{ongoing['task_id']}']").is_visible()
+            assert page.locator(f"#tasksBoardPaused .tasks-board-card[data-task-id='{paused['task_id']}']").is_hidden()
+            pending_card = page.locator(f"#tasksBoardOngoing .tasks-board-card[data-task-id='{ongoing['task_id']}']")
+            assert pending_card.locator('[data-runtime-state="waiting_merge"]').get_attribute("data-runtime-tone") == "warning"
+            pending_card.click()
+            merge_details = page.locator("#taskWorkspaceMergeDetails")
+            merge_details.wait_for()
+            assert merge_details.evaluate("card => document.activeElement === card")
+            page.get_by_role("button", name="Runtime", exact=True).click()
+            assert page.locator("#taskWorkspaceRuntimePanel .task-runtime-badge").get_attribute("data-runtime-state") == "waiting_merge"
+            page.get_by_role("button", name="View merge details", exact=True).click()
+            assert merge_details.evaluate("card => document.activeElement === card")
+            page.click("#taskWorkspaceClose")
             page.click("#tasksRunningFilterButton")
             assert page.locator("#tasksRunningFilterButton").get_attribute("aria-pressed") == "false"
 
@@ -1052,6 +1063,7 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
             assert first_list_row.locator(".tasks-list-count").count() == 1
             assert first_list_row.locator(".tasks-list-project").count() == 1
             assert first_list_row.locator(".tasks-list-runtime").count() == 1
+            assert page.locator("#tasksListRows .tasks-list-runtime.pending").is_visible()
 
             # Final prototype contract: List rows keep a distinct double-click
             # shortcut to Task List, while a normal click on non-New Tasks opens Info.
@@ -1091,19 +1103,18 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
 
             page.locator("[data-tasks-view-mode='board']").click()
 
-            column_add_box = page.locator("#tasksNewColumnButton").bounding_box()
             page.click("#tasksNewColumnButton")
-            page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
-            create_menu_box = page.locator("#taskCreateMenu").bounding_box()
-            assert column_add_box and create_menu_box
-            assert abs((create_menu_box["x"] + create_menu_box["width"]) - (column_add_box["x"] + column_add_box["width"])) <= 2
-            assert 4 <= create_menu_box["y"] - (column_add_box["y"] + column_add_box["height"]) <= 8
-            assert abs(create_menu_box["width"] - 250) <= 1
-            assert page.locator("#taskCreateMenu .task-create-menu-icon").count() == 2
+            page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
+            assert page.locator("#taskCreateMenu").evaluate("""node => {
+                const rect = node.getBoundingClientRect();
+                return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+            }""")
+            assert page.locator("#taskCreateRequest").evaluate("(node) => node === document.activeElement")
+            assert page.locator("#taskCreateSubmit").is_disabled()
             page.keyboard.press("Escape")
             page.wait_for_function("document.querySelector('#taskCreateMenu')?.hidden === true")
 
-            closed_card = page.locator("#tasksBoardClosed .tasks-board-card").filter(has_text=closed_move["task_id"])
+            closed_card = page.locator(f"#tasksBoardClosed .tasks-board-card[data-task-id='{closed_move['task_id']}']")
 
             # Prototype drag feedback: valid targets are highlighted, invalid
             # targets are visibly blocked and explain why.
@@ -1139,7 +1150,7 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
             page.locator("[data-dialog-cancel]").click()
             assert state.tasks.get(root, closed_move["task_id"])["status"] == "closed"
 
-            closed_card = page.locator("#tasksBoardClosed .tasks-board-card").filter(has_text=closed_move["task_id"])
+            closed_card = page.locator(f"#tasksBoardClosed .tasks-board-card[data-task-id='{closed_move['task_id']}']")
             closed_card.evaluate(
                 """node => {
                     const zone = document.querySelector('#tasksBoardNew');
@@ -1158,9 +1169,7 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
             )
             assert state.tasks.get(root, closed_move["task_id"])["status"] == "new"
 
-            page.locator("#tasksBoardPaused .tasks-board-card").filter(
-                has_text=paused["task_id"]
-            ).click()
+            page.locator(f"#tasksBoardPaused .tasks-board-card[data-task-id='{paused['task_id']}']").click()
             page.wait_for_function("!document.querySelector('#taskWorkspaceOverlay')?.hidden")
             page.click("#taskWorkspaceResetTask")
             page.locator(".ui-dialog-card").wait_for(state="visible")
@@ -1176,13 +1185,9 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
             page.wait_for_function("!document.querySelector('#taskWorkspaceResetTask')")
             assert state.tasks.get(root, paused["task_id"])["status"] == "new"
             page.click("#taskWorkspaceClose")
-            page.locator("#tasksBoardNew .tasks-board-card").filter(
-                has_text=paused["task_id"]
-            ).wait_for()
+            page.locator(f"#tasksBoardNew .tasks-board-card[data-task-id='{paused['task_id']}']").wait_for()
 
-            page.locator("#tasksBoardPaused .tasks-board-card").filter(
-                has_text=failed["task_id"]
-            ).click()
+            page.locator(f"#tasksBoardPaused .tasks-board-card[data-task-id='{failed['task_id']}']").click()
             page.click("#taskWorkspaceRerunTask")
             page.locator(".ui-dialog-card").wait_for(state="visible")
             assert page.locator(".ui-dialog-card").get_by_text(
@@ -1197,9 +1202,7 @@ def test_task_lifecycle_reset_and_rerun_require_confirmation() -> None:
             assert state._browser_task_lifecycle_actions == [("rerun", failed["task_id"])]
             page.click("#taskWorkspaceClose")
 
-            page.locator("#tasksBoardClosed .tasks-board-card").filter(
-                has_text=completed["task_id"]
-            ).click()
+            page.locator(f"#tasksBoardClosed .tasks-board-card[data-task-id='{completed['task_id']}']").click()
             page.click("#taskWorkspaceRerunTask")
             page.locator(".ui-dialog-card").wait_for(state="visible")
             assert page.locator(".ui-dialog-card").get_by_text(
@@ -1389,8 +1392,10 @@ def test_workspace_result_merge_chat_uses_new_session_and_autosizes_prompt() -> 
             assert page.locator("#taskWorkspaceRun").inner_text() == "Run #1 · Item 1/1"
             assert page.locator("#taskWorkspaceTargetBranch").inner_text() == "future-ui-implementation"
             assert page.locator("#taskWorkspaceBranch").inner_text() == workspace_meta["task_branch"]
+            assert page.locator("#taskWorkspacePath").is_hidden()
+            page.locator(".task-workspace-source-details summary").click()
             assert page.locator("#taskWorkspacePath").inner_text() == workspace_meta["worktree_path"]
-            assert page.locator("#taskWorkspaceMergeStatus").inner_text() == "conflict"
+            assert page.locator("#taskWorkspaceMergeStatus").get_attribute("data-merge-status") == "conflict"
             assert page.locator("#taskWorkspaceMergeFailures").inner_text() == "1"
             assert page.locator("#taskWorkspaceMerge").is_disabled()
             assert page.locator("#taskWorkspaceMergeChat").is_enabled()
@@ -1398,7 +1403,7 @@ def test_workspace_result_merge_chat_uses_new_session_and_autosizes_prompt() -> 
 
             page.click("#taskWorkspaceClose")
             page.locator(".tasks-board-card").filter(has_text="Fallback delivery").click()
-            page.wait_for_function("document.querySelector('#taskWorkspaceMergeStatus')?.textContent === 'worktree_ready'")
+            page.wait_for_function("document.querySelector('#taskWorkspaceMergeStatus')?.dataset.mergeStatus === 'worktree_ready'")
             assert page.locator("#taskWorkspaceRun").inner_text() == "Run #1 · Item 1/1"
             assert page.locator("#taskWorkspaceTargetBranch").inner_text() == "future-ui-implementation"
             assert page.locator("#taskWorkspaceMergeFailures").inner_text() == "1"
@@ -1433,7 +1438,7 @@ def test_workspace_result_merge_chat_uses_new_session_and_autosizes_prompt() -> 
             page.click("#taskWorkspaceClose")
 
             page.locator(".tasks-board-card").filter(has_text="Conflict delivery").click()
-            page.wait_for_function("document.querySelector('#taskWorkspaceMergeStatus')?.textContent === 'conflict'")
+            page.wait_for_function("document.querySelector('#taskWorkspaceMergeStatus')?.dataset.mergeStatus === 'conflict'")
             page.click("#taskWorkspaceMergeChat")
             page.wait_for_function("!document.querySelector('#projectChatView')?.hidden")
             page.wait_for_function("document.querySelector('#taskWorkspaceOverlay')?.hidden === true")
@@ -1915,13 +1920,17 @@ def test_reload_core_task_and_project_entrypoints_have_zero_page_errors() -> Non
             page.click("#chatNav")
             page.wait_for_function("!document.querySelector('#tasksBoardView')?.hidden")
             page.click("#tasksNewButton")
+            page.fill("#taskCreateRequest", "New task")
             page.locator("#taskCreateMenu [data-task-create-kind='task']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK EDITOR'")
             page.click("#taskWorkspaceClose")
             page.wait_for_function("document.querySelector('#taskWorkspaceOverlay')?.hidden === true")
 
             page.click("#tasksNewButton")
+            page.fill("#taskCreateRequest", "New Task List")
             page.locator("#taskCreateMenu [data-task-create-kind='list']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK LIST'")
             page.click("#taskWorkspaceClose")
             page.wait_for_function("document.querySelector('#taskWorkspaceOverlay')?.hidden === true")
@@ -1939,7 +1948,9 @@ def test_reload_core_task_and_project_entrypoints_have_zero_page_errors() -> Non
             page.locator("#projectList .project-root").filter(has_text="Fixture Project").click()
             page.wait_for_function("!document.querySelector('#projectChatView')?.hidden")
             page.click("#projectChatNewTaskButton")
+            page.fill("#taskCreateRequest", "New task")
             page.locator("#taskCreateMenu [data-task-create-kind='task']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK EDITOR'")
             page.click("#taskWorkspaceClose")
             page.wait_for_function("document.querySelector('#taskWorkspaceOverlay')?.hidden === true")
@@ -2016,6 +2027,88 @@ def test_project_chat_delete_cleans_transient_state_and_is_project_scoped() -> N
                 page.click("#newProjectChatButton")
             page.wait_for_function("document.querySelectorAll('#projectChatSessionSelect option').length === 3")
 
+            chats = state.chat_service.sessions(root)["sessions"]
+            first_chat = chats[0]["session_id"]
+            compose_chat = chats[-1]["session_id"]
+            first_message = "Previous user message\nwith a second line"
+            state.chat_service.append_message(root, first_chat, "user", first_message)
+            state.chat_service.append_message(root, first_chat, "assistant", "Do not recall an assistant response.")
+            composer = page.locator("#projectChatInput")
+            page.select_option("#projectChatSessionSelect", first_chat)
+            page.get_by_text("Do not recall an assistant response.", exact=True).wait_for()
+            assert composer.input_value() == ""
+            composer.press("ArrowUp")
+            assert composer.input_value() == first_message
+            assert composer.evaluate("field => field.selectionStart === field.value.length")
+            composer.fill(first_message + "\nEdited draft")
+            composer.press("ArrowUp")
+            assert composer.input_value() == first_message + "\nEdited draft"
+
+            page.select_option("#projectChatSessionSelect", compose_chat)
+            page.wait_for_function("document.querySelector('#projectChatInput').value === ''")
+            composer.fill("Draft belonging to the other Chat")
+            page.locator("#projectList .project-root").filter(has_text="Second Project").click()
+            page.wait_for_function("document.querySelector('#projectChatName').textContent === 'Second Project'")
+            assert composer.input_value() == ""
+            page.locator("#projectList .project-root").filter(has_text="Fixture Project").click()
+            page.wait_for_function("document.querySelector('#projectChatInput').value === 'Draft belonging to the other Chat'")
+            _load_main_ui_document(page, html)
+            page.evaluate(
+                """window.fetch = async (url, options = {}) => {
+                    const response = await window.__apiBridge((options.method || 'GET').toUpperCase(), String(url), options.body || '{}');
+                    return {ok: response.status >= 200 && response.status < 300, status: response.status, json: async () => response.data};
+                };"""
+            )
+            _install_main_ui_styles(page, static_root)
+            _install_main_ui_scripts(page, static_root)
+            _boot_main_ui(page)
+            page.wait_for_function("document.querySelector('#projectChatInput').value === 'Draft belonging to the other Chat'")
+            page.select_option("#projectChatSessionSelect", first_chat)
+            page.wait_for_function("(draft) => document.querySelector('#projectChatInput').value === draft", arg=first_message + "\nEdited draft")
+            composer.fill("")
+            composer.press("ArrowUp")
+            assert composer.input_value() == first_message
+            composer.evaluate("field => field.setSelectionRange(2, 8, 'backward')")
+            page.click("#projectChatExpandInput")
+            editor = page.get_by_role("dialog", name="Edit message")
+            assert editor.is_visible()
+            assert editor.locator("#projectChatInput").evaluate(
+                "field => field.selectionStart === 2 && field.selectionEnd === 8 && field.selectionDirection === 'backward'"
+            )
+            composer.press("Control+End")
+            composer.press("Enter")
+            composer.press_sequentially("Continued in expanded editor")
+            full_draft = first_message + "\nContinued in expanded editor"
+            assert composer.input_value() == full_draft
+            assert page.locator("#projectChatMessages").get_by_text(first_message, exact=False).count() == 1
+            composer.evaluate("field => field.setSelectionRange(4, 11, 'forward')")
+            page.click("#projectChatCollapseInput")
+            assert editor.is_hidden()
+            assert composer.input_value() == full_draft
+            assert composer.evaluate(
+                "field => document.activeElement === field && field.selectionStart === 4 && field.selectionEnd === 11"
+            )
+            page.click("#projectChatExpandInput")
+            composer.press("Escape")
+            assert editor.is_hidden()
+            assert composer.input_value() == full_draft
+            assert composer.evaluate("field => field.selectionStart === 4 && field.selectionEnd === 11")
+            page.click("#projectChatExpandInput")
+            composer.press("Control+Enter")
+            assert editor.is_hidden()
+            page.get_by_text("Browser Chat reply", exact=False).last.wait_for()
+            assert state.chat_service.messages(root, first_chat)["messages"][-2]["content"] == full_draft
+
+            composer.fill("Send via expanded editor button")
+            page.click("#projectChatExpandInput")
+            page.click("#projectChatExpandedSend")
+            page.wait_for_function("document.querySelector('#projectChatMessages').textContent.includes('Send via expanded editor button')")
+            assert editor.is_hidden()
+            page.select_option("#projectChatSessionSelect", compose_chat)
+            page.wait_for_function("document.querySelector('#projectChatInput').value === 'Draft belonging to the other Chat'")
+            page.select_option("#projectChatSessionSelect", first_chat)
+            page.wait_for_function("document.querySelector('#projectChatInput').value === ''")
+
             # A failed header selection must restore the canonical active Chat
             # instead of leaving the native select on a stale optimistic value.
             sessions_before_failed_select = state.chat_service.sessions(root)
@@ -2043,6 +2136,7 @@ def test_project_chat_delete_cleans_transient_state_and_is_project_scoped() -> N
                 "(value) => document.querySelector('#projectChatSessionSelect')?.value === value",
                 arg=middle_id,
             )
+            page.click("#projectChatSessionActionsToggle")
             page.click("#deleteProjectChatButton")
             page.locator("[data-dialog-ok]").click()
             page.wait_for_function("document.querySelectorAll('#projectChatSessionSelect option').length === 2")
@@ -2055,6 +2149,7 @@ def test_project_chat_delete_cleans_transient_state_and_is_project_scoped() -> N
             # active turn is stopped or completes.
             active_id = state.chat_service.sessions(root)["active_session_id"]
             state._browser_chat_busy = {active_id: True}
+            page.click("#projectChatSessionActionsToggle")
             page.click("#deleteProjectChatButton")
             page.locator("[data-dialog-ok]").click()
             page.wait_for_function(
@@ -2075,6 +2170,7 @@ def test_project_chat_delete_cleans_transient_state_and_is_project_scoped() -> N
             draft_id = draft_card.get_attribute("data-draft-id")
             draft_session = draft_card.get_attribute("data-session-id")
             assert draft_session == active_id
+            page.click("#projectChatSessionActionsToggle")
             page.click("#deleteProjectChatButton")
             page.locator("[data-dialog-ok]").click()
             page.wait_for_function("document.querySelectorAll('#projectChatSessionSelect option').length === 1")
@@ -2084,6 +2180,7 @@ def test_project_chat_delete_cleans_transient_state_and_is_project_scoped() -> N
 
             # Deleting the final Chat immediately creates a fresh empty Chat.
             last_before = state.chat_service.sessions(root)["active_session_id"]
+            page.click("#projectChatSessionActionsToggle")
             page.click("#deleteProjectChatButton")
             page.locator("[data-dialog-ok]").click()
             page.wait_for_function("document.querySelectorAll('#projectChatSessionSelect option').length === 1")
@@ -2107,6 +2204,157 @@ def test_project_chat_delete_cleans_transient_state_and_is_project_scoped() -> N
     _browser_unavailable(),
     reason="Playwright/Chromium unavailable outside browser CI",
 )
+@pytest.mark.parametrize("uses_git", [True, False], ids=["git", "plain-folder"])
+def test_guided_task_creation_runs_and_shows_result_in_narrow_window(tmp_path: Path, uses_git: bool) -> None:
+    from ui.tests.test_task_run_service import _repo, _service
+
+    root = _repo(tmp_path) if uses_git else tmp_path / "project"
+    state = _write_fixture_repo(root)
+    workflow = root / "runner" / "assets" / "workflows" / "workflow.yaml"
+    workflow.write_text("stages: {}\nflow: []\n", encoding="utf-8")
+    workflow_with_validator = workflow.with_name("needs-validator.yaml")
+    workflow_with_validator.write_text(
+        "stages:\n  verify:\n    type: command\n    command: '{python} {validator}'\nflow: [verify]\n",
+        encoding="utf-8",
+    )
+    state.project_preferences.update(root, {"workflow": str(workflow), "agent": "qwen"})
+    runtime = {"running": True, "launching": False, "completed": False, "resumable": False}
+    launches = []
+    state.task_runs = _service(state.tasks, root, runtime=runtime, launches=launches, stops=[], resumes=[])
+    if not uses_git:
+        state.task_runs._read_runtime = lambda _project, **options: dict(runtime) if options else {}
+    workspace = "worktree" if uses_git else "main"
+
+    static_root = Path(__file__).resolve().parents[1] / "static"
+    html = (static_root / "index.html").read_text(encoding="utf-8")
+    html = html.replace("<head>", '<head><base href="http://local.test/">', 1)
+    html = re.sub(r"<script[^>]*>.*?</script>", "", html, flags=re.S)
+    html = re.sub(r'<link[^>]+rel="stylesheet"[^>]*>', "", html)
+
+    with sync_playwright() as playwright:
+        browser = _launch_browser(playwright)
+        page = browser.new_page(viewport={"width": 430, "height": 700})
+        page.set_default_timeout(BROWSER_DEFAULT_TIMEOUT_MS)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.expose_function("__apiBridge", _bridge_for(state))
+        _load_main_ui_document(page, html)
+        page.evaluate("""window.fetch = async (url, options = {}) => {
+            const response = await window.__apiBridge((options.method || 'GET').toUpperCase(),
+                String(url), options.body || '{}');
+            return {ok: response.status >= 200 && response.status < 300, status: response.status, json: async () => response.data};
+        };""")
+        _install_main_ui_styles(page, static_root)
+        _install_main_ui_scripts(page, static_root)
+        _boot_main_ui(page)
+        page.click("#chatNav")
+        page.click("#tasksNewButton")
+        request = page.locator("#taskCreateRequest")
+        request.wait_for()
+        assert request.evaluate("(node) => node === document.activeElement")
+        submit = page.locator("#taskCreateSubmit")
+        assert submit.is_disabled()
+        assert page.locator("[data-task-create-kind='task']").get_attribute("aria-pressed") == "true"
+        page.wait_for_function("document.querySelector('#taskCreateAgentSummary').textContent.includes('qwen')")
+        assert "workflow" in page.locator("#taskCreateWorkflowSummary").inner_text().lower()
+        assert page.locator("#taskCreateWorkspaceSummary").inner_text() == ("Auto → Main" if uses_git else "Auto → Project folder")
+        assert page.locator(".task-create-settings").get_attribute("open") is None
+
+        goal = "Check generated result\nKeep the source branch unchanged."
+        request.fill(goal)
+        page.set_viewport_size({"width": 390, "height": 700})
+        page.locator(".task-create-settings summary").click()
+        page.select_option("#taskCreateAgent", "opencode")
+        page.select_option("#taskCreateWorkspace", workspace)
+        assert page.locator("#taskCreateMenu").evaluate("""node => {
+            const rect = node.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
+                && node.scrollWidth <= node.clientWidth;
+        }""")
+        submit.click()
+        page.wait_for_selector("#taskWorkspaceStartTask")
+        assert page.locator("#taskCreateMenu").is_hidden()
+        assert page.locator("#taskWorkspacePrompt").count() == 0
+        page.click("#taskWorkspaceStartTask")
+        page.wait_for_selector("#taskWorkspaceRuntimePanel")
+        assert len(launches) == 1
+        task_id = state.tasks.list(root)["tasks"][0]["task_id"]
+        worktree, sent_goal, options = launches[0]
+        assert sent_goal == goal
+        assert options["backend"] == "opencode"
+        assert options["model"] == ""
+        assert options["workflow"] == str(workflow)
+        assert (worktree / "result.txt").read_text(encoding="utf-8") == "done\n"
+        assert (root / "result.txt").exists() is (not uses_git)
+        if not uses_git:
+            assert worktree == root
+            assert not (root / ".git").exists()
+
+        runtime.update(running=False, completed=True)
+        state.task_runs.reconcile(root, task_id)
+        page.wait_for_selector("#taskWorkspaceRuntimePanel .task-runtime-badge[data-runtime-state=completed]")
+        page.get_by_role("button", name="View result", exact=True).click()
+        if uses_git:
+            assert page.locator("#taskWorkspaceMergeStatus").get_attribute("data-merge-status") == "worktree_ready"
+            assert page.locator("#taskWorkspaceBranch").inner_text()
+        else:
+            assert "Result saved in the project folder" in page.locator("#taskWorkspaceMergeDetails").inner_text()
+            assert page.locator("#taskWorkspaceMerge").count() == 0
+
+        page.click("#taskWorkspaceClose")
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.locator("#projectList .project-root").first.click()
+        chat_input = page.locator("#projectChatInput")
+        chat_goal = "Start the task list from this draft"
+        chat_input.fill(chat_goal)
+        page.click("#projectChatNewTaskButton")
+        assert request.input_value() == chat_goal
+        page.locator(".task-create-settings summary").click()
+        page.select_option("#taskCreateWorkspace", workspace)
+        page.locator("[data-task-create-kind='list']").click()
+        assert submit.is_disabled()
+        page.locator(".task-create-list-items textarea").fill("Run the second item")
+        submit.click()
+        page.wait_for_selector("#taskWorkspaceStartTask")
+        assert page.locator("#taskCreateMenu").is_hidden()
+        assert page.locator("#taskWorkspacePrompt").count() == 0
+
+        runtime.update(running=True, completed=False)
+        page.click("#taskWorkspaceStartTask")
+        page.wait_for_selector("#taskWorkspaceRuntimePanel .task-runtime-badge[data-runtime-state=running]")
+        task_list = next(task for task in state.tasks.list(root)["tasks"] if len(task["items"]) == 2)
+        assert launches[1][1] == chat_goal
+        assert launches[1][2]["backend"] == "qwen"
+        assert launches[1][2]["model"] == "model-a"
+        runtime.update(running=False, completed=True)
+        state.task_runs.reconcile(root, task_list["task_id"])
+        closed = state.task_runs.reconcile(root, task_list["task_id"])
+        assert closed["completed_item_count"] == 2
+        assert launches[2][1] == "Run the second item"
+        page.wait_for_selector("#taskWorkspaceRuntimePanel .task-runtime-badge[data-runtime-state=completed]")
+        page.get_by_role("button", name="View result", exact=True).click()
+        if uses_git:
+            assert page.locator("#taskWorkspaceMergeStatus").get_attribute("data-merge-status") == "worktree_ready"
+        else:
+            assert "Result saved in the project folder" in page.locator("#taskWorkspaceMergeDetails").inner_text()
+        page.click("#taskWorkspaceClose")
+        assert chat_input.input_value() == chat_goal
+
+        page.click("#projectChatNewTaskButton")
+        page.locator(".task-create-settings summary").click()
+        page.select_option("#taskCreateWorkflow", str(workflow_with_validator))
+        submit.click()
+        error = page.locator(".task-create-error")
+        error.wait_for()
+        assert "File Validator" in error.inner_text()
+        assert request.input_value() == chat_goal
+        page.locator("#taskCreateAdvanced").click()
+        assert page.locator("#taskWorkspacePrompt").input_value() == chat_goal
+        assert len(state.tasks.list(root)["tasks"]) == 2
+        assert not errors
+        browser.close()
+
+
 def test_shared_new_task_menu_creates_task_and_task_list() -> None:
     static_root = Path(__file__).resolve().parents[1] / "static"
     with tempfile.TemporaryDirectory() as td:
@@ -2169,9 +2417,11 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
 
             page.click("#chatNav")
             page.click("#tasksNewButton")
-            page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
+            page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
             assert page.locator("#taskCreateMenu [data-task-create-kind]").count() == 2
+            page.fill("#taskCreateRequest", "New task")
             page.locator("#taskCreateMenu [data-task-create-kind='task']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK EDITOR'")
             page.wait_for_function("document.activeElement?.id === 'taskWorkspaceItemTitle'")
             assert page.locator("#taskWorkspaceSave").inner_text() == "Create Task"
@@ -2329,8 +2579,10 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
             page.locator("#projectList .project-root").first.click()
             page.wait_for_function("!document.querySelector('#projectChatView')?.hidden")
             page.click("#projectChatNewTaskButton")
-            page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
+            page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
+            page.fill("#taskCreateRequest", "New Task List")
             page.locator("#taskCreateMenu [data-task-create-kind='list']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK LIST'")
             assert page.locator("#taskWorkspaceHeaderBack").is_hidden()
             assert page.locator("#taskWorkspaceHeaderActions").is_visible()
@@ -2347,6 +2599,7 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
             assert abs(cancel_header_box["height"] - 30) <= 1
             assert page.locator("#taskWorkspaceSave").is_hidden()
             assert page.locator(".task-workspace-list-row").count() == 0
+            assert "New Task List" in page.locator(".task-workspace-list-request").inner_text()
             assert page.locator("#taskWorkspaceAddTask").inner_text() == "No tasks yet\n+ Add first task"
             empty_cta_geometry = page.locator("#taskWorkspaceAddTask").evaluate(
                 """node => {
@@ -2397,8 +2650,10 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
             page.wait_for_function("document.querySelector('#taskWorkspaceOverlay')?.hidden === true")
 
             page.click("#projectChatNewTaskButton")
-            page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
+            page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
+            page.fill("#taskCreateRequest", "New Task List")
             page.locator("#taskCreateMenu [data-task-create-kind='list']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK LIST'")
             page.wait_for_function("document.activeElement?.id === 'taskWorkspaceDraftTitle'")
             assert page.evaluate("""() => {
@@ -2493,9 +2748,9 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
                 "numberHeight": "28px",
                 "numberLineHeight": "8px",
                 "titleDisplay": "block",
-                "titleSize": "10px",
+                "titleSize": "13px",
                 "metaDisplay": "block",
-                "metaSize": "8px",
+                "metaSize": "12px",
             }
 
             # Prototype ownership: a normal click on a New Task List Draft row
@@ -2563,6 +2818,8 @@ def test_shared_new_task_menu_creates_task_and_task_list() -> None:
             page.wait_for_function("document.querySelector('#taskWorkspaceValidator')?.getAttribute('aria-invalid') === 'true'")
             assert page.locator("[data-task-editor-tab='validator']").get_attribute("aria-selected") == "true"
             assert page.locator(".task-workspace-field-error").get_by_text("File Validator is required", exact=False).is_visible()
+            page.click("#taskWorkspaceInvalidField")
+            assert page.locator("#taskWorkspaceValidator").evaluate("field => document.activeElement === field")
             page.locator("[data-task-editor-tab='prompt']").click()
             page.wait_for_function("document.querySelector('#taskWorkspacePrompt') !== null")
             assert page.locator("#taskWorkspacePrompt").input_value() == "First list prompt"
@@ -3144,9 +3401,33 @@ def test_task_info_tabs_render_canonical_runtime_output_and_history() -> None:
             page.click("#chatNav")
             page.wait_for_function("!document.querySelector('#tasksBoardView')?.hidden")
             page.wait_for_function("document.querySelectorAll('#tasksBoardOngoing .tasks-board-card').length === 1")
-            page.locator("#tasksBoardOngoing .tasks-board-card").click()
+            card = page.locator("#tasksBoardOngoing .tasks-board-card")
+            assert card.locator(".tasks-board-card-top .tasks-board-runtime").is_visible()
+            assert card.locator(".tasks-board-card-title").evaluate("(title) => getComputedStyle(title).fontSize") == "14px"
+            assert card.locator(".tasks-board-runtime").evaluate("(badge) => getComputedStyle(badge).fontSize") == "12px"
+            page.set_viewport_size({"width": 1180, "height": 800})
+            column_count = "(board) => getComputedStyle(board).gridTemplateColumns.split(' ').length"
+            assert page.locator(".tasks-board-columns").evaluate(column_count) == 4
+            page.set_viewport_size({"width": 430, "height": 780})
+            assert page.locator(".tasks-board-columns").evaluate(column_count) == 4
+            assert page.locator(".tasks-board-content").evaluate("""(board) => {
+                const columns = [...board.querySelectorAll('.tasks-board-column')];
+                const heights = columns.map((column) => column.getBoundingClientRect().top);
+                board.scrollLeft = board.scrollWidth;
+                return heights.every((top) => top === heights[0])
+                    && board.scrollLeft > 0
+                    && columns.at(-1).querySelector('strong').textContent === 'Done';
+            }""")
+            page.set_viewport_size({"width": 1440, "height": 900})
+            card.click()
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK INFO'")
 
+            overview = page.locator(".task-workspace-runtime-summary")
+            assert "review" in overview.inner_text()
+            assert "2 / 2" in overview.inner_text()
+            assert page.locator(".task-workspace-status .task-workspace-status-pill").is_visible()
+            assert overview.locator("dd").first.evaluate("(value) => getComputedStyle(value).fontSize") == "16px"
+            assert "Task ID" in page.locator(".task-workspace-meta-grid").inner_text()
             page.get_by_role("button", name="Runtime", exact=True).click()
             page.wait_for_selector("#taskWorkspaceRuntimePanel")
             runtime_text = page.locator("#taskWorkspaceRuntimePanel").inner_text()
@@ -3172,6 +3453,18 @@ def test_task_info_tabs_render_canonical_runtime_output_and_history() -> None:
             assert "CURRENT" in rows.nth(0).inner_text()
             assert "Run #1" in rows.nth(1).inner_text()
             assert "worktree ready" in rows.nth(1).inner_text().lower()
+
+            page.click("#taskWorkspaceClose")
+            projected["runner_runtime"]["last_transition"] = {"stage": "execute", "status": "fail", "kind": "validation"}
+            page.click("#chatNav")
+            card.locator('[data-runtime-state="validation_failed"]').wait_for()
+            card.click()
+            runtime_panel = page.locator("#taskWorkspaceRuntimePanel")
+            assert runtime_panel.locator(".task-runtime-badge").get_attribute("data-runtime-state") == "validation_failed"
+            page.route("**/workflow-studio-app/index.html?*", lambda route: route.fulfill(body="Workflow link"))
+            runtime_panel.get_by_role("button", name="Go to failed Stage").click()
+            page.wait_for_url("**/workflow-studio-app/index.html?*stage=execute")
+            assert parse_qs(urlparse(page.url).query)["stage"] == ["execute"]
             browser.close()
 
 
@@ -3533,6 +3826,34 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             assert page.locator("#projectSwitcherPath").inner_text() == str(root)
             assert 0 <= sidebar_project_geometry["settingsGap"] <= 12
             assert page.locator(".sidebar-foot").count() == 0
+            page.click("#toggleProjectsSidebar")
+            assert page.locator("#toggleProjectsSidebar").get_attribute("aria-expanded") == "false"
+            assert page.locator("#projectList").is_hidden()
+            assert page.locator("#chatNav").is_visible()
+            collapsed_icon_alignment = """() => {
+                const center = (node) => {
+                    const bounds = node.getBoundingClientRect();
+                    return bounds.left + bounds.width / 2;
+                };
+                const controls = ["#openProject", "#chatNav", "#workflowNav", "#promptNav", "#themeButton"];
+                const axis = center(document.querySelector("aside.projects"));
+                const workspace = document.querySelector(".workspace").getBoundingClientRect();
+                const viewportRight = document.body.getBoundingClientRect().left + document.body.clientWidth;
+                return Math.abs(center(document.querySelector("#toggleProjectsSidebar")) - axis) <= 2
+                    && Math.abs(workspace.right - viewportRight) <= 2 && controls.every((selector) => {
+                    const button = document.querySelector(selector);
+                    const icon = button.querySelector(".button-icon, .nav-icon");
+                    return Math.abs(center(button) - axis) <= 2 && Math.abs(center(icon) - axis) <= 2;
+                });
+            }"""
+            page.wait_for_function(collapsed_icon_alignment)
+            wide_viewport = page.viewport_size
+            page.set_viewport_size({"width": 430, "height": 780})
+            assert page.locator("#toggleProjectsSidebar").is_visible()
+            page.wait_for_function(collapsed_icon_alignment)
+            page.click("#toggleProjectsSidebar")
+            assert page.locator("#projectList").is_visible()
+            page.set_viewport_size(wide_viewport)
             assert page.locator("#themeButton .global-settings-copy small").inner_text() == "Global runner preferences"
             settings_visual = page.evaluate(
                 """() => {
@@ -3570,6 +3891,8 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             assert page.locator(".composer-left > #projectChatSettingsButton").count() == 1
             assert page.locator(".project-chat-sessions").count() == 0
             assert page.locator("#projectChatSessionSelect").is_visible()
+            assert page.locator("#renameProjectChatButton").is_hidden()
+            page.click("#projectChatSessionActionsToggle")
             assert page.locator("#renameProjectChatButton").is_visible()
             assert page.locator("#deleteProjectChatButton").is_visible()
             chat_geometry = page.evaluate(
@@ -3587,7 +3910,7 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.wait_for_function("!document.querySelector('#projectChatSettingsPopover')?.hidden")
             assert page.locator("#projectChatSettingsPopover").is_visible()
             assert page.locator("#projectChatSuggest").is_hidden()
-            assert page.locator("#projectChatModeSelect").count() == 0
+            assert page.locator("#projectChatModeSelect").is_visible()
             assert page.locator("#projectChatAskCapability").count() == 0
             page.select_option("#projectChatAgentSelect", "opencode")
             page.wait_for_function("document.querySelector('#projectChatAgentSelect')?.value === 'opencode'")
@@ -3728,7 +4051,7 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             assert page.locator(".task-workspace-tabs .task-workspace-tab").all_inner_texts() == [
                 "Overview", "Runtime", "Output", "History",
             ]
-            assert page.locator(".task-workspace-status-pill").inner_text() == "NEW"
+            assert page.locator(".task-workspace-status-pill").get_attribute("data-runtime-state") == "todo"
             assert page.locator(".task-workspace-info-row").count() == 2
             page.click("#taskWorkspaceOpenList")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK LIST'")
@@ -3847,9 +4170,10 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             # layer and dismisses the + New create menu first.
             board_card = page.locator("#tasksBoardNew .tasks-board-card").first
             page.click("#tasksNewButton")
-            page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
-            board_card.click(button="right")
+            page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
+            page.keyboard.press("Escape")
             assert page.locator("#taskCreateMenu").is_hidden()
+            board_card.click(button="right")
             board_menu = page.locator("#tasksBoardContextMenu")
             assert board_menu.is_visible()
             assert board_menu.locator("[data-tasks-context-action]").count() == 4
@@ -4107,6 +4431,10 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('.project-chat-ask') !== null")
             assert page.locator(".project-chat-ask-head").get_by_text("1 / 3").is_visible()
+            assert page.locator("#projectChatStatusBadge").get_attribute("data-runtime-tone") == "warning"
+            page.click("#projectChatJumpToAsk")
+            assert page.locator(".project-chat-ask-prompt").evaluate("prompt => document.activeElement === prompt")
+
 
             # Ask and Queue are Chat-session scoped while Agent/Model/Mode remain Project scoped.
             for queued_text in ("queued while ask 1", "queued while ask 2", "queued while ask 3"):
@@ -4118,6 +4446,9 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
                 for node in page.locator("#projectChatQueueList .project-chat-queue-copy").all()
             ] == ["queued while ask 1", "queued while ask 2", "queued while ask 3"]
             assert page.locator("#projectChatQueueCount").inner_text() == "3"
+            assert page.locator("#projectChatQueue").is_hidden()
+            page.click("#projectChatQueueToggle")
+            assert page.locator("#projectChatQueueToggle").get_attribute("aria-expanded") == "true"
 
             queue_rows = page.locator("#projectChatQueueList .project-chat-queue-item")
             queue_rows.nth(1).get_by_role("button", name="Edit", exact=True).click()
@@ -4160,11 +4491,31 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.locator(".project-chat-ask-option").filter(has_text="Safe").first.click()
             page.get_by_role("button", name="Other / custom answer").click()
             assert page.locator(".project-chat-ask-input[aria-label='Custom answer']").input_value() == ""
-            page.fill(".project-chat-ask-input[aria-label='Custom answer']", "Custom browser approach")
+            answer_input = page.locator(".project-chat-ask-input[aria-label='Custom answer']")
+            answer_input.fill("Custom browser approach")
+            page.evaluate("""() => {
+                const fetch = window.fetch;
+                window.__askPolls = 0;
+                window.fetch = async (url, options) => {
+                    if (String(url).startsWith('/api/chat/events?') && !window.__eventsFailure) {
+                        window.__eventsFailure = true;
+                        throw Error('Transient event fetch failure');
+                    }
+                    const response = await fetch(url, options);
+                    if (String(url).startsWith('/api/chat/ask?')) window.__askPolls++;
+                    return response;
+                };
+            }""")
+            page.wait_for_function("window.__askPolls >= 2 && window.__eventsFailure")
+            assert answer_input.evaluate("(input) => input === document.activeElement")
+            assert answer_input.input_value() == "Custom browser approach"
             page.get_by_role("button", name="Other / custom answer").click()
             assert page.locator(".project-chat-ask-input[aria-label='Custom answer']").input_value() == "Custom browser approach"
             page.get_by_role("button", name="Next", exact=True).click()
             page.wait_for_function("document.querySelector('.project-chat-ask-head')?.textContent.includes('2 / 3')")
+            page.get_by_role("button", name="Previous question", exact=True).click()
+            assert page.locator(".project-chat-ask-input[aria-label='Custom answer']").input_value() == "Custom browser approach"
+            page.get_by_role("button", name="Next", exact=True).click()
             page.locator(".project-chat-ask-option").filter(has_text="Queue").first.click()
             page.locator(".project-chat-ask-option").filter(has_text="Ask").first.click()
             page.get_by_role("button", name="Other / custom answer").click()
@@ -4209,6 +4560,8 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.fill("#projectChatInput", "queue browser message")
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 1")
+            assert page.locator("#projectChatQueue").is_hidden()
+            page.click("#projectChatQueueToggle")
             assert page.locator("#projectChatQueue").is_visible()
             assert page.locator("#projectChatTurnStatus").is_visible()
             assert page.locator("#projectChatStopButton").is_visible()
@@ -4230,12 +4583,14 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
 
             page.click("#newProjectChatButton")
             page.wait_for_function("document.querySelectorAll('#projectChatSessionSelect option').length === 3")
+            page.click("#projectChatSessionActionsToggle")
             page.click("#renameProjectChatButton")
             page.locator(".ui-dialog-input").fill("Implementation Chat")
             page.locator("[data-dialog-ok]").click()
             page.wait_for_function(
                 "Array.from(document.querySelectorAll('#projectChatSessionSelect option')).some((n) => n.textContent === 'Implementation Chat')"
             )
+            page.click("#projectChatSessionActionsToggle")
             page.click("#deleteProjectChatButton")
             page.locator("[data-dialog-ok]").click()
             page.wait_for_function("document.querySelectorAll('#projectChatSessionSelect option').length === 2")
@@ -4362,6 +4717,14 @@ def test_project_chat_goal_uses_one_backend_create_run_action() -> None:
             page.locator("#projectList .project-root").first.click()
             page.wait_for_function("!document.querySelector('#projectChatView')?.hidden")
 
+            page.click("#projectChatStartAsk")
+            assert page.locator("#projectChatInput").evaluate("(input) => input === document.activeElement")
+            page.click("#projectChatStartSkills")
+            assert page.locator("#projectChatInput").input_value() == "/"
+            page.locator("#projectChatSuggest").wait_for(state="visible")
+            page.click("#projectChatStartGoal")
+            assert page.locator("#projectChatInput").input_value() == "@goal "
+
             page.fill("#projectChatInput", "/qrev")
             page.locator("#projectChatSuggestList button").filter(has_text="/qreview").click()
             assert page.locator("#projectChatInput").input_value() == "/qreview "
@@ -4400,7 +4763,7 @@ def test_project_chat_goal_uses_one_backend_create_run_action() -> None:
             assert tasks[0]["items"][0]["prompt"] == "browser quick run"
             assert page.locator("#projectChatInput").input_value() == ""
             assert page.locator(".project-chat-task-draft").count() == 0
-            assert page.locator(".task-workspace-status-pill").inner_text() == "ONGOING"
+            assert page.locator(".task-workspace-status-pill").get_attribute("data-runtime-state") == "doing"
             browser.close()
 
 
@@ -4455,7 +4818,7 @@ def test_first_paint_restores_cached_theme_before_app_mount() -> None:
     _browser_unavailable(),
     reason="Playwright/Chromium unavailable outside browser CI",
 )
-def test_global_settings_and_project_chat_composer_browser_contract() -> None:
+def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch) -> None:
     static_root = Path(__file__).resolve().parents[1] / "static"
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -4540,40 +4903,116 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
                     };
                 }"""
             )
-            assert abs(chat_geometry["sessionHeight"] - 34) <= 1
+            assert abs(chat_geometry["sessionHeight"] - 36) <= 1
             assert chat_geometry["sessionRadius"] == "8px"
-            assert chat_geometry["sessionFont"] == "10px"
+            assert chat_geometry["sessionFont"] == "13px"
             assert chat_geometry["composeBackgroundColor"] == "rgba(0, 0, 0, 0)"
             assert "linear-gradient" in chat_geometry["composeBackgroundImage"]
             assert chat_geometry["composerBackground"] != "rgba(0, 0, 0, 0)"
             assert abs(chat_geometry["inputHeight"] - 44) <= 1
-            assert abs(chat_geometry["modeControlHeight"] - 30) <= 1
+            assert abs(chat_geometry["modeControlHeight"] - 36) <= 1
             assert abs(chat_geometry["modeSelectHeight"] - 26) <= 1
 
             session = state.chat_service.sessions(root)["active_session_id"]
             state._browser_chat_busy = {session: True}
-            state._browser_chat_activity = {session: {"text": "Preview reply", "tool": "read"}}
+            state._browser_chat_activity = {session: {"text": "", "tool": "", "phase": "thinking"}}
             # Reopen Chat so the current queue snapshot is loaded as on a reconnect.
             _load_main_ui_document(page, html)
             install(page)
-            page.locator("#projectChatLiveReplyText").wait_for(state="visible")
+            page.wait_for_function("""() => document.querySelector('#projectChatTurnLabel').textContent.includes('analyzing')""")
+            assert page.locator("#projectChatLiveReply").is_hidden()
+            activity_panel = page.locator("#projectChatLiveActivity")
+            activity_panel.locator("summary").click()
+            assert activity_panel.evaluate("(panel) => panel.open")
+            details = {
+                "plan": [{"text": "Check the project overview", "status": "in_progress"}],
+                "tools": [{"name": "read_file", "status": "in_progress"}],
+            }
+            state._browser_chat_activity[session] = {"text": "**Preview reply**", "tool": "read", "details": details}
+            page.locator("#projectChatLiveReplyText strong").wait_for(state="visible")
             assert page.locator("#projectChatLiveReplyText").inner_text() == "Preview reply"
             assert "read" in page.locator("#projectChatTurnLabel").inner_text()
+            activity_panel.get_by_text("Check the project overview").wait_for(state="visible")
+            assert activity_panel.get_by_text("read_file", exact=True).is_visible()
+            details["tools"] = [{"name": "read_file", "status": "completed", "exit_code": 0}]
+            activity_panel.get_by_text("Exit code 0", exact=False).wait_for(state="visible")
+            activity_panel.locator("summary").click()
+            assert not activity_panel.evaluate("(panel) => panel.open")
+            state.chat_service.append_message(
+                root, session, "assistant",
+                "# Completed activity example\n\n"
+                "This is **formatted** and uses `read_file`.\n\n"
+                "- First\n\n- Second\n\n"
+                "```python\nprint('ok')\n```\n\n"
+                "[Example](https://example.com) [Unsafe](javascript:alert(1)) <img src=x>",
+                activity=details,
+            )
             state._browser_chat_busy[session] = False
             state._browser_chat_activity.clear()
             page.locator("#projectChatLiveReply").wait_for(state="hidden")
+            previous_activity = page.locator(".project-chat-message .project-chat-activity")
+            previous_activity.locator("summary").click()
+            assert previous_activity.get_by_text("Exit code 0", exact=False).is_visible()
+            assert previous_activity.locator("li[data-status='completed'] code").inner_text() == "read_file"
+            previous_activity.locator("summary").click()
+            answer_body = page.locator(".project-chat-answer .message-body").filter(has_text="Completed activity example")
+            assert answer_body.locator("h2").inner_text() == "Completed activity example"
+            assert answer_body.locator("strong").inner_text() == "formatted"
+            assert answer_body.locator("ul").count() == 1
+            assert answer_body.locator("ul li").count() == 2
+            assert answer_body.locator("pre code").inner_text() == "print('ok')"
+            assert answer_body.locator("a").count() == 1
+            assert answer_body.locator("img").count() == 0
+            assert "<img src=x>" in answer_body.inner_text()
+            assert answer_body.evaluate("(body) => getComputedStyle(body).fontSize") == "16px"
 
             # Build the dynamic Chat surfaces before cycling themes so every
             # palette exercises the real composer / TaskDraft / Ask / Queue.
             page.fill("#projectChatInput", "@task-single theme surface")
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('.project-chat-task-draft') !== null")
+            questions = demo_questions()
+            question = questions[0]
+            long_word = "customer_environment_reference_" * 7
+            question["header"] = "environment_reference_" * 3
+            question["prompt"] = f"選擇要使用的執行環境。\n詳情請參考 {long_word}"
+            question["options"][0]["label"] = long_word
+            question["options"][0]["description"] = f"保留預設參數並載入完整設定。設定識別碼\n{long_word}"
+            monkeypatch.setattr(__name__ + ".demo_questions", lambda: questions)
+            desktop_viewport = page.viewport_size
+            page.set_viewport_size({"width": 430, "height": 780})
             page.fill("#projectChatInput", "@ask-demo")
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('.project-chat-ask') !== null")
+            ask = page.locator(".project-chat-ask")
+            assert ask.get_by_text(long_word, exact=True).is_visible()
+            assert ask.evaluate("""card => {
+                const thread = card.closest('#projectChatMessages');
+                const bounds = card.getBoundingClientRect();
+                const threadBounds = thread.getBoundingClientRect();
+                const text = [...card.querySelectorAll('.project-chat-ask-prompt, .project-chat-ask-option strong, .project-chat-ask-option small')];
+                return bounds.left >= threadBounds.left && bounds.right <= threadBounds.right
+                    && [thread, card, ...text].every(node => node.scrollWidth <= node.clientWidth + 1)
+                    && getComputedStyle(card.querySelector('.project-chat-ask-body')).overflowY === 'visible';
+            }""")
+            option = ask.get_by_role("button", name=long_word, exact=False).first
+            option.click()
+            assert option.get_attribute("aria-pressed") == "true"
+            primary_answer_action = ask.locator(".project-chat-ask-primary")
+            primary_answer_action.scroll_into_view_if_needed()
+            assert primary_answer_action.evaluate("""button => {
+                const bounds = button.getBoundingClientRect();
+                const thread = button.closest('#projectChatMessages').getBoundingClientRect();
+                return bounds.top >= thread.top && bounds.bottom <= thread.bottom;
+            }""")
+            page.set_viewport_size(desktop_viewport)
+            assert page.locator("#projectChatTurnLabel").inner_text() in ("等待你回答", "Waiting for your answer")
+            assert page.locator("#projectChatTurnStatus").is_visible()
             page.fill("#projectChatInput", "theme queue item")
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 1")
+
+            page.click("#projectChatQueueToggle")
 
             def chat_surface_backgrounds():
                 return page.evaluate(
@@ -4581,7 +5020,7 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
                         const selectors = {
                             composer: '#projectChatComposePanel .composer-box',
                             ask: '.project-chat-ask',
-                            queue: '#projectChatQueue',
+                            queue: '#projectChatRunbar',
                             settings: '#projectChatSettingsPopover',
                             draft: '.project-chat-task-draft'
                         };
@@ -4679,12 +5118,16 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
             assert state.global_settings.get()["execution"]["allow_concurrent_main_tasks"] is True
 
             page.click("[data-settings-tab='interface']")
+            answer_colors = []
             for appearance in ("light", "dark"):
                 page.locator(f"[data-appearance-option='{appearance}']").click()
                 page.wait_for_function(
                     "(value) => document.documentElement.dataset.appearance === value",
                     arg=appearance,
                 )
+                answer_colors.append(answer_body.evaluate("(body) => getComputedStyle(body).color"))
+                assert answer_body.evaluate("""(body) =>
+                    getComputedStyle(body.closest('.project-chat-answer')).backgroundColor === 'rgba(0, 0, 0, 0)'""")
                 for palette in ("teal", "blue", "violet", "amber", "rose"):
                     page.locator(f"[data-theme-option='{palette}']").click()
                     page.wait_for_function(
@@ -4720,6 +5163,8 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
                     page.click("#themeButton")
                     assert page.locator("#themePanel").is_visible()
 
+            assert answer_colors[0] != answer_colors[1]
+
             # Static Composer copy and dynamic Queue / Ask / command suggestions
             # / Chat TaskDraft must all rerender from the same language owner.
             page.click("[data-settings-tab='language']")
@@ -4731,7 +5176,23 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
             assert page.locator("#projectChatInput").get_attribute("placeholder") == "輸入訊息給此專案…"
             assert page.locator(".project-chat-mode-quick > span").inner_text() == "模式"
             page.click("#projectChatSettingsButton")
-            assert page.locator("#projectChatSettingsPopover .project-chat-settings-body > label strong").all_inner_texts() == ["Workflow", "Agent", "Model", "推理程度"]
+            assert page.locator("#projectChatSettingsPopover .project-chat-settings-body > label strong").all_inner_texts() == ["Workflow", "Agent", "Model", "推理程度", "模式", "互動提問"]
+            assert page.locator("#projectChatAskEnabled").is_checked()
+            saved_ask_enabled = """async ([project, expected]) => {
+                const response = await fetch("/api/project/preferences?project=" + encodeURIComponent(project));
+                return (await response.json()).chat_ask_enabled === expected;
+            }"""
+            page.locator("#projectChatAskEnabled").uncheck()
+            page.wait_for_function(saved_ask_enabled, arg=[str(root), False])
+            page.click("#projectChatSettingsClose")
+            page.click("#projectChatSettingsButton")
+            assert not page.locator("#projectChatAskEnabled").is_checked()
+            page.locator("#projectChatAskEnabled").check()
+            page.wait_for_function(saved_ask_enabled, arg=[str(root), True])
+            settings_select = page.locator("#projectChatSettingsPopover select").first
+            assert settings_select.evaluate("(field) => getComputedStyle(field).fontSize") == "13px"
+            assert settings_select.bounding_box()["height"] >= 36
+            assert page.locator("#projectChatInput").evaluate("(field) => getComputedStyle(field).fontSize") == "14px"
             assert page.locator("#projectChatAskCapability").count() == 0
             page.click("#projectChatSettingsClose")
             assert page.locator("#projectChatNewTaskButton").inner_text() == "新增任務"
@@ -4753,7 +5214,7 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
             assert page.locator("#projectChatInput").get_attribute("placeholder") == "Message this Project…"
             assert page.locator(".project-chat-mode-quick > span").inner_text() == "MODE"
             page.click("#projectChatSettingsButton")
-            assert page.locator("#projectChatSettingsPopover .project-chat-settings-body > label strong").all_inner_texts() == ["Workflow", "Agent", "Model", "Reasoning"]
+            assert page.locator("#projectChatSettingsPopover .project-chat-settings-body > label strong").all_inner_texts() == ["Workflow", "Agent", "Model", "Reasoning", "Mode", "Interactive questions"]
             assert page.locator("#projectChatAskCapability").count() == 0
             page.click("#projectChatSettingsClose")
             assert page.locator("#projectChatNewTaskButton").inner_text() == "New Task"
@@ -4764,8 +5225,10 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
 
             # Task List Draft rerenders in place on the same language event.
             page.click("#projectChatNewTaskButton")
-            page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
+            page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
+            page.fill("#taskCreateRequest", "New Task List")
             page.locator("#taskCreateMenu [data-task-create-kind='list']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK LIST'")
             assert page.locator("#taskWorkspaceAddTask").inner_text() == "No tasks yet\n+ Add first task"
             assert page.locator("#taskWorkspaceHeaderCreateList").inner_text() == "Create Task List"
@@ -4842,8 +5305,20 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
             )
             assert message_visual["maxWidth"] == "82%"
             assert message_visual["radius"] == "14px"
-            assert message_visual["fontSize"] == "13px"
+            assert message_visual["fontSize"] == "14px"
             assert message_visual["metaCount"] == 1
+
+            original_viewport = page.viewport_size
+            page.set_viewport_size({"width": 430, "height": 780})
+            assert page.locator("#projectChatView > .header").evaluate("""(header) => {
+                const limits = header.getBoundingClientRect();
+                const controls = [...header.querySelectorAll('.project-chat-header-actions > button, .project-chat-session-select, #projectChatSessionActionsToggle')];
+                return controls.every((control) => {
+                    const box = control.getBoundingClientRect();
+                    return box.left >= limits.left && box.right <= limits.right && box.height >= 36;
+                });
+            }""")
+            page.set_viewport_size(original_viewport)
 
             # Qwen-style queued-next-turn UX reuses the canonical Chat Queue.
             input_box.fill("queue browser message")
@@ -4861,6 +5336,8 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
             )
 
             first_queue = page.locator("#projectChatQueueList .project-chat-queue-item").first
+            if page.locator("#projectChatQueue").is_hidden():
+                page.click("#projectChatQueueToggle")
             first_queue.get_by_role("button", name="Edit").click()
             queue_editor = first_queue.locator("textarea")
             queue_editor.fill("changed but cancelled")
@@ -4908,7 +5385,7 @@ def test_global_settings_and_project_chat_composer_browser_contract() -> None:
     _browser_unavailable(),
     reason="Playwright/Chromium unavailable outside browser CI",
 )
-def test_global_defaults_copy_once_new_chat_reload_and_project_rename_identity() -> None:
+def test_global_defaults_inheritance_new_chat_reload_and_project_rename_identity() -> None:
     static_root = Path(__file__).resolve().parents[1] / "static"
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -4990,6 +5467,13 @@ def test_global_defaults_copy_once_new_chat_reload_and_project_rename_identity()
                     && document.querySelector('#globalDefaultMode')?.value === 'read'
                     && document.querySelector('#globalDefaultReasoning')?.value === 'deep'"""
             )
+            page.wait_for_function(
+                """async (workflow) => {
+                    const response = await fetch('/api/settings');
+                    return (await response.json()).defaults.workflow === workflow;
+                }""",
+                arg=workflow,
+            )
             defaults = state.global_settings.get()["defaults"]
             assert defaults == {
                 "agent": "opencode",
@@ -4997,6 +5481,7 @@ def test_global_defaults_copy_once_new_chat_reload_and_project_rename_identity()
                 "mode": "read",
                 "reasoning": "deep",
                 "workflow": workflow,
+                "chat_ask_enabled": True,
             }
             # Existing Project remains independently owned.
             current_old = state.project_preferences.get(root)
@@ -5033,6 +5518,24 @@ def test_global_defaults_copy_once_new_chat_reload_and_project_rename_identity()
                 assert page.locator("#projectChatWorkflowSelect").input_value() == expected["workflow"]
 
             assert_chat_preferences(defaults)
+
+            page.click("#projectChatSettingsButton")
+            page.locator('[data-preference-source="mode"][data-source="global"]').wait_for()
+            page.select_option("#projectChatModeSelect", "auto")
+            page.locator('[data-preference-source="mode"][data-source="project"]').wait_for()
+            assert page.locator("#projectChatModeQuick").input_value() == "auto"
+            page.click("#projectChatInheritDefaults")
+            page.locator('[data-preference-source="mode"][data-source="global"]').wait_for()
+            assert page.locator("#projectChatModeQuick").input_value() == "read"
+            page.click("#projectChatSettingsClose")
+
+            page.click("#themeButton")
+            page.click("[data-settings-tab='defaults']")
+            page.locator("#globalDefaultChatAsk").uncheck()
+            page.wait_for_function("!document.querySelector('#projectChatAskEnabled').checked")
+            page.locator("#globalDefaultChatAsk").check()
+            page.wait_for_function("document.querySelector('#projectChatAskEnabled').checked")
+            page.click("#themeCloseButton")
 
             # Switching Chat sessions within one Project must not fork Project-level
             # Agent/Model/Mode/Reasoning/Workflow preferences.
@@ -5110,6 +5613,8 @@ def test_global_defaults_copy_once_new_chat_reload_and_project_rename_identity()
     reason="Playwright/Chromium unavailable outside browser CI",
 )
 @pytest.mark.parametrize("viewport", [
+    {"width": 430, "height": 780},
+    {"width": 760, "height": 800},
     {"width": 1024, "height": 768},
     {"width": 1280, "height": 800},
     {"width": 1366, "height": 768},
@@ -5145,9 +5650,45 @@ def test_workflow_settings_common_desktop_viewports_do_not_overflow(viewport) ->
             _install_main_ui_styles(page, static_root)
             _install_main_ui_scripts(page, static_root)
             _boot_main_ui(page)
+            def primary_header_bounds(view: str, primary: str) -> tuple[float, float]:
+                page.locator(primary).wait_for()
+                header = page.locator(f"{view} .workspace-page-header")
+                assert header.evaluate("""(header, primary) => {
+                    const bounds = header.getBoundingClientRect();
+                    const actions = header.querySelector('.workspace-header-actions');
+                    const button = header.querySelector(primary);
+                    const box = button.getBoundingClientRect();
+                    return box.left >= bounds.left && box.right <= bounds.right
+                        && box.top >= bounds.top && box.bottom <= bounds.bottom
+                        && box.height >= 36
+                        && button === [...actions.children].filter(node => !node.hidden).at(-1);
+                }""", primary)
+                bounds = header.bounding_box()
+                assert bounds
+                return round(bounds["x"]), round(bounds["x"] + bounds["width"])
+
+            chat_header = primary_header_bounds("#projectChatView", "#newProjectChatButton")
+            if viewport["width"] <= 760:
+                page.click("#projectChatSettingsButton")
+                page.wait_for_function("""() => {
+                    const panel = document.querySelector('#projectChatSettingsPopover');
+                    const box = panel.getBoundingClientRect();
+                    return !panel.hidden && box.left >= 0 && box.right <= innerWidth
+                        && box.top >= 0 && box.bottom <= innerHeight;
+                }""")
+                assert page.locator("#projectChatSettingsPopover [data-preference-source]").count() == 6
+                page.click("#projectChatSettingsClose")
+            page.click("#chatNav")
+            assert primary_header_bounds("#tasksBoardView", "#tasksNewButton") == chat_header
+            if viewport["width"] <= 760:
+                page.click("#tasksProjectFilterButton")
+                menu = page.locator("#tasksProjectFilterMenu").bounding_box()
+                assert menu and menu["x"] >= chat_header[0] and menu["x"] + menu["width"] <= chat_header[1]
+                page.keyboard.press("Escape")
             page.click("#workflowNav")
             page.wait_for_function("document.querySelector('#workflowNav')?.classList.contains('active')")
             page.wait_for_function("document.querySelector('.studio-designer-body')?.classList.contains('workflow-manager-mode')")
+            assert primary_header_bounds("#workflowStudioPage", "#newWorkflowButton") == chat_header
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
             assert page.locator("#settingsNav").count() == 0
@@ -5173,6 +5714,7 @@ def test_workflow_settings_common_desktop_viewports_do_not_overflow(viewport) ->
             page.wait_for_function("document.querySelector('#promptNav')?.classList.contains('active')")
             page.wait_for_function("document.querySelector('.studio-designer-body')?.classList.contains('prompt-manager-mode')")
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            assert primary_header_bounds("#workflowStudioPage", "#newWorkflowButton") == chat_header
             prompt_body = page.locator(".studio-designer-body").bounding_box()
             assert prompt_body and prompt_body["x"] + prompt_body["width"] <= viewport["width"] + 1
             browser.close()
@@ -5406,8 +5948,10 @@ def test_task_editor_source_modes_keep_shared_drawer_geometry(viewport, color_sc
             page.click("#chatNav")
             page.wait_for_function("!document.querySelector('#tasksBoardView')?.hidden")
             page.click("#tasksNewButton")
-            page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
+            page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
+            page.fill("#taskCreateRequest", "New task")
             page.locator("#taskCreateMenu [data-task-create-kind='task']").click()
+            page.click("#taskCreateAdvanced")
             page.wait_for_function(
                 "document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK EDITOR'"
             )
@@ -5819,7 +6363,9 @@ def test_task_validation_options_follow_builtin_workflow_capabilities() -> None:
 def test_workspace_options_follow_backend_resolver_and_merge_failure_count_is_task_local() -> None:
     static_root = Path(__file__).resolve().parents[1] / "static"
     with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
+        from ui.tests.test_task_run_service import _repo
+
+        root = _repo(Path(td))
         state = _write_fixture_repo(root)
         workflow = str(root / "runner" / "assets" / "workflows" / "workflow.yaml")
 
@@ -5978,8 +6524,10 @@ def test_workspace_options_follow_backend_resolver_and_merge_failure_count_is_ta
                 page.click("#themeCloseButton")
 
                 page.click("#tasksNewButton")
-                page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
+                page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
+                page.fill("#taskCreateRequest", "New task")
                 page.locator("#taskCreateMenu [data-task-create-kind='task']").click()
+                page.click("#taskCreateAdvanced")
                 page.wait_for_function(
                     "() => document.querySelector('#taskWorkspaceWorkspaceAvailability')"
                     " && !document.querySelector('#taskWorkspaceWorkspaceAvailability').textContent.includes('Checking')"
@@ -6187,58 +6735,12 @@ def test_task_editor_and_list_computed_geometry_match_feature_prototype() -> Non
             production_page.click("#chatNav")
             production_page.wait_for_function("!document.querySelector('#tasksBoardView')?.hidden")
             production_page.click("#tasksNewButton")
-            production_page.wait_for_function("!document.querySelector('#taskCreateMenu')?.hidden")
+            production_page.wait_for_function("document.querySelector('#taskCreateMenu')?.open === true")
 
-            # Compare the actual create popover before entering the Editor.
-            # This catches cascade/layout drift that static selector mapping
-            # cannot see (including the pointer affordance on clickable rows).
-            create_menu_pairs = [
-                (
-                    "#createTypeMenu",
-                    "#taskCreateMenu",
-                    [
-                        "position", "zIndex", "width",
-                        "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
-                        "borderTopWidth", "borderTopStyle", "borderRadius",
-                        "backgroundColor", "boxShadow",
-                    ],
-                ),
-                (
-                    "#createTypeMenu [data-create-type='task']",
-                    "#taskCreateMenu [data-task-create-kind='task']",
-                    [
-                        "display", "gridTemplateColumns", "gap", "alignItems", "width",
-                        "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
-                        "borderRadius", "cursor",
-                    ],
-                ),
-                (
-                    "#createTypeMenu [data-create-type='task'] .create-type-icon",
-                    "#taskCreateMenu [data-task-create-kind='task'] .task-create-menu-icon",
-                    ["display", "width", "height", "borderRadius", "backgroundColor", "color", "fontSize", "fontWeight"],
-                ),
-                (
-                    "#createTypeMenu [data-create-type='task'] strong",
-                    "#taskCreateMenu [data-task-create-kind='task'] strong",
-                    ["display", "fontSize"],
-                ),
-                (
-                    "#createTypeMenu [data-create-type='task'] small",
-                    "#taskCreateMenu [data-task-create-kind='task'] small",
-                    ["display", "marginTop", "fontSize", "lineHeight"],
-                ),
-            ]
-            for feature_selector, production_selector, properties in create_menu_pairs:
-                _assert_feature_computed_style_parity(
-                    feature_page,
-                    feature_selector,
-                    production_page,
-                    production_selector,
-                    properties,
-                )
-            feature_create_menu = _box(feature_page, "#createTypeMenu")
-            production_create_menu = _box(production_page, "#taskCreateMenu")
-            assert abs(feature_create_menu["width"] - production_create_menu["width"]) <= 1
+            # The editor and list geometry below still follow the prototype.
+            assert production_page.locator("#taskCreateRequest").is_visible()
+            assert production_page.locator(".task-create-settings").get_attribute("open") is None
+            assert production_page.locator("#taskCreateSubmit").is_disabled()
 
             feature_page.locator("#createTypeMenu [data-create-type='task']").click()
             feature_page.wait_for_function(
@@ -6249,7 +6751,9 @@ def test_task_editor_and_list_computed_geometry_match_feature_prototype() -> Non
                 "document.querySelector('#newTaskValidationSource .task-ai-source') !== null"
             )
 
+            production_page.fill("#taskCreateRequest", "New task")
             production_page.locator("#taskCreateMenu [data-task-create-kind='task']").click()
+            production_page.click("#taskCreateAdvanced")
             production_page.wait_for_function(
                 "document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK EDITOR'"
             )
@@ -6546,7 +7050,9 @@ def test_task_editor_and_list_computed_geometry_match_feature_prototype() -> Non
                 "document.querySelector('#taskWorkspaceOverlay')?.hidden === true"
             )
             production_page.click("#tasksNewButton")
+            production_page.fill("#taskCreateRequest", "New Task List")
             production_page.locator("#taskCreateMenu [data-task-create-kind='list']").click()
+            production_page.click("#taskCreateAdvanced")
             production_page.wait_for_function(
                 "document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK LIST'"
             )
@@ -7043,6 +7549,20 @@ def test_task_board_search_runtime_back_and_validator_picker_actions() -> None:
             assert page.locator("#aiValidatorPrompt").input_value() == ""
             assert page.locator("#clearAiValidatorPromptButton").is_hidden()
 
+            page.click("#optionsButton")
+            state._browser_runtime_override = {
+                "status": "stopped",
+                "has_state": True,
+                "workflow": str(workflow),
+                "stage": "validate_file",
+                "last_transition": {"stage": "validate_file", "status": "fail", "kind": "validation"},
+            }
+            page.locator("#runtimeOpenFailedStage").wait_for()
+            assert page.locator("#statusBadge").get_attribute("data-runtime-state") == "validation_failed"
+            page.route("**/workflow-studio-app/index.html?*", lambda route: route.fulfill(body="Workflow link"))
+            page.click("#runtimeOpenFailedStage")
+            page.wait_for_url("**/workflow-studio-app/index.html?*stage=validate_file")
+
             assert not errors
             browser.close()
 
@@ -7183,7 +7703,8 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
             global_prompts = page.get_by_role("region", name="Global", exact=True)
             project_prompts = page.get_by_role("region", name="Project", exact=True)
             global_cards = global_prompts.locator(".prompt-card-grid .studio-file-item")
-            assert global_cards.nth(0).bounding_box()["y"] == pytest.approx(global_cards.nth(1).bounding_box()["y"], abs=1)
+            first_row = global_cards.evaluate_all("(cards) => cards.slice(0, 2).map((card) => card.getBoundingClientRect().top)")
+            assert first_row[0] == pytest.approx(first_row[1], abs=1)
             assert project_prompts.get_by_role("button", name="coverage_project.md").is_visible()
             assert page.locator("#promptEditorBackdrop").is_hidden()
             search = page.locator("#studioSearchInput")
@@ -7208,6 +7729,8 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
                     height: header.getBoundingClientRect().height,
                 };
             }""")
+            assert dialog.locator(".prompt-toolbar-edit #validateStudioButton").is_visible()
+            assert dialog.locator(".prompt-toolbar-delete #deleteStudioButton").is_visible()
             assert header_layout["height"] <= 50
             assert header_layout["buttons"] == pytest.approx([header_layout["title"]] * 8, abs=1)
             assert page.locator(".workspace").evaluate("(workspace) => workspace.inert")
@@ -7227,9 +7750,31 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
 
             prompt_editor = page.locator("#studioPromptTextarea")
             param_panel = page.locator(".studio-prompt-param-panel")
+            assert prompt_editor.evaluate("(field) => getComputedStyle(field).fontSize") == "14px"
+            assert page.locator("#studioPromptLines").evaluate("(gutter) => getComputedStyle(gutter).lineHeight") == "22px"
+            assert prompt_editor.evaluate("(field) => getComputedStyle(field).lineHeight") == "22px"
             short_params = page.locator("#studioPromptParamList .designer-param-chip")
             long_param = page.locator(f'#studioPromptParamList [data-param="{long_key}"]')
             long_param.wait_for()
+            page.fill("#studioPromptParamSearch", long_key)
+            assert long_param.is_visible()
+            assert short_params.count() == 1
+            page.fill("#studioPromptParamSearch", "")
+            prompt_editor.press("Control+f")
+            assert page.locator("#studioPromptFind").evaluate("(field) => field === document.activeElement")
+            page.fill("#studioPromptFind", "coverage prompt")
+            page.click("#studioPromptFindNext")
+            assert prompt_editor.evaluate("(editor) => editor.value.slice(editor.selectionStart, editor.selectionEnd)") == "coverage prompt"
+            assert page.locator("#studioPromptLines").inner_text().splitlines()[0] == "1"
+            page.fill("#studioPromptFind", "")
+            page.click("#promptUsageTab")
+            assert page.locator("#studioPromptUsedBy").is_visible()
+            assert page.locator("#studioPromptParamList").is_hidden()
+            page.keyboard.press("ArrowLeft")
+            assert page.locator("#promptParamsTab").get_attribute("aria-selected") == "true"
+            page.click("#promptUsageTab")
+            page.click("#promptParamsTab")
+            assert long_param.is_visible()
             wide_panel = param_panel.bounding_box()
             wide_editor = prompt_editor.bounding_box()
             assert 280 <= wide_panel["width"] <= 320
@@ -7256,7 +7801,7 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
                     && boxes.every((box) => box.left >= bounds.left - 1 && box.right <= bounds.right + 1);
             }""")
             narrow_panel = param_panel.bounding_box()
-            narrow_editor = prompt_editor.bounding_box()
+            narrow_editor = dialog.locator(".prompt-source").bounding_box()
             assert narrow_panel["x"] == pytest.approx(narrow_editor["x"])
             assert narrow_panel["width"] == pytest.approx(narrow_editor["width"])
             assert narrow_panel["y"] >= narrow_editor["y"] + narrow_editor["height"]
@@ -7288,6 +7833,13 @@ def test_prompt_asset_manager_actions_import_export_and_detail_dialogs() -> None
             page.wait_for_function(
                 "() => document.querySelector('#studioPromptTextarea')?.value.includes('Original coverage prompt')"
             )
+
+            page.fill("#studioPromptTextarea", "Valid first line\n{{ invalid")
+            jump_to_error = page.locator("#studioPromptDiagnostics button")
+            jump_to_error.click()
+            assert prompt_editor.evaluate("(editor) => editor.value.slice(editor.selectionStart, editor.selectionEnd)") == "{{ invalid"
+            page.fill("#studioPromptTextarea", "Original coverage prompt {{ goal }}\n")
+            jump_to_error.wait_for(state="hidden")
 
             page.evaluate("""() => {
                 const fetch = window.fetch;

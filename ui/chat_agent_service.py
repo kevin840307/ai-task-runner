@@ -16,6 +16,7 @@ from typing import Any
 from tool.chat_agent import (
     DEFAULT_CHAT_AGENT_TIMEOUT,
     chat_activity,
+    chat_ask_envelope,
     chat_features,
     is_session_invalid_error,
     ensure_native_session,
@@ -24,6 +25,7 @@ from tool.chat_agent import (
     resolve_native_ask,
 )
 
+from .chat_ask import MODEL_ASK_SOURCE, normalize_agent_questions
 from .chat_service import ChatService
 
 
@@ -31,6 +33,28 @@ CHAT_AGENT_TIMEOUT_SECONDS = DEFAULT_CHAT_AGENT_TIMEOUT
 CHAT_AGENT_WRAPPER_GRACE_SECONDS = 60
 CHAT_AGENT_CANCEL_GRACE_SECONDS = 5
 CHAT_AGENT_ERROR_CHARS = 4000
+
+_CHAT_ASK_INSTRUCTION = (
+    "Decide whether a clarification or a question for the user is needed. "
+    "When the user invites a question on any topic, choose a topic and ask immediately. "
+    "Use choices for such an invitation unless the user requests a different format. "
+    "Whenever you need the user's answer, call the native `ask_user_question` tool (or equivalent) if available. "
+    "If you cannot use the tool, your entire reply must be a ```chat_ask fenced JSON block. "
+    "The Chat client renders the JSON as a form. Follow this schema: "
+    '{"type":"chat_ask","questions":[{"id":"string","header":"string","question":"string",'
+    '"kind":"choice|multi_choice|text","options":[{"value":"string","label":"string","description":"string"}]}]}. '
+    "Write questions in the user's language. Choose one kind per question. Omit options for text, "
+    "or provide 1 to 4 choices with optional descriptions. Wait for the answers before continuing. "
+    "Reply in ordinary text when you do not need the user to answer."
+)
+
+
+def _chat_prompt(message: str, *, ask_enabled: bool = True) -> str:
+    policy = _CHAT_ASK_INSTRUCTION if ask_enabled else (
+        "Interactive Chat questions are disabled for this turn. Reply in ordinary text. "
+        "Do not use the native user-question tool or return a chat_ask form."
+    )
+    return message + "\n\n" + policy
 
 
 class ChatTurnCancelled(RuntimeError):
@@ -69,6 +93,7 @@ class ChatAgentService:
         model: str = "",
         mode: str = "auto",
         reasoning: str = "",
+        ask_enabled: bool = True,
         request_id: str = "",
     ) -> dict[str, Any]:
         text = str(message or "").strip()
@@ -91,6 +116,7 @@ class ChatAgentService:
             model=str(model or "").strip(),
             mode=mode,
             reasoning=str(reasoning or "").strip(),
+            ask_enabled=ask_enabled,
         )
         key = self._turn_key(project, session_id)
         lock = self._lock_for(key)
@@ -216,6 +242,8 @@ class ChatAgentService:
             self._signal_cancel(process)
 
         active = execution_key is not None
+        if ask_cancelled and not active and pending.get("source") == MODEL_ASK_SOURCE:
+            return {**self.drain(project, chat, session_id=session_id), "cancelled": True, "duplicate": False}
         return {
             **chat.queue(project, session_id),
             "status": "cancelling" if active else ("cancelled" if ask_cancelled else "idle"),
@@ -242,7 +270,7 @@ class ChatAgentService:
             execution_key = (*session_key, str(item["queue_item_id"]))
             self._begin_execution(session_key, execution_key)
             try:
-                self._execute_item(
+                completed = self._execute_item(
                     project,
                     chat,
                     session_id,
@@ -291,7 +319,24 @@ class ChatAgentService:
                     outcome="failed",
                 )
                 break
-            if self._close_execution(session_key, execution_key):
+            was_cancelled = self._close_execution(session_key, execution_key)
+            if not completed and not was_cancelled:
+                return {
+                    **chat.queue(project, session_id),
+                    "status": "waiting_ask",
+                    "busy": True,
+                    "waiting_ask": True,
+                    "processed": processed,
+                    "cancelled": cancelled,
+                    "error": "",
+                }
+            if was_cancelled:
+                if not completed:
+                    pending = chat.ask(project, session_id).get("ask")
+                    if pending and pending["turn_id"] == item["turn_id"] and pending["status"] == "waiting":
+                        chat.cancel_ask(
+                            project, session_id, pending["ask_id"], request_id=f"turn-cancel-{pending['ask_id']}",
+                        )
                 chat.append_message(
                     project,
                     session_id,
@@ -326,7 +371,7 @@ class ChatAgentService:
         item: dict[str, Any],
         *,
         execution_key: tuple[str, str, str],
-    ) -> None:
+    ) -> bool:
         agent = str(item.get("backend") or "").strip()
         if not agent:
             raise ValueError("Queued Chat turn is missing Agent")
@@ -337,15 +382,29 @@ class ChatAgentService:
         reasoning = str(item.get("reasoning") or "").strip()
         turn_id = str(item["turn_id"])
         if chat.turn_message(project, session_id, turn_id, "assistant") is not None:
-            return
+            return True
+        prompt = str(item["content"])
         previous_session = chat.agent_session(project, session_id, agent)
         chat.append_message(
             project,
             session_id,
             "user",
-            str(item["content"]),
+            prompt,
             turn_id=turn_id,
         )
+        ask = chat.ask(project, session_id).get("ask")
+        if ask and ask["turn_id"] == turn_id and ask["source"] == MODEL_ASK_SOURCE:
+            if ask["status"] == "cancelled":
+                raise ChatTurnCancelled()
+            if ask["status"] in {"waiting", "resolving"}:
+                return False
+        ask_replies = item.get("ask_replies") or []
+        if ask_replies:
+            answers = json.dumps(ask_replies[-1:] if previous_session else ask_replies, ensure_ascii=False)
+            continuation = "Continue the original request using these answers the user submitted:\n" + answers
+            prompt = continuation if previous_session else prompt + "\n\n" + continuation
+        ask_enabled = item.get("ask_enabled", True)
+        prompt = _chat_prompt(prompt, ask_enabled=ask_enabled)
         features = chat_features(agent, project)
         native_bridge = bool(
             features.ask
@@ -372,6 +431,7 @@ class ChatAgentService:
                     chat,
                     session_id,
                     item,
+                    prompt=prompt,
                     backend=agent,
                     model=model,
                     mode=mode,
@@ -388,7 +448,7 @@ class ChatAgentService:
                     mode=mode,
                     reasoning=reasoning,
                     session_id=previous_session,
-                    prompt=str(item["content"]),
+                    prompt=prompt,
                 )
         except Exception as exc:
             if used_session and is_session_invalid_error(str(exc)):
@@ -414,13 +474,28 @@ class ChatAgentService:
         ).strip()
         if next_session:
             chat.set_agent_session(project, session_id, agent, next_session)
+        form = chat_ask_envelope(answer)
+        if form is not None:
+            questions = normalize_agent_questions(form["questions"])
+            if ask_enabled:
+                chat.create_ask(
+                    project, session_id,
+                    request_id=f"agent-form-{turn_id}-{len(ask_replies)}",
+                    turn_id=turn_id,
+                    source=MODEL_ASK_SOURCE,
+                    questions=questions,
+                )
+                return False
+            answer = "\n\n".join(question["prompt"] for question in questions)
         chat.append_message(
             project,
             session_id,
             "assistant",
             answer,
             turn_id=turn_id,
+            activity=result.get("activity"),
         )
+        return True
 
     @staticmethod
     def _native_request_id(payload: dict[str, Any]) -> str:
@@ -440,6 +515,7 @@ class ChatAgentService:
         session_id: str,
         item: dict[str, Any],
         *,
+        prompt: str,
         backend: str,
         model: str,
         mode: str,
@@ -460,7 +536,7 @@ class ChatAgentService:
                     mode=mode,
                     reasoning=reasoning,
                     session_id=native_session,
-                    prompt=str(item["content"]),
+                    prompt=prompt,
                 )
             except BaseException as exc:  # hand back to the owning Chat turn
                 result_box["error"] = exc
@@ -494,6 +570,10 @@ class ChatAgentService:
             if not native_request or native_request in seen:
                 continue
             try:
+                if not item.get("ask_enabled", True):
+                    resolve_native_ask(backend, project, native_session, payload, None, cancelled=True)
+                    seen.add(native_request)
+                    continue
                 questions = normalize_ask_request(backend, payload)
                 ask_request = "native-" + uuid.uuid5(
                     uuid.NAMESPACE_URL,

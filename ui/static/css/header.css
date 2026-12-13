@@ -128,3 +128,37 @@
   padding-right: var(--page-header-padding-x);
 }
 .runtime-actions { align-self: center; }
+
+/* Workspace navigation shares one header layout across the Chat, Tasks and asset views. */
+:is(#projectChatView, #tasksBoardView, #workflowStudioPage) > .workspace-page-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  min-height: var(--page-header-height);
+  height: auto;
+  padding: 8px var(--page-header-padding-x);
+}
+.workspace-page-header > div:first-child {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.workspace-page-header .workspace-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+  margin-inline-start: auto;
+}
+:is(#projectChatView, #tasksBoardView, #workflowStudioPage) > .workspace-page-header .workspace-header-actions > button {
+  min-height: var(--ui-control-height);
+  padding-inline: 11px;
+  font-size: var(--ui-text-label);
+}
+.workspace-page-header h1 { font-size: var(--ui-text-title); }
+@media (max-width: 760px) {
+  :is(#projectChatView, #tasksBoardView, #workflowStudioPage) > .workspace-page-header { padding-inline: 10px; }
+  .workspace-page-header .workspace-header-actions { width: 100%; }
+}

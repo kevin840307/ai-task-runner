@@ -24,6 +24,7 @@ InteractionMode = Literal["read", "auto", "yolo"]
 class BackendResult:
     text: str
     session_id: str = ""
+    activity: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -274,7 +275,7 @@ class BaseBackend(ABC):
         return str(session_id or "").strip()
 
     @classmethod
-    def chat_activity(cls, root: Path, session_id: str) -> dict[str, str]:
+    def chat_activity(cls, root: Path, session_id: str) -> dict[str, Any]:
         return {}
 
     @classmethod
@@ -617,7 +618,7 @@ def ensure_native_session(name: str, root: Path, session_id: str = "") -> str:
     return _backend_type(name).ensure_native_session(root, session_id)
 
 
-def chat_activity(name: str, root: Path, session_id: str) -> dict[str, str]:
+def chat_activity(name: str, root: Path, session_id: str) -> dict[str, Any]:
     return _backend_type(name).chat_activity(root, session_id)
 
 

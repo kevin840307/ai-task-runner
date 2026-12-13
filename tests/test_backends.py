@@ -1723,7 +1723,9 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
                 },
             },
         }
-        assert not QwenBackend.chat_activity(tmp_path, session_id).get("text")
+        assert QwenBackend.chat_activity(tmp_path, session_id) == {
+            "text": "", "tool": "", "phase": "thinking",
+        }
         yield {
             "type": "session_update",
             "data": {
@@ -1746,6 +1748,18 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
             },
         }
         assert QwenBackend.chat_activity(tmp_path, session_id) == {"text": "daemon ", "tool": ""}
+        for update in (
+            {"sessionUpdate": "plan", "entries": [{"content": "Read the project overview", "status": "in_progress"}]},
+            {"sessionUpdate": "tool_call", "toolCallId": "read-1", "kind": "read",
+             "_meta": {"toolName": "read_file"}, "rawInput": {"path": "private-path"}},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "read-1", "status": "completed",
+             "rawOutput": {"text": "private tool output", "exitCode": 0}},
+        ):
+            yield {"type": "session_update", "data": {"update": update}}
+        assert QwenBackend.chat_activity(tmp_path, session_id)["details"] == {
+            "plan": [{"text": "Read the project overview", "status": "in_progress"}],
+            "tools": [{"name": "read_file", "status": "completed", "exit_code": 0}],
+        }
         yield {
             "type": "session_update",
             "data": {
@@ -1779,7 +1793,10 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
     backend.configure_reasoning("medium")
     result = backend.ask("hello", session_id)
 
-    assert result == BackendResult("daemon reply", daemon_id)
+    assert result == BackendResult("daemon reply", daemon_id, {
+        "plan": [{"text": "Read the project overview", "status": "in_progress"}],
+        "tools": [{"name": "read_file", "status": "completed", "exit_code": 0}],
+    })
     create = next(
         row for row in calls
         if row[0] == "http" and row[2] == "/session"

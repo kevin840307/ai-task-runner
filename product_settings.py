@@ -43,6 +43,7 @@ def default_global_settings() -> dict[str, Any]:
             "mode": "auto",
             "reasoning": "medium",
             "workflow": "",
+            "chat_ask_enabled": True,
         },
     }
 
@@ -175,7 +176,11 @@ class GlobalSettingsStore:
         reasoning = cls._text(defaults.get("reasoning"), "Default Reasoning", 120)
         if mode not in MODES:
             raise ValueError("Invalid default mode")
+        ask_enabled = defaults.get("chat_ask_enabled", True)
+        if not isinstance(ask_enabled, bool):
+            raise ValueError("Default interactive questions must be boolean")
         value["defaults"] = {
+            "chat_ask_enabled": ask_enabled,
             "agent": cls._text(defaults.get("agent"), "Default Agent", 120),
             "model": cls._text(defaults.get("model"), "Default Model", 240),
             "mode": mode,

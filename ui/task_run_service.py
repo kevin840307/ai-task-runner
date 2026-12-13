@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from filesystem_paths import io_path
-from workspace import MergeManager, MergeResult, PreparedWorkspace, PublishManager, WorkspaceBlockedError, WorkspaceManager, WorkspaceSnapshot, resolve_workspace_mode
+from workspace import LocalWorkspace, MergeManager, MergeResult, PreparedWorkspace, PublishManager, WorkspaceBlockedError, WorkspaceError, WorkspaceManager, WorkspaceProjectGitSetupError, WorkspaceSnapshot, resolve_workspace_mode
 
 try:
     from .task_service import COMPLETED_ITEM_PHASES, TaskService
@@ -84,12 +84,29 @@ class TaskRunService:
         task_id = str(current_task_id or "").strip()
         if task_id:
             self.tasks.get(project, task_id)
+        git_setup_error = ""
+        try:
+            self._workspaces.git_target(project)
+        except WorkspaceProjectGitSetupError as exc:
+            git_setup_error = str(exc)
+        except WorkspaceError:
+            pass  # Keep Git workspace policy visible; start performs authoritative Git validation.
         settings = self._execution_settings()
         policy = str(settings.get("auto_workspace_policy") or "").strip()
         allow_concurrent = bool(settings.get("allow_concurrent_main_tasks", False))
         main_running = self._main_running(project, task_id)
         options: list[dict[str, Any]] = []
         for requested in ("auto", "main", "worktree"):
+            if git_setup_error:
+                enabled = requested != "worktree"
+                options.append({
+                    "value": requested,
+                    "enabled": enabled,
+                    "effective_mode": "main" if enabled else "",
+                    "reason": "local_folder" if enabled else "git_required",
+                    "error": "" if enabled else git_setup_error,
+                })
+                continue
             try:
                 resolution = resolve_workspace_mode(
                     requested,
@@ -232,6 +249,8 @@ class TaskRunService:
             execution_settings=settings,
             main_running=main_running,
         )
+        if isinstance(prepared, LocalWorkspace) and self._read_runtime(project).get("running"):
+            raise ValueError("Stop the active runtime before running a Task in this folder")
         attached = self.tasks.begin_run(
             project,
             task_id,
@@ -249,7 +268,7 @@ class TaskRunService:
         if task.get("status") != "ongoing":
             raise ValueError("Task is not Ongoing")
         prepared = self._runtime_workspace(task)
-        self._stop_runtime(prepared.project_root)
+        self._runtime_call(self._stop_runtime, prepared)
         self.tasks.transition_run(
             project,
             task_id,
@@ -291,7 +310,7 @@ class TaskRunService:
                 error="",
             )
             return self._launch_merge_recovery(project, task_id, prepared, prompt)
-        self._resume_runtime(prepared.project_root)
+        self._runtime_call(self._resume_runtime, prepared)
         if self._is_recovery_workspace(task, prepared):
             value = self._workspace_result(task)
             recovery = dict(value.get("recovery") or {})
@@ -530,7 +549,7 @@ class TaskRunService:
             return self._apply_merge(project, task_id, prepared, snapshot)
 
         prepared = self._runtime_workspace(task)
-        runtime = self._read_runtime(prepared.project_root)
+        runtime = self._runtime_call(self._read_runtime, prepared)
         in_recovery = self._is_recovery_workspace(task, prepared)
         if runtime.get("running") or runtime.get("launching"):
             next_phase = "conflict_recovery" if in_recovery else (
@@ -571,6 +590,12 @@ class TaskRunService:
             return self._launch_merge_recovery(project, task_id, prepared, prompt)
 
         if runtime.get("completed"):
+            if isinstance(prepared, LocalWorkspace):
+                return self._complete_item(
+                    project, task_id, prepared.run_number,
+                    phase="local_completed",
+                    workspace_result={"kind": "local", "path": str(prepared.project_root)},
+                )
             current_result = self._workspace_result(task)
             if in_recovery:
                 snapshot = self._workspaces.snapshot_result(
@@ -665,7 +690,7 @@ class TaskRunService:
                 )
             return self.get(project, task_id)
 
-        if runtime.get("stale") or runtime.get("has_state"):
+        if runtime.get("stale") or runtime.get("has_state") or isinstance(prepared, LocalWorkspace):
             self.tasks.transition_run(
                 project,
                 task_id,
@@ -686,15 +711,21 @@ class TaskRunService:
                 if task.get("status") == "ongoing" and isinstance(task.get("run"), dict):
                     self._ensure_watcher(project, str(task.get("task_id") or ""))
 
+    def _task_agent(self, project: Path, item: dict[str, Any], preferences: dict[str, Any]) -> tuple[str, str]:
+        default = str(preferences.get("agent") or "").strip() or self._backend_default(project)
+        backend = str(item.get("backend") or "").strip() or default
+        model = str(preferences.get("model") or "") if backend == default else ""
+        return backend, model
+
     def _launch_task(
         self,
         source_project: Path,
         task_id: str,
         item: dict[str, Any],
-        prepared: PreparedWorkspace,
+        prepared: PreparedWorkspace | LocalWorkspace,
     ) -> dict[str, Any]:
         preferences = self._preferences(source_project)
-        backend = str(preferences.get("agent") or "").strip() or self._backend_default(source_project)
+        backend, model = self._task_agent(source_project, item, preferences)
         workflow = self._resolve_workflow(source_project, str(item.get("workflow") or ""))
         mode = str(preferences.get("mode") or "auto")
         try:
@@ -703,7 +734,7 @@ class TaskRunService:
                 str(item.get("prompt") or "") or None,
                 mode="run",
                 backend=backend,
-                model=str(preferences.get("model") or ""),
+                model=model,
                 validator=self._runtime_input_path(
                     source_project, prepared.project_root, str(item.get("validator") or "")
                 ),
@@ -715,6 +746,7 @@ class TaskRunService:
                     source_project, prepared, item
                 ),
                 readonly_safety="observe" if mode == "read" else "restore",
+                **({"work_dir": prepared.work_dir} if isinstance(prepared, LocalWorkspace) else {}),
             )
         except Exception as exc:
             self.tasks.transition_run(
@@ -843,10 +875,7 @@ class TaskRunService:
             raise ValueError("Task Run item_index is invalid")
         item = items[item_index]
         preferences = self._preferences(source_project)
-        backend = (
-            str(preferences.get("agent") or "").strip()
-            or self._backend_default(source_project)
-        )
+        backend, _ = self._task_agent(source_project, item, preferences)
         workflow = self._resolve_workflow(
             source_project,
             str(item.get("workflow") or ""),
@@ -930,7 +959,7 @@ class TaskRunService:
         item_index = int(run.get("item_index") or 0)
         item = task["items"][item_index]
         preferences = self._preferences(source_project)
-        backend = str(preferences.get("agent") or "").strip() or self._backend_default(source_project)
+        backend, model = self._task_agent(source_project, item, preferences)
         workflow = self._resolve_workflow(source_project, str(item.get("workflow") or ""))
         mode = str(preferences.get("mode") or "auto")
         try:
@@ -939,7 +968,7 @@ class TaskRunService:
                 prompt,
                 mode="run",
                 backend=backend,
-                model=str(preferences.get("model") or ""),
+                model=model,
                 validator=self._runtime_input_path(
                     source_project,
                     recovery.project_root,
@@ -1197,7 +1226,7 @@ class TaskRunService:
             return value
         try:
             prepared = self._runtime_workspace(value)
-            value["runner_runtime"] = self._read_runtime(prepared.project_root)
+            value["runner_runtime"] = self._runtime_call(self._read_runtime, prepared)
         except Exception as exc:
             value["runner_runtime"] = {
                 "running": False,
@@ -1267,7 +1296,7 @@ class TaskRunService:
         value = self._workspace_result(task).get("recovery")
         return dict(value) if isinstance(value, dict) else {}
 
-    def _runtime_workspace(self, task: dict[str, Any]) -> PreparedWorkspace:
+    def _runtime_workspace(self, task: dict[str, Any]) -> PreparedWorkspace | LocalWorkspace:
         run = task.get("run")
         if not isinstance(run, dict) or not isinstance(run.get("workspace"), dict):
             raise ValueError("Task does not have a prepared Run workspace")
@@ -1277,17 +1306,27 @@ class TaskRunService:
             and isinstance(recovery.get("workspace"), dict)
         ):
             return self._workspaces.restore_merge_source(recovery["workspace"])
-        return self._workspaces.restore(run["workspace"])
+        prepared = self._workspaces.restore(run["workspace"])
+        if isinstance(prepared, LocalWorkspace) and prepared.project_root != Path(task["project"]).resolve():
+            raise ValueError("Local runtime folder does not match the Task Project")
+        return prepared
+
+    @staticmethod
+    def _runtime_call(action, prepared: PreparedWorkspace | LocalWorkspace):
+        if isinstance(prepared, LocalWorkspace):
+            return action(prepared.project_root, work_dir=prepared.work_dir)
+        return action(prepared.project_root)
 
     def _is_recovery_workspace(
         self,
         task: dict[str, Any],
-        prepared: PreparedWorkspace,
+        prepared: PreparedWorkspace | LocalWorkspace,
     ) -> bool:
         recovery = self._recovery_record(task)
         workspace = recovery.get("workspace")
         return (
-            isinstance(workspace, dict)
+            isinstance(prepared, PreparedWorkspace)
+            and isinstance(workspace, dict)
             and str(workspace.get("task_branch") or "") == prepared.task_branch
             and prepared.task_branch.startswith("local/recovery/")
         )
@@ -1325,12 +1364,14 @@ class TaskRunService:
                 raise ValueError("Current merge source snapshot is missing")
             return prepared, snapshot
         prepared = self._workspaces.restore(run["workspace"])
+        if isinstance(prepared, LocalWorkspace):
+            raise ValueError("Git merge and publication require a Git worktree result")
         snapshot = self._snapshot_from_result(result)
         if snapshot is None:
             raise ValueError("Task result has not been snapshotted")
         return prepared, snapshot
 
-    def _current_workspace(self, project: Path, task_id: str) -> tuple[dict[str, Any], PreparedWorkspace]:
+    def _current_workspace(self, project: Path, task_id: str) -> tuple[dict[str, Any], PreparedWorkspace | LocalWorkspace]:
         task = self.tasks.get(project, task_id)
         return task, self._runtime_workspace(task)
 
@@ -1361,7 +1402,7 @@ class TaskRunService:
     @staticmethod
     def _ai_prompt_path(
         source_project: Path,
-        prepared: PreparedWorkspace,
+        prepared: PreparedWorkspace | LocalWorkspace,
         item: dict[str, Any],
     ) -> str:
         file_value = str(item.get("ai_validator_prompt_file") or "").strip()
@@ -1372,7 +1413,11 @@ class TaskRunService:
         content = str(item.get("ai_validator_prompt") or "")
         if not content:
             return ""
-        root = prepared.project_root / ".ai-task-runner" / "ui" / "task-inputs"
+        root = (
+            prepared.project_root / prepared.work_dir / "inputs"
+            if isinstance(prepared, LocalWorkspace)
+            else prepared.project_root / ".ai-task-runner" / "ui" / "task-inputs"
+        )
         root.mkdir(parents=True, exist_ok=True)
         path = root / f"{prepared.task_id}-r{prepared.run_number}-ai-validator.md"
         path.write_text(content.rstrip() + "\n", encoding="utf-8")

@@ -21,6 +21,8 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from chat_activity_schema import CHAT_ACTIVITY_STATUSES, CHAT_PLAN_LIMIT, CHAT_TOOL_LIMIT, public_chat_activity
+
 from ..config.defaults import DEFAULT_QWEN_COMMAND
 from ..runtime.process_runner import run_process, terminate_process_tree
 from ..utils import io_path
@@ -787,6 +789,58 @@ def _qwen_chat_goal_status(update: dict[str, Any]) -> tuple[str, str]:
     return "", ""
 
 
+def _qwen_update_chat_details(
+    update: dict[str, Any],
+    details: dict[str, Any],
+    tools: dict[str, dict[str, Any]],
+) -> bool:
+    kind = update.get("sessionUpdate")
+    if kind == "plan" and isinstance(update.get("entries"), list):
+        plan = public_chat_activity({"plan": [
+            {"text": item.get("content"), "status": item.get("status")}
+            for item in update["entries"][:CHAT_PLAN_LIMIT] if isinstance(item, dict)
+        ]}).get("plan", [])
+        if plan == details["plan"]:
+            return False
+        details["plan"] = plan
+        return True
+    if kind not in ("tool_call", "tool_call_update"):
+        return False
+
+    call_id = update.get("toolCallId")
+    if not isinstance(call_id, str) or not call_id or len(call_id) > 160:
+        return False
+    previous = tools.get(call_id, {})
+    meta = update.get("_meta")
+    tool_name = meta.get("toolName") if isinstance(meta, dict) else None
+    name = tool_name or previous.get("name") or update.get("kind")
+    if name == "think":
+        return False
+    status = update.get("status")
+    if not isinstance(status, str) or status not in CHAT_ACTIVITY_STATUSES:
+        status = previous.get("status", "pending")
+    elif previous.get("status") in {"completed", "failed"} and status in {"pending", "in_progress"}:
+        status = previous["status"]
+    summary = {**previous, "name": name, "status": status}
+    if status in {"completed", "failed"}:
+        raw = update.get("rawOutput")
+        if isinstance(raw, dict) and type(raw.get("exitCode")) is int:
+            summary["exit_code"] = raw["exitCode"]
+        content = update.get("content")
+        if isinstance(content, list):
+            count = sum(isinstance(item, dict) and item.get("type") == "diff" for item in content)
+            if count:
+                summary["files_changed"] = count
+    safe = public_chat_activity({"tools": [summary]}).get("tools", [])
+    if not safe or safe[0] == previous:
+        return False
+    tools[call_id] = safe[0]
+    if len(tools) > CHAT_TOOL_LIMIT:
+        tools.pop(next(iter(tools)))
+    details["tools"] = list(tools.values())
+    return True
+
+
 def _qwen_is_ask_user_question(payload: dict[str, Any]) -> bool:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
@@ -1207,6 +1261,8 @@ class QwenBackend(BaseBackend):
                     timeout=30,
                 )
 
+            details: dict[str, Any] = {"plan": [], "tools": []}
+            tool_calls: dict[str, dict[str, Any]] = {}
             bridge: dict[str, Any] = {
                 "sessionId": session_id,
                 "nativeSessionId": actual_session,
@@ -1215,6 +1271,7 @@ class QwenBackend(BaseBackend):
                 "ownerPid": os.getpid(),
                 "pending": None,
                 "activity": {},
+                "details": details,
             }
             _qwen_chat_bridge_write(self.root, session_id, bridge)
             try:
@@ -1273,6 +1330,7 @@ class QwenBackend(BaseBackend):
                             update = data.get("update")
                             if not isinstance(update, dict):
                                 continue
+                            details_changed = _qwen_update_chat_details(update, details, tool_calls)
                             if is_goal_command:
                                 goal_kind, summary = _qwen_chat_goal_status(update)
                                 if summary and (goal_kind or not goal_summary):
@@ -1286,7 +1344,7 @@ class QwenBackend(BaseBackend):
                                     "achieved", "paused", "aborted", "failed", "cleared",
                                 }:
                                     reply = "\n\n".join(filter(None, ("".join(chunks).strip(), summary)))
-                                    return BackendResult(reply, actual_session)
+                                    return BackendResult(reply, actual_session, public_chat_activity(details) or None)
                             kind = update.get("sessionUpdate")
                             activity = None
                             if kind == "agent_message_chunk":
@@ -1298,16 +1356,28 @@ class QwenBackend(BaseBackend):
                                     chunks.append(text)
                                     preview = (preview + text)[-4096:]
                                     now = time.monotonic()
-                                    if now - last_preview >= 0.25:
+                                    previous = bridge.get("activity")
+                                    was_thinking = (
+                                        isinstance(previous, dict)
+                                        and previous.get("phase") == "thinking"
+                                    )
+                                    if was_thinking or now - last_preview >= 0.25:
                                         activity = {"text": preview, "tool": ""}
                                         last_preview = now
+                            elif kind == "agent_thought_chunk":
+                                previous = bridge.get("activity")
+                                if not isinstance(previous, dict) or previous.get("phase") != "thinking":
+                                    activity = {"text": preview, "tool": "", "phase": "thinking"}
                             elif kind == "tool_call":
                                 tool = str(update.get("kind") or "")
                                 if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", tool):
                                     tool = ""
                                 activity = {"text": preview, "tool": tool}
+                                if tool == "think":
+                                    activity = {"text": preview, "tool": "", "phase": "thinking"}
                             if activity is not None:
                                 bridge["activity"] = activity
+                            if activity is not None or details_changed:
                                 with suppress(OSError):
                                     _qwen_chat_bridge_write(self.root, session_id, bridge)
                             continue
@@ -1386,7 +1456,7 @@ class QwenBackend(BaseBackend):
                                     "qwen returned an empty response",
                                     session_id=session_id,
                                 )
-                            return BackendResult(text, actual_session)
+                            return BackendResult(text, actual_session, public_chat_activity(details) or None)
                 raise BackendError(
                     "Qwen Project Chat event stream ended before turn completion",
                     session_id=session_id,
@@ -1455,15 +1525,21 @@ class QwenBackend(BaseBackend):
         return str(uuid.uuid4())
 
     @classmethod
-    def chat_activity(cls, root: Path, session_id: str) -> dict[str, str]:
+    def chat_activity(cls, root: Path, session_id: str) -> dict[str, Any]:
         bridge = _qwen_chat_bridge_read(root, session_id)
         activity = bridge.get("activity") if bridge else None
         if not isinstance(activity, dict):
             return {}
-        return {
+        result: dict[str, Any] = {
             "text": str(activity.get("text") or "")[-4096:],
             "tool": str(activity.get("tool") or "")[:40],
         }
+        if activity.get("phase") == "thinking":
+            result["phase"] = "thinking"
+        details = public_chat_activity(bridge.get("details"))
+        if details:
+            result["details"] = details
+        return result
 
     @classmethod
     def pending_native_ask(

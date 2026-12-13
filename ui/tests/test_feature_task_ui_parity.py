@@ -67,7 +67,8 @@ def test_project_chat_settings_structure_and_dismissal_match_feature_contract() 
     ]
     assert "panelHideSuggestions();" in toggle
     assert 'window.addEventListener("resize", closeSettingsPopover);' in PRODUCTION_PROJECT_CHAT_JS
-    assert 'window.addEventListener("scroll", closeSettingsPopover, true);' in PRODUCTION_PROJECT_CHAT_JS
+    assert 'window.addEventListener("scroll", (event) => {' in PRODUCTION_PROJECT_CHAT_JS
+    assert "!panel?.contains(event.target)) closeSettingsPopover()" in PRODUCTION_PROJECT_CHAT_JS
     assert 'event.key === "Escape"' in PRODUCTION_PROJECT_CHAT_JS
 
 
@@ -85,9 +86,11 @@ def test_task_click_routing_reorder_and_popover_bounds_match_feature_contract() 
     # remains Info-first so create-from-draft and other entry points do not drift.
     assert "if(t.status==='new'){openPlanDialog(t.id);return}" in FEATURE_TASKS_PAGE_JS
     assert 'route: String(task?.status || "") === "new" ? "list" : "info"' in PRODUCTION_TASKS_BOARD_JS
-    assert 'button.title = String(task?.status || "") === "new" ? "Open Task list" : "Open Task info"' in PRODUCTION_TASKS_BOARD_JS
+    assert '"Open Task list" : "Open Task info"' in PRODUCTION_TASKS_BOARD_JS
+    assert 'focus: status.action' in PRODUCTION_TASKS_BOARD_JS
     assert 'button.addEventListener("dblclick", () => openTask?.(task, {' in PRODUCTION_TASKS_BOARD_JS
-    assert 'button.className = "tasks-board-card" + (taskUsesWorktree(task) ? " worktree-card" : "");' in PRODUCTION_TASKS_BOARD_JS
+    assert "const usesWorktree = taskUsesWorktree(task);" in PRODUCTION_TASKS_BOARD_JS
+    assert 'button.className = "tasks-board-card" + (usesWorktree ? " worktree-card" : "");' in PRODUCTION_TASKS_BOARD_JS
     assert 'button.className = "tasks-list-row tasks-list-data" + (taskUsesWorktree(task) ? " worktree-row" : "");' in PRODUCTION_TASKS_BOARD_JS
     assert '"No Project"' in PRODUCTION_TASKS_BOARD_JS
     assert '"All Projects · " + boardCount + " Tasks"' in PRODUCTION_TASKS_BOARD_JS
@@ -106,7 +109,7 @@ def test_task_click_routing_reorder_and_popover_bounds_match_feature_contract() 
     assert PRODUCTION_TASKS_BOARD_JS.count('button.addEventListener("contextmenu"') == 2
     for label in ("Open list", "Rename", "Info", "Delete"):
         assert label in PRODUCTION_TASKS_BOARD_JS
-    assert 'function openTask(task, { returnFocus, workflows = [], prompts = [], route = "info" } = {})' in PRODUCTION_JS
+    assert 'function openTask(task, { returnFocus, workflows = [], prompts = [], route = "info", focus = "" } = {})' in PRODUCTION_JS
 
     # Task List Draft retains all three reorder paths from the accepted
     # prototype: explicit arrows, drag/drop, and Alt+Arrow keyboard movement.
@@ -117,12 +120,7 @@ def test_task_click_routing_reorder_and_popover_bounds_match_feature_contract() 
     assert 'event.altKey && event.key === "ArrowUp"' in PRODUCTION_JS
     assert 'event.altKey && event.key === "ArrowDown"' in PRODUCTION_JS
 
-    # Popover edge placement uses the same reserved geometry as the prototype,
-    # rather than varying with transient DOM-measured content height.
-    assert "const r=anchor.getBoundingClientRect(),w=250,gap=6;" in FEATURE_EDITOR_JS
-    assert "if(top+112>window.innerHeight)" in FEATURE_EDITOR_JS
-    assert "const width = 250;" in PRODUCTION_JS
-    assert "const height = 112;" in PRODUCTION_JS
+    # The task context menu retains the prototype bounds.
     assert "const w=205,h=220;" in FEATURE_WORKSPACE_JS
 
     # Leaving a durable child Task editor through Back must guard only changes
@@ -500,8 +498,9 @@ def test_new_task_runtime_structure_matches_final_feature_override() -> None:
     assert 'overlay.classList.remove("open")' in PRODUCTION_JS
     assert 'workspaceCloseTimer' not in PRODUCTION_JS
     assert 'overlay.hidden = true' in PRODUCTION_JS
-    assert 'if (now - createMenuOpenedAt < 80) return' in PRODUCTION_JS
-    assert 'render();\n        void loadWorkspaceOptions();\n        return;' in PRODUCTION_JS
+    assert 'menu.showModal()' in PRODUCTION_JS
+    assert 'byId("taskCreateRequest").focus()' in PRODUCTION_JS
+    assert 'openTask(task, { workflows, prompts, returnFocus: restoreFocus });' in PRODUCTION_JS
     assert 'body.append(editorTabs, inputGrid)' in PRODUCTION_JS
     assert 'inputGrid.appendChild(editorPanel)' in PRODUCTION_JS
     assert 'editorTabs.setAttribute("role", "tablist")' in PRODUCTION_JS

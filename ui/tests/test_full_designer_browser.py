@@ -1180,6 +1180,11 @@ flow:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         server = UIServer(ROOT, "127.0.0.1", port)
+        server.state.projects_file = project / "projects.json"
+        server.state.projects_file.write_text(
+            json.dumps([{"path": str(project), "name": "Prompt link project"}]),
+            encoding="utf-8",
+        )
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -1205,9 +1210,34 @@ flow:
                     f"http://127.0.0.1:{port}/workflow-studio-app/index.html"
                     f"?id={quote(workflow_id)}&project={project_q}"
                 )
-                page.locator('.react-flow__node[data-id="review"]').wait_for(state="attached")
-                page.locator('.react-flow__node[data-id="review"]').dblclick()
-                edit_prompt = page.get_by_role("button", name="Edit Prompt")
+                page.locator('.react-flow__node[data-id="review"]').click()
+                stage_panel = page.locator(".stage-editor-panel")
+                palette_toggle = page.locator(".palette-toggle")
+                assert palette_toggle.get_attribute("aria-expanded") == "false"
+                assert page.locator(".compact-palette .palette-command-add").count() == 0
+                palette_toggle.focus()
+                page.keyboard.press("/")
+                page.locator(".add-stage-command").wait_for(state="visible")
+                page.keyboard.press("Escape")
+                page.wait_for_function("document.activeElement?.classList.contains('palette-toggle')")
+                compact_canvas_width = page.locator(".canvas").bounding_box()["width"]
+                palette_toggle.click()
+                assert palette_toggle.get_attribute("aria-expanded") == "true"
+                assert page.locator(".palette-search").is_visible()
+                page.locator(".palette-command-add").click()
+                page.locator(".add-stage-command").wait_for(state="visible")
+                page.keyboard.press("Escape")
+                page.locator(".add-stage-command").wait_for(state="detached")
+                assert page.locator(".canvas").bounding_box()["width"] < compact_canvas_width
+                palette_toggle.click()
+                assert page.locator(".palette-search").is_hidden()
+                stage_title = stage_panel.locator("input[placeholder=review]")
+                assert stage_title.evaluate("(field) => getComputedStyle(field).fontSize") == "14px"
+                assert stage_title.bounding_box()["height"] >= 36
+                stage_title.fill("Unsaved review title")
+                page.wait_for_selector(".unsaved-badge")
+                canvas_transform = page.locator(".react-flow__viewport").evaluate("(node) => node.style.transform")
+                edit_prompt = stage_panel.get_by_role("button", name="Edit Prompt")
                 edit_prompt.wait_for(state="attached")
                 edit_prompt.click()
 
@@ -1221,6 +1251,21 @@ flow:
                 )
                 assert page.locator("#studioPromptTextarea").input_value().strip()
                 assert page.locator("#studioFileName").inner_text() == prompt["name"]
+                page.click("#returnToWorkflowButton")
+                stage_panel.locator("input[placeholder=review]").wait_for()
+                assert stage_panel.locator("input[placeholder=review]").input_value() == "Unsaved review title"
+                assert page.locator(".unsaved-badge").is_visible()
+                assert page.locator(".react-flow__viewport").evaluate("(node) => node.style.transform") == canvas_transform
+                assert "Unsaved review title" not in workflow.read_text(encoding="utf-8")
+                stage_panel.locator("footer button.primary").click()
+                page.locator(".unsaved-badge").wait_for(state="detached")
+                assert yaml.safe_load(workflow.read_text(encoding="utf-8"))["stages"]["review"]["label"] == "Unsaved review title"
+
+                stage_panel.get_by_role("button", name="Edit Prompt").click()
+                page.click("#promptUsageTab")
+                page.get_by_role("button", name="prompt-link-e2e.yaml · review", exact=True).click()
+                stage_panel.locator("input[placeholder=review]").wait_for()
+                assert stage_panel.locator("input[placeholder=review]").input_value() == "Unsaved review title"
                 browser.close()
         finally:
             server.shutdown()
@@ -1370,6 +1415,7 @@ flow:
                 "effective_model": "provider/model-x",
             }
 
+        state.backend_catalog = lambda *args, **kwargs: {"default": "qwen", "backends": ["qwen", "opencode"], "models": {}}
         state.studio_stage_test = fake_stage_test
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

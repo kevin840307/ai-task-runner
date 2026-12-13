@@ -1,11 +1,13 @@
+@import "../../static/css/typography.css";
+
 :root {
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 13px;
+  font-family: var(--ui-font);
   color: #0f172a;
   background: #f6f7fb;
 }
 * { box-sizing: border-box; }
 html, body, #root { width: 100%; height: 100%; margin: 0; }
+body { font-size: var(--ui-text-body); }
 button, input, select, textarea { font: inherit; }
 button { border: 1px solid #d9deea; background: #fff; border-radius: 9px; padding: 8px 12px; cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
@@ -110,6 +112,17 @@ button.ghost { border: 0; background: transparent; padding-left: 0; }
 
 .canvas { min-width: 0; min-height: 0; background: #f8fafc; }
 .inspector { min-width: 0; overflow: auto; background: #fff; padding: 16px; }
+.studio-body.with-stage-inspector { grid-template-columns: 220px minmax(0, 1fr) clamp(340px, 32vw, 460px); }
+.studio-body.with-compact-palette { grid-template-columns: 48px minmax(0, 1fr) clamp(340px, 32vw, 460px); }
+.palette.compact-palette { width: auto; min-width: 0; max-width: none; padding-inline: 7px; overflow: hidden; }
+.compact-palette .palette-head { margin-inline: 0; }
+.compact-palette .palette-actions { width: 100%; }
+.stage-editor-dock { min-width: 0; min-height: 0; border-left: 1px solid #dbe3ef; }
+.stage-editor-panel { height: 100%; }
+.stage-editor-panel, .stage-editor-modal {
+  overflow: hidden;
+  display: grid; grid-template-rows: auto auto minmax(0,1fr) auto;
+}
 .stage-editor-backdrop {
   position: fixed; inset: 0; z-index: 70; display: grid; place-items: center;
   padding: 28px; background: rgba(15,23,42,.28); backdrop-filter: blur(1.5px);
@@ -119,8 +132,6 @@ button.ghost { border: 0; background: transparent; padding-left: 0; }
   block-size: min(680px, calc(100dvh - 56px));
   min-block-size: min(680px, calc(100dvh - 56px));
   max-block-size: min(680px, calc(100dvh - 56px));
-  overflow: hidden;
-  display: grid; grid-template-rows: auto auto minmax(0,1fr) auto;
   border: 1px solid #dbe3ef; border-radius: 16px; box-shadow: 0 24px 70px rgba(15,23,42,.22);
 }
 .inspector-head-actions { display: flex; align-items: center; gap: 8px; }
@@ -192,6 +203,8 @@ button.ghost { border: 0; background: transparent; padding-left: 0; }
 .test-result pre { margin: 0; max-height: 260px; overflow: auto; padding: 10px; border-radius: 7px; background: #fff; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .inspector footer { margin: 10px -16px -16px; padding: 10px 16px; background: #fff; border-top: 1px solid #e5e7eb; display: flex; justify-content: space-between; gap: 10px; }
 .footer-actions { display: flex; gap: 8px; }
+.stage-editor-panel footer { flex-wrap: wrap; }
+.stage-editor-save { display: flex; align-items: center; gap: 8px; margin-inline-start: auto; }
 .draft-hint { align-self: center; color: #94a3b8; font-size: 11px; }
 
 .wf-terminal {
@@ -282,6 +295,9 @@ button.ghost { border: 0; background: transparent; padding-left: 0; }
   background: #2563eb; color: #fff; font-size: 19px; line-height: 1; box-shadow: 0 4px 10px rgba(37,99,235,.18);
 }
 .palette-command-add:hover { background: #1d4ed8; }
+.palette-actions { display: flex; align-items: center; gap: 5px; }
+.palette-toggle { flex: none; width: 30px; height: 30px; padding: 0; color: #475569; font-size: 20px; line-height: 1; }
+.compact-palette .palette-toggle { width: 100%; }
 
 .add-stage-command-backdrop {
   position: fixed; inset: 0; z-index: 80; display: grid; place-items: start center;
@@ -548,3 +564,22 @@ button.ghost { border: 0; background: transparent; padding-left: 0; }
   gap: 6px;
 }
 .workflow-draft-recovery-actions button { padding: 4px 7px; font-size: 11px; }
+
+.studio-header strong, .stage-form-section-head strong { font-size: var(--ui-text-section); }
+.inspector-head h2 { font-size: var(--ui-text-title); overflow-wrap: anywhere; }
+:is(.palette-copy strong, .add-stage-command-list strong, .fields label, .route-policy-field, .inspector-tabs button,
+  .parameter-sections button, .test-mode-tabs button) { font-size: var(--ui-text-label); }
+:is(.palette-copy small, .add-stage-command-list small, .stage-form-section-head small, .fields small, .stage-test,
+  .inspector-head-actions > span, .wf-stage > small, .wf-stage-meta span) {
+  font-size: var(--ui-text-caption);
+  line-height: var(--ui-leading-body);
+}
+.stage-form-section-head small, .fields small, .wf-stage > small { color: #475569; }
+:is(.fields, .route-policy-field) :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  font-size: var(--ui-text-body);
+  font-weight: 400;
+}
+:is(.fields, .route-policy-field) :is(input:not([type="checkbox"]):not([type="radio"]), select),
+.inspector-tabs button { min-height: var(--ui-control-height); }
+.stage-editor-panel .stage-form-section-head { flex-wrap: wrap; }
+.workflow-yaml-editor, .stage-yaml-panel textarea { font-family: var(--ui-font-mono); font-size: var(--ui-text-body); }

@@ -17,10 +17,11 @@
   </div>
   <aside class="projects">
     <div class="projects-head brandrow">
+      <button id="toggleProjectsSidebar" type="button" aria-expanded="true" aria-controls="projectsSidebarContent" aria-label="Toggle project sidebar" data-i18n-aria="projects.toggle_sidebar" data-i18n-title="projects.toggle_sidebar" title="Toggle project sidebar"><span aria-hidden="true"></span></button>
       <div class="brand"><span class="brandmark" aria-hidden="true">A</span><span>Agent Workflow</span></div>
     </div>
     <button id="openProject" class="new-project-button" type="button" title="新增 / 開啟專案" data-i18n-title="projects.add" aria-label="新增 / 開啟專案" data-i18n-aria="projects.add"><span class="button-icon" aria-hidden="true">＋</span><strong data-i18n="projects.new">新增專案</strong></button>
-    <div class="sidebar-scroll">
+    <div id="projectsSidebarContent" class="sidebar-scroll">
       <div class="navgroup-label" data-i18n="nav.work">工作</div>
       <nav class="project-nav nav-compact project-nav-work" aria-label="Application navigation">
         <button id="chatNav" class="project-nav-link active" type="button" title="任務" data-i18n-title="nav.tasks"><span class="nav-icon" aria-hidden="true">▦</span><strong>Tasks</strong></button>
@@ -46,15 +47,20 @@
 
   <main class="workspace">
     <section id="projectChatView" class="project-chat-view">
-      <header class="header">
+      <header class="header workspace-page-header">
         <div class="title-block">
           <div class="title-line"><h1 id="projectChatName">Select a project</h1></div>
           <p id="projectChatPath">Open a local project folder to begin.</p>
         </div>
-        <div class="project-chat-header-actions">
+        <div class="project-chat-header-actions workspace-header-actions">
           <select id="projectChatSessionSelect" class="project-chat-session-select" aria-label="Chat session" data-i18n-aria="chat.session"></select>
-          <button id="renameProjectChatButton" class="action-button" type="button" data-i18n="chat.rename">Rename</button>
-          <button id="deleteProjectChatButton" class="action-button danger" type="button" data-i18n="chat.delete">Delete</button>
+          <details id="projectChatSessionActions" class="project-chat-session-actions">
+            <summary id="projectChatSessionActionsToggle" aria-label="Chat actions" data-i18n-aria="chat.session_actions">⋯</summary>
+            <div class="project-chat-session-menu">
+              <button id="renameProjectChatButton" type="button" data-i18n="chat.rename">Rename</button>
+              <button id="deleteProjectChatButton" class="danger" type="button" data-i18n="chat.delete">Delete</button>
+            </div>
+          </details>
           <button id="newProjectChatButton" class="primary action-button" type="button" data-i18n="chat.new_chat">+ New Chat</button>
         </div>
       </header>
@@ -63,23 +69,49 @@
           <div id="projectChatSettingsPopover" class="project-chat-settings-popover" role="dialog" aria-label="Project Chat settings" hidden>
             <div class="project-chat-settings-head"><div><span data-i18n="chat.settings_shared">PROJECT</span><strong data-i18n="chat.settings_title">Run settings</strong></div><button id="projectChatSettingsClose" type="button" aria-label="Close settings">×</button></div>
             <div class="project-chat-settings-body">
-              <label><span><strong data-i18n="chat.workflow">Workflow</strong><small data-i18n="chat.workflow_help">Used by explicit Task flows</small></span><select id="projectChatWorkflowSelect"></select></label>
-              <label><span><strong data-i18n="chat.agent">Agent</strong><small data-i18n="chat.agent_help">Backend adapter</small></span><select id="projectChatAgentSelect"></select></label>
-              <label><span><strong data-i18n="chat.model">Model</strong><small data-i18n="chat.model_help">Native Agent registry</small></span><select id="projectChatModelSelect"></select></label>
-              <label><span><strong data-i18n="chat.reasoning">Reasoning</strong><small data-i18n="chat.reasoning_help">Native effort / model variant</small></span><select id="projectChatReasoningSelect"></select></label>
+              <label><span><strong data-i18n="chat.workflow">Workflow</strong><small data-i18n="chat.workflow_help">Used by explicit Task flows</small><small class="project-setting-source" data-preference-source="workflow"></small></span><select id="projectChatWorkflowSelect"></select></label>
+              <label><span><strong data-i18n="chat.agent">Agent</strong><small data-i18n="chat.agent_help">Backend adapter</small><small class="project-setting-source" data-preference-source="agent"></small></span><select id="projectChatAgentSelect"></select></label>
+              <label><span><strong data-i18n="chat.model">Model</strong><small data-i18n="chat.model_help">Native Agent registry</small><small class="project-setting-source" data-preference-source="model"></small></span><select id="projectChatModelSelect"></select></label>
+              <label><span><strong data-i18n="chat.reasoning">Reasoning</strong><small data-i18n="chat.reasoning_help">Native effort / model variant</small><small class="project-setting-source" data-preference-source="reasoning"></small></span><select id="projectChatReasoningSelect"></select></label>
+              <label><span><strong data-i18n="chat.mode">Mode</strong><small class="project-setting-source" data-preference-source="mode"></small></span><select id="projectChatModeSelect"></select></label>
+              <label class="project-chat-ask-setting"><span><strong data-i18n="chat.ask_enabled">Interactive questions</strong><small data-i18n="chat.ask_enabled_help">Let the Agent show a question form when it needs your input.</small><small class="project-setting-source" data-preference-source="chat_ask_enabled"></small></span><input id="projectChatAskEnabled" type="checkbox" checked></label>
+            </div>
+            <div class="project-chat-settings-footer">
+              <button id="projectChatInheritDefaults" type="button" data-i18n="settings.use_global">Use global defaults</button>
             </div>
           </div>
           <div id="projectChatMessages" class="history">
             <div id="projectChatEmptyMessages" class="project-chat-empty">
               <h2>Project Chat</h2>
-              <p>This Chat is separate from Runner Task history. Agent execution and Task creation are explicit capabilities, not automatic side effects of normal conversation.</p>
+              <p data-i18n="chat.start_hint">Ask about this project, use a Skill, or create a Goal for the Runner.</p>
+              <div class="project-chat-start-actions">
+                <button id="projectChatStartAsk" type="button" data-i18n="chat.start_ask">Ask about project</button>
+                <button id="projectChatStartSkills" type="button" data-i18n="chat.start_skills">Browse Skills</button>
+                <button id="projectChatStartGoal" type="button" data-i18n="chat.start_goal">Create Goal</button>
+              </div>
             </div>
-            <div id="projectChatLiveReply" class="message assistant" hidden><div id="projectChatLiveReplyText" class="message-body"></div></div>
+            <details id="projectChatLiveActivity" class="project-chat-activity" hidden>
+              <summary data-i18n="chat.activity">Agent activity</summary>
+              <div class="project-chat-activity-content"></div>
+            </details>
+            <div id="projectChatLiveReply" class="message assistant project-chat-answer" hidden><div id="projectChatLiveReplyText" class="message-body"></div></div>
           </div>
-          <div id="projectChatTurnStatus" class="project-chat-turn-status" hidden><span id="projectChatTurnLabel" role="status" data-i18n="chat.turn_working">Agent is working · new messages will be queued.</span><button id="projectChatStopButton" class="action-button danger" type="button" data-i18n="actions.stop">Stop</button></div>
-          <div id="projectChatQueue" class="project-chat-queue" hidden>
-            <div class="project-chat-queue-head"><div><span class="queue-badge">QUEUE</span><strong><span id="projectChatQueueCount">0</span> <span data-i18n="chat.pending">pending</span></strong></div><small>FIFO · scoped to this Chat</small></div>
-            <div id="projectChatQueueList" class="project-chat-queue-list"></div>
+          <div id="projectChatRunbar" class="project-chat-runbar" hidden>
+            <div class="project-chat-runbar-controls">
+              <div id="projectChatTurnStatus" class="project-chat-turn-status" hidden>
+                <div id="projectChatTurnLabel" role="status">
+                  <span id="projectChatStatusBadge" class="runtime-status"></span><span id="projectChatTurnDetail"></span>
+                </div>
+              </div>
+              <button id="projectChatJumpToAsk" type="button" data-i18n="runtime.jump_ask" hidden>Go to question</button>
+              <button id="projectChatQueueToggle" type="button" aria-expanded="false" aria-controls="projectChatQueue" hidden>
+                <span data-i18n="chat.queued">Queued</span><span id="projectChatQueueCount">0</span><span class="project-chat-queue-chevron" aria-hidden="true"></span>
+              </button>
+              <button id="projectChatStopButton" class="action-button danger" type="button" data-i18n="actions.stop" hidden>Stop</button>
+            </div>
+            <div id="projectChatQueue" class="project-chat-queue" hidden>
+              <div id="projectChatQueueList" class="project-chat-queue-list"></div>
+            </div>
           </div>
           <div id="projectChatComposePanel" class="compose-panel project-chat-compose">
             <div id="projectChatSuggest" class="project-chat-suggest" hidden>
@@ -90,10 +122,15 @@
               <div id="projectChatSuggestList" class="project-chat-suggest-list"></div>
             </div>
             <div class="composer-box">
-              <textarea id="projectChatInput" rows="1" placeholder="Message this Project…" data-i18n-placeholder="chat.message_placeholder" aria-label="Project Chat message"></textarea>
+              <div id="projectChatInputSlot" class="project-chat-input-slot">
+                <textarea id="projectChatInput" rows="1" placeholder="Message this Project…" data-i18n-placeholder="chat.message_placeholder" aria-label="Project Chat message"></textarea>
+                <button id="projectChatExpandInput" type="button" aria-haspopup="dialog" aria-controls="projectChatExpandedEditor" aria-label="Expand message editor" title="Expand message editor" data-i18n-aria="chat.expand_editor" data-i18n-title="chat.expand_editor">
+                  <span aria-hidden="true">⤢</span>
+                </button>
+              </div>
               <div class="composer-footer">
                 <div class="composer-left">
-                  <button id="projectChatSettingsButton" class="project-chat-settings-button" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Project settings" title="Project settings" data-i18n-aria="chat.settings_title" data-i18n-title="chat.settings_title">⚙</button>
+                  <button id="projectChatSettingsButton" class="project-chat-settings-button" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Project settings" title="Project settings" data-i18n-aria="chat.settings_title" data-i18n-title="chat.settings_title"><span aria-hidden="true">⚙</span><span id="projectChatAgentModel"></span></button>
                   <label class="project-chat-mode-quick" title="Permission / approval mode"><span data-i18n="chat.mode">Mode</span><select id="projectChatModeQuick" class="project-chat-mode-hint" aria-label="Chat mode"></select></label>
                   <button id="projectChatNewTaskButton" class="project-chat-new-task" type="button" data-i18n="chat.new_task">New Task</button>
                 </div>
@@ -108,10 +145,10 @@
     </section>
 
     <section id="tasksBoardView" class="tasks-board-page" hidden aria-label="Tasks Board">
-      <header class="header">
+      <header class="header workspace-page-header">
         <div class="title-block">
           <div class="title-line tasks-title-line">
-            <h1>Tasks</h1>
+            <h1 id="tasksBoardTitle">Tasks</h1>
             <div class="tasks-project-filter">
               <button id="tasksProjectFilterButton" class="tasks-project-trigger" type="button" aria-haspopup="true" aria-expanded="false"><span>Projects</span><strong class="stateful-content" id="tasksProjectFilterSummary">—</strong><span class="tasks-project-chevron" aria-hidden="true"></span></button>
               <div id="tasksProjectFilterMenu" class="tasks-project-menu" hidden>
@@ -120,33 +157,32 @@
               </div>
             </div>
           </div>
-          <p>Durable Task Board · lifecycle is separate from Runner runtime.</p>
         </div>
-        <div class="tasks-board-header-actions">
-          <span id="tasksRunningCount" class="tasks-running-pill">0 Running</span>
-          <button id="tasksRunningFilterButton" class="action-button" type="button" aria-pressed="false">只看執行中</button>
-          <button id="tasksNewButton" class="primary action-button" type="button">+ New</button>
+        <div class="tasks-board-header-actions workspace-header-actions">
+          <button id="tasksRunningFilterButton" class="action-button" type="button" aria-pressed="false" data-i18n-title="tasks.filter_running">
+            <span data-i18n="tasks.runtime_running">Running</span><span id="tasksRunningCount" class="tasks-running-count">0</span>
+          </button>
           <button id="tasksCurrentRuntimeButton" class="action-button" type="button">Current Runtime</button>
+          <button id="tasksNewButton" class="primary action-button" type="button">+ New</button>
         </div>
       </header>
       <div class="tasks-board-toolbar">
         <div class="tasks-board-toolbar-left">
-          <input id="tasksBoardSearch" class="tasks-board-search" type="search" placeholder="Search Task, Workflow, Prompt…" />
+          <input id="tasksBoardSearch" class="tasks-board-search workspace-search" type="search" placeholder="Search Task, Workflow, Prompt…" data-i18n-placeholder="tasks.search" data-i18n-aria="tasks.search" />
         </div>
         <div class="tasks-board-toolbar-right">
-          <span class="tasks-move-rule">Ongoing ↔ Paused 會同步 Stop / Resume；Paused / Closed → New 都會先確認</span>
           <div class="tasks-view-toggle" aria-label="Task view">
             <button type="button" class="active" data-tasks-view-mode="board" aria-pressed="true">Board</button>
             <button type="button" data-tasks-view-mode="list" aria-pressed="false">List</button>
           </div>
         </div>
       </div>
-      <div class="tasks-board-content">
+      <div class="tasks-board-content" role="region" tabindex="0" aria-labelledby="tasksBoardTitle">
         <div id="tasksBoardColumns" class="tasks-board-columns">
-          <section class="tasks-board-column" data-status="new"><div class="tasks-board-column-head"><strong>New</strong><span id="tasksBoardNewCount">0</span><button id="tasksNewColumnButton" class="tasks-column-add" type="button" aria-label="New Task">+</button></div><div id="tasksBoardNew" class="tasks-board-dropzone"></div></section>
-          <section class="tasks-board-column" data-status="ongoing"><div class="tasks-board-column-head"><strong>Ongoing</strong><span id="tasksBoardOngoingCount">0</span></div><div id="tasksBoardOngoing" class="tasks-board-dropzone"></div></section>
-          <section class="tasks-board-column" data-status="paused"><div class="tasks-board-column-head"><strong>Paused</strong><span id="tasksBoardPausedCount">0</span></div><div id="tasksBoardPaused" class="tasks-board-dropzone"></div></section>
-          <section class="tasks-board-column" data-status="closed"><div class="tasks-board-column-head"><strong>Closed</strong><span id="tasksBoardClosedCount">0</span></div><div id="tasksBoardClosed" class="tasks-board-dropzone"></div></section>
+          <section class="tasks-board-column" data-status="new"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_todo">To Do</strong><span id="tasksBoardNewCount">0</span><button id="tasksNewColumnButton" class="tasks-column-add" type="button" aria-label="New Task">+</button></div><div id="tasksBoardNew" class="tasks-board-dropzone"></div></section>
+          <section class="tasks-board-column" data-status="ongoing"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_doing">In Progress</strong><span id="tasksBoardOngoingCount">0</span></div><div id="tasksBoardOngoing" class="tasks-board-dropzone"></div></section>
+          <section class="tasks-board-column" data-status="paused"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_paused">Paused</strong><span id="tasksBoardPausedCount">0</span></div><div id="tasksBoardPaused" class="tasks-board-dropzone"></div></section>
+          <section class="tasks-board-column" data-status="closed"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_done">Done</strong><span id="tasksBoardClosedCount">0</span></div><div id="tasksBoardClosed" class="tasks-board-dropzone"></div></section>
         </div>
         <div id="tasksListView" class="tasks-list-view" hidden><div id="tasksListRows"></div></div>
         <div id="tasksBoardEmpty" class="tasks-board-empty" hidden>No Tasks match the current Project filter.</div>
@@ -163,7 +199,8 @@
         <div class="runtime-actions">
           <button id="tasksRuntimeBackButton" class="action-button" type="button">← Tasks</button>
           <button id="clearHistoryButton" class="action-button clear-history-button" type="button" title="清除聊天紀錄" data-i18n-title="history.clear" data-i18n="history.clear">清除紀錄</button>
-          <span id="statusBadge" class="runtime-badge" data-i18n="status.idle">閒置</span>
+          <span id="statusBadge" class="runtime-badge runtime-status">閒置</span>
+          <button id="runtimeOpenFailedStage" class="action-button" type="button" data-i18n="runtime.open_stage" hidden>Go to failed Stage</button>
         </div>
       </header>
 
@@ -251,25 +288,22 @@
 
     <section id="workflowView" class="workflow-page" hidden aria-label="Workflow Studio">
       <div id="workflowStudioPage" class="designer-main studio-main">
-        <header class="designer-topbar studio-topbar">
+        <header class="designer-topbar studio-topbar workspace-page-header">
           <div>
             <h1 id="assetPageTitle">Workflows</h1>
             <p id="assetPageDescription">管理可供 Project Chat 使用的 Workflow。</p>
           </div>
-          <div class="designer-topbar-actions">
+          <div class="designer-topbar-actions workspace-header-actions">
             <span id="studioLockBadge" class="designer-api-status">Checking</span>
+            <button id="generateWorkflowButton" type="button">Generate with AI</button>
             <button id="importAssetButton" type="button">Import</button>
-            <button id="generateWorkflowButton" class="primary" type="button">Generate with AI</button>
+            <button id="newWorkflowButton" class="primary" type="button">New Workflow</button>
           </div>
         </header>
         <div id="studioLockBanner" class="studio-lock-banner" hidden></div>
 
         <section class="studio-designer-body">
           <aside class="designer-sidebar studio-workflow-sidebar">
-            <div class="designer-section-row studio-list-head">
-              <div id="studioListTitle" class="designer-section-title">Workflows</div>
-              <button id="newWorkflowButton" class="mini-button" type="button" title="New asset" aria-label="Create new asset">+</button>
-            </div>
             <label class="studio-search-wrap" for="studioSearchInput">
               <span class="studio-search-icon" aria-hidden="true">⌕</span>
               <input id="studioSearchInput" class="studio-search-input" type="search" placeholder="Search workflows..." autocomplete="off" spellcheck="false" />
@@ -358,6 +392,20 @@
     </section>
   </main>
 
+  <dialog id="projectChatExpandedEditor" class="project-chat-expanded-editor" aria-labelledby="projectChatExpandedTitle">
+    <div class="project-chat-expanded-layout">
+      <header>
+        <h2 id="projectChatExpandedTitle" data-i18n="chat.expanded_title">Edit message</h2>
+        <button id="projectChatCollapseInput" type="button" data-i18n="chat.collapse_editor">Collapse</button>
+      </header>
+      <div id="projectChatExpandedInputSlot" class="project-chat-expanded-input"></div>
+      <footer>
+        <p data-i18n="chat.expanded_keys">Enter for a new line · Ctrl+Enter to send</p>
+        <button id="projectChatExpandedSend" type="button" class="primary" data-i18n="chat.send">Send</button>
+      </footer>
+    </div>
+  </dialog>
+
   <div id="promptEditorBackdrop" class="modal-backdrop" hidden>
     <div id="studioEditor" class="modal-card studio-workflow-main studio-workflow-editor prompt-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="studioFileName">
       <header class="prompt-editor-header">
@@ -368,28 +416,50 @@
           <span id="promptSyntaxBadge" class="studio-syntax-badge neutral">Jinja</span>
         </div>
         <div class="prompt-editor-actions">
-          <button id="reloadStudioButton" class="studio-secondary-action" type="button" title="Reload saved asset">Reload</button>
-          <button id="renameStudioButton" class="studio-secondary-action" type="button">Rename</button>
-          <button id="duplicateStudioButton" class="studio-secondary-action" type="button">Duplicate</button>
-          <button id="exportStudioButton" class="studio-secondary-action" type="button">Export</button>
-          <button id="deleteStudioButton" class="designer-danger studio-delete-action" type="button">Delete</button>
-          <button id="validateStudioButton" class="studio-validate-action" type="button">Validate Prompt</button>
-          <button id="saveStudioButton" class="primary studio-save-action" type="button" title="Save changes (Ctrl+S)">Save</button>
+          <div class="prompt-toolbar-group prompt-toolbar-asset">
+            <button id="returnToWorkflowButton" class="studio-secondary-action" type="button" data-i18n="prompt.return_workflow" hidden>Back to Stage</button>
+            <button id="reloadStudioButton" class="studio-secondary-action" type="button" title="Reload saved asset">Reload</button>
+            <button id="renameStudioButton" class="studio-secondary-action" type="button">Rename</button>
+            <button id="duplicateStudioButton" class="studio-secondary-action" type="button">Duplicate</button>
+            <button id="exportStudioButton" class="studio-secondary-action" type="button">Export</button>
+          </div>
+          <div class="prompt-toolbar-group prompt-toolbar-delete">
+            <button id="deleteStudioButton" class="designer-danger studio-delete-action" type="button">Delete</button>
+          </div>
+          <div class="prompt-toolbar-group prompt-toolbar-edit">
+            <button id="validateStudioButton" class="studio-validate-action" type="button">Validate Prompt</button>
+            <button id="saveStudioButton" class="primary studio-save-action" type="button" title="Save changes (Ctrl+S)">Save</button>
+          </div>
           <button id="closePromptEditorButton" class="modal-close" type="button" aria-label="Close Prompt Editor" title="Close" data-i18n-aria="studio.close_prompt" data-i18n-title="common.close">×</button>
         </div>
         <div id="studioStatus" class="studio-status" role="status" aria-live="polite" hidden></div>
       </header>
       <div id="promptEditorPanel" class="studio-prompt-panel" hidden>
         <div class="designer-template-modal-grid studio-prompt-editor-grid">
-          <label class="designer-form-row designer-template-editor-wrap studio-prompt-editor-wrap">
-            <span class="designer-label">Markdown Prompt Template</span>
-            <textarea id="studioPromptTextarea" class="designer-textarea designer-template-editor designer-template-editor-large studio-prompt-textarea-main" aria-label="Prompt template editor" placeholder="Write Markdown prompt. Use runtime tags like {{goal}}." spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
-          </label>
+          <div class="designer-form-row designer-template-editor-wrap studio-prompt-editor-wrap">
+            <div class="prompt-source-heading">
+              <label class="designer-label" for="studioPromptTextarea">Markdown Prompt Template</label>
+              <div class="prompt-find">
+                <input id="studioPromptFind" class="workspace-search" type="search" data-i18n-placeholder="prompt.find" data-i18n-aria="prompt.find" placeholder="Find in prompt" aria-label="Find in prompt" title="Ctrl+F">
+                <button id="studioPromptFindNext" type="button" data-i18n="prompt.find_next" disabled>Next</button>
+                <output id="studioPromptFindStatus" aria-live="polite"></output>
+              </div>
+            </div>
+            <div class="prompt-source">
+              <div class="prompt-line-numbers" aria-hidden="true"><pre id="studioPromptLines"></pre></div>
+              <textarea id="studioPromptTextarea" wrap="off" class="designer-textarea designer-template-editor designer-template-editor-large studio-prompt-textarea-main" aria-label="Prompt template editor" placeholder="Write Markdown prompt. Use runtime tags like {{goal}}." spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+            </div>
+          </div>
           <aside class="designer-param-panel designer-param-panel-large studio-prompt-param-panel">
-            <div class="designer-section-row"><span class="designer-label">Available Params</span></div>
-            <div id="studioPromptParamList" class="designer-param-list"></div>
-            <div class="designer-section-row prompt-used-by-head"><span class="designer-label">Used By</span></div>
-            <div id="studioPromptUsedBy" class="prompt-used-by-list"><span class="prompt-used-by-empty">Not referenced by any Workflow Stage.</span></div>
+            <div id="promptReferenceTabs" class="prompt-reference-tabs" role="tablist" aria-label="Prompt references" data-i18n-aria="prompt.references">
+              <button id="promptParamsTab" type="button" role="tab" aria-selected="true" aria-controls="studioPromptParams" data-i18n="prompt.params">Available Params</button>
+              <button id="promptUsageTab" type="button" role="tab" aria-selected="false" aria-controls="studioPromptUsedBy" tabindex="-1" data-i18n="prompt.used_by">Used By</button>
+            </div>
+            <div id="studioPromptParams" role="tabpanel" aria-labelledby="promptParamsTab">
+              <input id="studioPromptParamSearch" class="workspace-search" type="search" data-i18n-placeholder="prompt.filter_params" data-i18n-aria="prompt.filter_params" placeholder="Filter parameters" aria-label="Filter parameters">
+              <div id="studioPromptParamList" class="designer-param-list" tabindex="0"></div>
+            </div>
+            <div id="studioPromptUsedBy" class="prompt-used-by-list" role="tabpanel" aria-labelledby="promptUsageTab" tabindex="0" hidden><span class="prompt-used-by-empty">Not referenced by any Workflow Stage.</span></div>
             <div id="studioPromptDiagnostics" class="designer-template-diagnostics designer-template-diagnostics-full" hidden></div>
           </aside>
         </div>
@@ -405,13 +475,13 @@
   <div id="themePanel" class="modal-backdrop global-settings-backdrop" hidden>
     <div class="modal-card global-settings-card" role="dialog" aria-modal="true" aria-labelledby="globalSettingsTitle">
       <div class="modal-head global-settings-head">
-        <div><h2 id="globalSettingsTitle">Settings</h2><p>Global preferences shared by Chat, Tasks and Runner entry points.</p></div>
+        <div><h2 id="globalSettingsTitle" data-i18n="settings.global_title">Global settings</h2><p data-i18n="settings.global_description">Appearance, language and defaults shared across projects.</p></div>
         <button id="themeCloseButton" type="button" aria-label="關閉介面設定" title="Close" data-i18n-aria="common.close" class="modal-close">×</button>
       </div>
       <div class="global-settings-body">
         <aside class="settings-sections" role="tablist" aria-label="Settings sections">
           <button type="button" class="active" data-settings-tab="execution" role="tab" aria-selected="true" aria-controls="settingsPanelExecution"><span aria-hidden="true">↯</span><strong>Execution</strong></button>
-          <button type="button" data-settings-tab="defaults" role="tab" aria-selected="false" aria-controls="settingsPanelDefaults"><span aria-hidden="true">◉</span><strong>Defaults</strong></button>
+          <button type="button" data-settings-tab="defaults" role="tab" aria-selected="false" aria-controls="settingsPanelDefaults"><span aria-hidden="true">◉</span><strong data-i18n="settings.global_defaults">Global defaults</strong></button>
           <button type="button" data-settings-tab="interface" role="tab" aria-selected="false" aria-controls="settingsPanelInterface"><span aria-hidden="true">◫</span><strong>Interface</strong></button>
           <button type="button" data-settings-tab="language" role="tab" aria-selected="false" aria-controls="settingsPanelLanguage"><span aria-hidden="true">文</span><strong>Language</strong></button>
         </aside>
@@ -424,12 +494,13 @@
         </section>
 
         <section id="settingsPanelDefaults" class="settings-panel" data-settings-panel="defaults" role="tabpanel" hidden>
-          <div class="settings-panel-head"><span>DEFAULTS</span><h3>New Project defaults</h3><p>Copied once when a new Project is created. Existing Projects keep their own Chat settings.</p></div>
-          <label class="settings-field"><span><strong>Default Agent</strong><small>Backend adapter assigned to new Projects.</small></span><select id="globalDefaultAgent"></select></label>
+          <div class="settings-panel-head"><h3 data-i18n="settings.global_defaults">Global defaults</h3><p data-i18n="settings.inheritance_help">Projects that inherit these defaults update when you change them here.</p></div>
+          <label class="settings-field"><span><strong>Default Agent</strong><small>Backend adapter used by inheriting projects.</small></span><select id="globalDefaultAgent"></select></label>
           <label class="settings-field"><span><strong>Default Model</strong><small>Native model for the selected Agent.</small></span><select id="globalDefaultModel"></select></label>
           <label class="settings-field"><span><strong>Default Mode</strong><small>Permission / approval mode.</small></span><select id="globalDefaultMode"></select></label>
           <label class="settings-field"><span><strong>Default Reasoning</strong><small>Native reasoning effort / model variant.</small></span><select id="globalDefaultReasoning"></select></label>
-          <label class="settings-field"><span><strong>Default Workflow</strong><small>Visible Global Workflow copied into new Projects.</small></span><select id="globalDefaultWorkflow"></select></label>
+          <label class="settings-field"><span><strong>Default Workflow</strong><small>Visible Global Workflow used by inheriting projects.</small></span><select id="globalDefaultWorkflow"></select></label>
+          <label class="settings-field"><span><strong data-i18n="chat.ask_enabled">Interactive questions</strong><small data-i18n="chat.ask_enabled_help">Let the Agent show a question form when it needs your input.</small></span><input id="globalDefaultChatAsk" type="checkbox" checked></label>
         </section>
 
         <section id="settingsPanelInterface" class="settings-panel" data-settings-panel="interface" role="tabpanel" hidden>

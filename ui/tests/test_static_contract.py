@@ -90,7 +90,7 @@ class StaticContractTests(unittest.TestCase):
         self.assertIn("taskWorkspaceHeaderCreateList", self.task_workspace_js)
         self.assertIn("/api/tasks/move-existing", self.task_workspace_js)
         self.assertIn("Only standalone New Tasks can be moved", self.task_workspace_js)
-        self.assertIn("items: list ? [] : [blankItem(projectPath, defaultWorkflow)]", self.task_workspace_js)
+        self.assertIn("if (list && draft.items.length === 1) draft.items = [];", self.task_workspace_js)
         self.assertIn('if (state?.kind === "task" && items.length <= 1) return;', self.task_workspace_js)
 
     def test_ui_does_not_import_runner_core(self):
@@ -152,7 +152,8 @@ class StaticContractTests(unittest.TestCase):
 
     def test_api_errors_use_structured_contract(self):
         self.assertIn('data?.message || `HTTP ${response.status}`', self.app_js)
-        self.assertIn('error.code = String(data?.code || "http_error")', self.app_js)
+        self.assertIn('const code = String(data?.code || "http_error")', self.app_js)
+        self.assertIn('error.code = code', self.app_js)
         self.assertIn('error.retryable = Boolean(data?.retryable)', self.app_js)
         self.assertIn('error.requestId = String(data?.request_id || "")', self.app_js)
         self.assertNotIn("data.error ||", self.app_js)
@@ -298,7 +299,7 @@ class StaticContractTests(unittest.TestCase):
 
 
     def test_runtime_status_vocabulary_distinguishes_recovery_and_attention(self):
-        self.assertIn('runtime?.view?.label || runtime?.status || "Idle"', self.app_js)
+        self.assertIn('taskRuntimeStatus({ runner_runtime: runtime })', self.app_js)
         self.assertIn('status === "recovering"', self.app_js)
         self.assertIn('status === "needs_attention"', self.app_js)
         self.assertNotIn('return "Interrupted"', self.app_js)
@@ -360,7 +361,7 @@ class StaticContractTests(unittest.TestCase):
 
 
     def test_icon_only_controls_have_accessible_names_and_tooltips(self):
-        self.assertIn('id="newWorkflowButton" class="mini-button" type="button" title="New asset" aria-label="Create new asset"', self.html)
+        self.assertIn('id="newWorkflowButton" class="primary" type="button">New Workflow</button>', self.html)
         self.assertIn('id="optionsCloseButton" type="button" aria-label="Close options" title="Close options"', self.html)
         self.assertIn('id="themeCloseButton" type="button" aria-label="關閉介面設定" title="Close"', self.html)
         self.assertIn('id="validationDetailsClose" class="modal-close" type="button" aria-label="Close" title="Close"', self.html)
@@ -580,11 +581,13 @@ def test_feature_reference_sidebar_and_task_filter_geometry_stays_in_sync():
     assert ".tasks-project-check" in tasks
     assert ".tasks-project-option.selected .tasks-project-check" in tasks
     assert "grid-template-columns:repeat(4,minmax(245px,1fr))" in tasks
+    assert "grid-template-columns:repeat(2,minmax(0,1fr))" not in tasks
+    assert ".tasks-board-content{min-height:0;overflow:auto" in tasks
     assert 'id="tasksRunningCount"' in index
     assert 'id="tasksRunningFilterButton"' in index
     assert 'id="tasksNewColumnButton"' in index
-    assert 'class="tasks-move-rule"' in index
-    assert ".tasks-running-pill" in tasks
+    assert ".tasks-running-count" in tasks
+    assert 'aria-controls="projectChatQueue"' in index
     assert ".tasks-column-add" in tasks
     assert "width:30px" in chat
     assert "height:30px" in chat
@@ -610,11 +613,11 @@ def test_feature_reference_sidebar_and_task_filter_geometry_stays_in_sync():
     assert "height:55px" in workspace
     assert "padding:14px 16px" in workspace
     assert "width:30px;height:30px" in workspace
-    assert "width:250px" in workspace
-    assert ".task-create-menu-icon" in workspace
+    assert ".task-create-guide" in workspace
+    assert "max-height: calc(100dvh - 24px)" in workspace
     task_workspace_js = (static / "js" / "task-workspace.js").read_text(encoding="utf-8")
-    assert "task-create-menu-icon" in task_workspace_js
-    assert "rect.right - width" in task_workspace_js
+    assert "taskCreateRequest" in task_workspace_js
+    assert "task-create-settings" in task_workspace_js
     assert ".task-workspace-drag-grip" in workspace
     assert 'const durableWorkspaceGrip = listWorkspace && state?.kind === "task"' in task_workspace_js
     assert 'row.draggable = editable && policy.restructure !== false' in task_workspace_js

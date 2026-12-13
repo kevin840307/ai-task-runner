@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .model import WorkspaceError
+from .model import WorkspaceError, WorkspaceProjectGitSetupError
 
 LOCK_TIMEOUT_SECONDS = 8.0
 LOCK_POLL_SECONDS = 0.05
@@ -52,7 +52,14 @@ def repository_root(project_root: Path) -> Path:
     project = Path(project_root).expanduser().resolve()
     if not project.is_dir():
         raise WorkspaceError(f"Project does not exist: {project}")
-    result = git(project, "rev-parse", "--show-toplevel")
+    result = git(project, "rev-parse", "--show-toplevel", check=False)
+    if result.returncode:
+        detail = _detail(result)
+        if "not a git repository" in detail:
+            raise WorkspaceProjectGitSetupError(
+                "Select a Git project that has a checked-out branch and an initial commit."
+            )
+        raise WorkspaceError(f"Cannot resolve Git repository for Project: {project}: {detail}")
     value = result.stdout.strip()
     if not value:
         raise WorkspaceError(f"Cannot resolve Git repository for Project: {project}")
@@ -75,9 +82,15 @@ def capture_target(repo: Path) -> tuple[str, str]:
     branch = git(repo, "branch", "--show-current").stdout.strip()
     if not branch:
         raise WorkspaceError("Project checkout is detached HEAD; select a target branch before starting a Task")
-    head = git(repo, "rev-parse", "HEAD").stdout.strip()
-    branch_head = git(repo, "rev-parse", "--verify", f"refs/heads/{branch}").stdout.strip()
-    if not head or branch_head != head:
+    result = git(repo, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+    if result.returncode == 1:
+        raise WorkspaceProjectGitSetupError(
+            "The selected Git project has no initial commit on its current branch."
+        )
+    if result.returncode:
+        raise WorkspaceError(f"Cannot read the current Git commit: {_detail(result)}")
+    head = result.stdout.strip()
+    if not head or branch_head(repo, branch) != head:
         raise WorkspaceError("Project branch/HEAD changed while capturing Task target")
     return branch, head
 

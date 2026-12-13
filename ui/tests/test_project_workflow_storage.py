@@ -191,6 +191,12 @@ def test_prompt_read_exposes_workflow_stage_usages(tmp_path: Path) -> None:
     loaded = state.studio_read(prompt["item"]["id"], project)
 
     assert loaded["used_by"] == ["uses_prompt.workflow.yaml · review"]
+    assert loaded["usage_links"] == [{
+        "label": loaded["used_by"][0],
+        "workflow_id": workflow["item"]["id"],
+        "project": str(project),
+        "stage": "review",
+    }]
 
 
 

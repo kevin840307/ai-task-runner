@@ -253,7 +253,9 @@ class WorkflowStudioMixin:
             "guard": self.edit_guard(),
         }
         if kind == "prompt":
-            result["used_by"] = self._prompt_usages(path, project)
+            usages = self._prompt_usages(path, project)
+            result["used_by"] = self._prompt_usage_labels(usages)
+            result["usage_links"] = usages
         return result
 
     def studio_save(self, file_id: str, content: str, expected_hash: str, project: Path | None = None) -> dict:
@@ -1012,7 +1014,10 @@ class WorkflowStudioMixin:
             raise ValueError("Workflow references missing Prompt(s): " + "; ".join(missing[:12]))
 
     def _known_workflow_paths(self, project: Path | None = None) -> list[Path]:
-        roots = [self._global_asset_root("workflow")]
+        return [path for path, _owner in self._known_workflows_with_owner(project)]
+
+    def _known_workflows_with_owner(self, project: Path | None) -> list[tuple[Path, Path | None]]:
+        roots: list[tuple[Path, Path | None]] = [(self._global_asset_root("workflow"), None)]
         known_projects = [
             Path(row["path"]).absolute()
             for row in self.projects()
@@ -1022,11 +1027,11 @@ class WorkflowStudioMixin:
             project_path = Path(project).absolute()
             if all(path_key(project_path) != path_key(item) for item in known_projects):
                 known_projects.append(project_path)
-        roots.extend(project_asset_root(item, "workflow") for item in known_projects)
+        roots.extend((project_asset_root(item, "workflow"), item) for item in known_projects)
 
-        result: list[Path] = []
+        result: list[tuple[Path, Path | None]] = []
         seen: set[str] = set()
-        for root in roots:
+        for root, owner in roots:
             if not root.is_dir():
                 continue
             for pattern in ("*.yaml", "*.yml"):
@@ -1035,22 +1040,34 @@ class WorkflowStudioMixin:
                     key = path_key(resolved)
                     if key not in seen:
                         seen.add(key)
-                        result.append(resolved)
+                        result.append((resolved, owner))
         return result
 
-    def _prompt_usages(self, prompt_path: Path, project: Path | None = None) -> list[str]:
-        target = prompt_path.resolve()
-        usages: list[str] = []
-        for workflow in self._known_workflow_paths(project):
+    def _prompt_usages(self, prompt_path: Path, project: Path | None = None) -> list[dict[str, str]]:
+        target = path_key(prompt_path.resolve())
+        usages: dict[tuple[str, str], dict[str, str]] = {}
+        for workflow, owner in self._known_workflows_with_owner(project):
+            scope = "project" if owner is not None else "global"
+            workflow_id = self._encode_file_id(workflow, "workflow", scope)
             try:
                 content = workflow.read_text(encoding="utf-8")
             except OSError:
                 continue
             for stage, reference in self._workflow_prompt_refs(content):
                 resolved = self._resolve_prompt_reference(workflow, reference)
-                if resolved is not None and os.path.normcase(str(resolved)) == os.path.normcase(str(target)):
-                    usages.append(f"{workflow.name} · {stage}")
-        return sorted(set(usages))
+                if resolved is None or path_key(resolved) != target:
+                    continue
+                usages[workflow_id, stage] = {
+                    "label": f"{workflow.name} · {stage}",
+                    "workflow_id": workflow_id,
+                    "project": str(owner or project or ""),
+                    "stage": stage,
+                }
+        return sorted(usages.values(), key=lambda item: (item["label"], item["project"]))
+
+    @staticmethod
+    def _prompt_usage_labels(usages: list[dict[str, str]]) -> list[str]:
+        return sorted({usage["label"] for usage in usages})
 
     def studio_prompt_create(
         self,
@@ -1079,7 +1096,7 @@ class WorkflowStudioMixin:
             self._require_studio_writable(scope)
             usages = self._prompt_usages(path, project) if kind == "prompt" else []
             if usages:
-                raise ValueError("Prompt is still used by Workflow Stage(s): " + "; ".join(usages[:12]))
+                raise ValueError("Prompt is still used by Workflow Stage(s): " + "; ".join(self._prompt_usage_labels(usages)[:12]))
             try:
                 path.unlink()
             except OSError as exc:
@@ -1137,7 +1154,7 @@ class WorkflowStudioMixin:
                 if usages:
                     raise ValueError(
                         "Prompt is still referenced; update Workflow references before rename: "
-                        + "; ".join(usages[:12])
+                        + "; ".join(self._prompt_usage_labels(usages)[:12])
                     )
             raw = self._normalize_studio_asset_name(kind, name)
             root = self._asset_root(kind, scope, project)

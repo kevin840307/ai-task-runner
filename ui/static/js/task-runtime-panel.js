@@ -1,3 +1,5 @@
+import { mergeRuntimeStatus, renderRuntimeStatus, taskRuntimeStatus, validationStage } from "./runtime-status.js";
+
 function runtimeProjection(task = {}) {
   return {
     runtime: task?.runner_runtime && typeof task.runner_runtime === "object" ? task.runner_runtime : {},
@@ -63,7 +65,7 @@ function appendRefreshError(panel, tr, refreshError) {
   panel.appendChild(warning);
 }
 
-function renderRuntime({ body, task, tr, trf, refreshError }) {
+function renderRuntime({ body, task, tr, trf, refreshError, actions }) {
   if (!hasRuntimeEvidence(task)) {
     renderEmpty({ body, tr, titleKey: "task.no_runtime", titleFallback: "No Runner runtime yet" });
     return;
@@ -85,20 +87,21 @@ function renderRuntime({ body, task, tr, trf, refreshError }) {
   title.append(titleStrong, titleSmall);
   const badge = document.createElement("span");
   badge.className = "task-runtime-badge";
-  badge.textContent = String(runtime.status || run?.phase || task.status || "idle").replaceAll("_", " ");
+  renderRuntimeStatus(badge, taskRuntimeStatus(task), tr);
   head.append(title, badge);
   panel.appendChild(head);
+  if (task.status === "closed" && actions?.onMerge
+      && (run?.workspace_result?.snapshot || run?.workspace_result?.kind === "local")) {
+    const result = document.createElement("button");
+    result.type = "button";
+    result.className = "primary task-runtime-status-action";
+    result.textContent = tr("task.view_result", "View result");
+    result.onclick = actions.onMerge;
+    panel.appendChild(result);
+  }
 
-  const total = Number(runtime.total || 0);
-  const current = Number(runtime.current || 0);
-  const itemCount = Array.isArray(task.items) ? task.items.length : 0;
-  const completed = Number(task.completed_item_count || 0);
-  const progress = total > 0
-    ? String(current) + " / " + String(total)
-    : String(Math.min(completed, itemCount)) + " / " + String(itemCount);
   appendRuntimeMeta(panel, [
-    [tr("task.runtime_stage", "Stage"), String(runtime.stage || run?.phase || "—")],
-    [tr("task.runtime_progress", "Progress"), progress],
+    ...runtimeSummaryRows(task, tr),
     [tr("task.runtime_cycle", "Cycle"), runtime.cycle ? String(runtime.cycle) : "—"],
     [tr("task.runtime_task", "Task"), String(runtime.task || (run?.item_index != null ? "Item " + (Number(run.item_index) + 1) : "—"))],
     [tr("task.runtime_backend", "Backend"), String(runtime.effective_backend || runtime.backend || "—")],
@@ -135,14 +138,64 @@ function renderRuntime({ body, task, tr, trf, refreshError }) {
     panel.appendChild(note);
   }
 
-  if (runtime.last_error || run?.error) {
-    const error = document.createElement("p");
-    error.className = "task-runtime-error";
-    error.textContent = tr("task.runtime_error", "Last error") + ": " + String(runtime.last_error || run.error);
-    panel.appendChild(error);
-  }
+  appendRuntimeError(panel, task, tr);
+  appendStatusAction(panel, task, tr, actions);
   appendRefreshError(panel, tr, refreshError);
   body.appendChild(panel);
+}
+
+function runtimeSummaryRows(task, tr) {
+  const { runtime, run } = runtimeProjection(task);
+  const itemCount = Array.isArray(task.items) ? task.items.length : 0;
+  const completed = Number(task.completed_item_count || 0);
+  const total = Number(runtime.total || 0);
+  const progress = total > 0
+    ? Number(runtime.current || 0) + " / " + total
+    : Math.min(completed, itemCount) + " / " + itemCount;
+  return [
+    [tr("task.runtime_stage", "Stage"), String(runtime.stage || run?.phase || "")],
+    [tr("task.runtime_progress", "Progress"), progress],
+  ];
+}
+
+function appendRuntimeError(root, task, tr) {
+  const { runtime, run } = runtimeProjection(task);
+  const message = runtime.last_error || run?.error;
+  if (!message) return;
+  const error = document.createElement("p");
+  error.className = "task-runtime-error";
+  error.textContent = tr("task.runtime_error", "Last error") + ": " + String(message);
+  root.appendChild(error);
+}
+
+export function appendTaskRuntimeSummary(root, task, tr, actions) {
+  if (!hasRuntimeEvidence(task)) return;
+  const summary = document.createElement("section");
+  summary.className = "task-workspace-runtime-summary";
+  summary.setAttribute("aria-label", tr("task.runtime_title", "Runner Runtime"));
+  const badge = document.createElement("span");
+  badge.className = "task-runtime-badge";
+  renderRuntimeStatus(badge, taskRuntimeStatus(task), tr);
+  summary.append(badge);
+  appendRuntimeMeta(summary, runtimeSummaryRows(task, tr));
+  appendRuntimeError(summary, task, tr);
+  appendStatusAction(summary, task, tr, actions);
+  root.appendChild(summary);
+}
+
+function appendStatusAction(root, task, tr, options = {}) {
+  const status = taskRuntimeStatus(task);
+  const stage = validationStage(task);
+  if (!(status.action === "merge" && options.onMerge)
+    && !(status.action === "validation" && stage && options.onStage)) return;
+  const action = document.createElement("button");
+  action.type = "button";
+  action.className = "task-runtime-status-action";
+  action.textContent = status.action === "merge"
+    ? tr("runtime.merge_details", "View merge details")
+    : tr("runtime.open_stage", "Go to failed Stage");
+  action.onclick = status.action === "merge" ? options.onMerge : () => options.onStage(stage);
+  root.append(action);
 }
 
 function activityText(item) {
@@ -179,7 +232,7 @@ function renderOutput({ body, task, tr, refreshError }) {
   title.append(strong, small);
   const badge = document.createElement("span");
   badge.className = "task-runtime-badge";
-  badge.textContent = String(runtime.cli_status || runtime.status || "runtime").replaceAll("_", " ");
+  renderRuntimeStatus(badge, taskRuntimeStatus(task), tr);
   head.append(title, badge);
   panel.appendChild(head);
 
@@ -252,7 +305,9 @@ function renderHistory({ body, task, tr, refreshError }) {
     if (merge && typeof merge === "object" && merge.status) {
       const note = document.createElement("p");
       note.className = "task-runtime-note";
-      note.textContent = tr("task.history_delivery", "Delivery") + ": " + String(merge.status).replaceAll("_", " ");
+      const delivery = document.createElement("span");
+      renderRuntimeStatus(delivery, mergeRuntimeStatus({ run }), tr);
+      note.append(tr("task.history_delivery", "Delivery") + " ", delivery);
       row.appendChild(note);
     }
     if (run.error) {
@@ -267,9 +322,9 @@ function renderHistory({ body, task, tr, refreshError }) {
   body.appendChild(panel);
 }
 
-export function renderTaskRuntimePanel({ tab, body, task, tr, trf, refreshError = "" }) {
+export function renderTaskRuntimePanel({ tab, body, task, tr, trf, actions, refreshError = "" }) {
   if (!body || !task) return;
-  if (tab === "runtime") return renderRuntime({ body, task, tr, trf, refreshError });
+  if (tab === "runtime") return renderRuntime({ body, task, tr, trf, refreshError, actions });
   if (tab === "output") return renderOutput({ body, task, tr, refreshError });
   if (tab === "history") return renderHistory({ body, task, tr, refreshError });
 }

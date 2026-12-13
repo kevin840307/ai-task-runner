@@ -144,7 +144,7 @@ def test_project_preferences_http_api_persists_per_project(tmp_path: Path) -> No
 
 
 
-def test_new_project_copies_global_defaults_once_via_http_api(tmp_path: Path) -> None:
+def test_project_inheritance_and_overrides_via_http_api(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     project_a = repo / "existing"
     project_b = repo / "new-project"
@@ -219,7 +219,11 @@ def test_new_project_copies_global_defaults_once_via_http_api(tmp_path: Path) ->
             "new-default.yaml",
         )
 
-        # Later Global Default changes never rewrite either existing Project.
+        assert set(new_project["sources"].values()) == {"global"}
+        assert old_project["sources"]["model"] == "project"
+        assert new_project["exists"] is False
+
+        # The inheriting Project updates without overwriting its saved overrides.
         _request_json(
             f"{base}/api/settings",
             method="POST",
@@ -230,11 +234,26 @@ def test_new_project_copies_global_defaults_once_via_http_api(tmp_path: Path) ->
                     "mode": "yolo",
                     "reasoning": "max",
                     "workflow": "later.yaml",
+                    "chat_ask_enabled": False,
                 }
             },
         )
         assert server.state.project_preferences.get(project_a)["model"] == "qwen/existing"
-        assert server.state.project_preferences.get(project_b)["model"] == "openai/gpt-5.2"
+        inherited = server.state.project_preferences.get(project_b)
+        assert inherited["model"] == "qwen/new-default"
+        assert inherited["chat_ask_enabled"] is False
+        preferences_url = f"{base}/api/project/preferences"
+        saved = _request_json(preferences_url, method="POST", body={
+            "project": str(project_b), "agent": "opencode", "validators": {"later.yaml": "check.py"},
+        })
+        assert saved["model"] == "" and saved["sources"]["model"] == "agent"
+        assert saved["mode"] == inherited["mode"] and saved["sources"]["mode"] == "global"
+        reset = _request_json(preferences_url, method="POST", body={
+            "project": str(project_b), "inherit_defaults": True,
+        })
+        assert reset["model"] == "qwen/new-default"
+        assert set(reset["sources"].values()) == {"global"}
+        assert reset["validators"] == {"later.yaml": "check.py"}
     finally:
         server.shutdown()
         server.server_close()

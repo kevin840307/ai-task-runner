@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import signal
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from runner.agent.structured import json_candidates
 from runner.config.defaults import DEFAULT_AGENT_TIMEOUT
 
 from runner.agent import (
@@ -30,6 +32,30 @@ from runner.agent import (
 
 
 DEFAULT_CHAT_AGENT_TIMEOUT = DEFAULT_AGENT_TIMEOUT
+
+
+def chat_ask_envelope(text: str) -> dict | None:
+    """Identify the reserved response envelope, leaving ordinary replies intact."""
+    source = text.strip().lstrip("\ufeff")
+    fence = re.match(r"^`{3}(chat_ask|json)[^\S\n]*\n", source, re.IGNORECASE)
+    reserved_fence = bool(fence and fence[1].lower() == "chat_ask")
+    if fence:
+        if source.endswith("\n```"):
+            source = source[fence.end():-4]
+        elif reserved_fence:
+            raise ValueError("Agent Ask is missing its closing fence")
+        else:
+            return None
+    if not reserved_fence and not source.lstrip().startswith("{"):
+        return None
+    for value in json_candidates(source):
+        if isinstance(value, dict) and value.get("type") == "chat_ask":
+            if set(value) != {"type", "questions"}:
+                raise ValueError("Agent Ask envelope must contain only type and questions")
+            return value
+    if reserved_fence or re.match(r'^\{\s*"type"\s*:\s*"chat_ask"', source):
+        raise ValueError("Agent Ask is missing a valid JSON envelope")
+    return None
 
 
 class _ChatTurnCancelled(Exception):
@@ -91,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({
         "text": result.text,
         "session_id": result.session_id or args.session,
+        **({"activity": result.activity} if result.activity else {}),
     }))
     return 0
 

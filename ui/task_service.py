@@ -25,7 +25,7 @@ DELETE_REQUEST_LIMIT = 512
 RUN_REQUEST_LIMIT = 512
 LIFECYCLE_REQUEST_LIMIT = 512
 TASK_YAML_LIMIT = 256 * 1024
-COMPLETED_ITEM_PHASES = frozenset({"merged", "no_changes", "worktree_ready"})
+COMPLETED_ITEM_PHASES = frozenset({"merged", "no_changes", "worktree_ready", "local_completed"})
 _EDITABLE_ITEM_FIELDS = (
     "title",
     "prompt",
@@ -33,6 +33,7 @@ _EDITABLE_ITEM_FIELDS = (
     "workflow",
     "project",
     "workspace",
+    "backend",
     "validator",
     "ai_validator_prompt",
     "ai_validator_prompt_file",
@@ -122,7 +123,10 @@ class TaskService:
                 "restructure": can_restructure,
                 "reason": item_reason,
             })
-        retained_runtime = bool(task.get("run") or task.get("history"))
+        retained_runtime = any(
+            isinstance(record, dict) and (record.get("workspace") or {}).get("kind") != "local"
+            for record in [task.get("run"), *(task.get("history") or [])]
+        )
         cleanup = task.get("workspace_cleanup")
         cleanup_complete = (
             isinstance(cleanup, dict)
@@ -676,6 +680,19 @@ class TaskService:
                 raise ValueError("Task Run request points to stale Task state")
             return self._project_task(task)
 
+    @staticmethod
+    def _has_local_runtime(tasks: list[dict[str, Any]], except_task: str = "") -> bool:
+        return any(
+            task.get("task_id") != except_task
+            and task.get("status") in {"ongoing", "paused"}
+            and ((task.get("run") or {}).get("workspace") or {}).get("kind") == "local"
+            for task in tasks
+        )
+
+    def has_local_runtime(self, project: Path, except_task: str = "") -> bool:
+        with self._lock:
+            return self._has_local_runtime(self._load(project)["tasks"], except_task)
+
     def begin_run(
         self,
         project: Path,
@@ -714,6 +731,9 @@ class TaskService:
                 if int(existing.get("run_number") or 0) != run_number:
                     raise ValueError("request_id belongs to another Task Run")
                 return {**self._project_task(task), "duplicate": True}
+
+            if workspace.get("kind") == "local" and self._has_local_runtime(state["tasks"], task_key):
+                raise ValueError("Finish or reset the other active Task before running in this folder")
 
             status = str(task.get("status") or "")
             items = task.get("items") if isinstance(task.get("items"), list) else []

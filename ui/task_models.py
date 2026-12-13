@@ -174,6 +174,9 @@ def validate_task_draft_for_create(
             "ai_validator_prompt": ai_validator_prompt,
             "ai_validator_prompt_file": ai_validator_prompt_file,
         }
+        backend = bounded_text(raw.get("backend"), f"Task item {index + 1} Agent", 120, required=False)
+        if backend:
+            item["backend"] = backend
         if item_id:
             item["item_id"] = item_id
         items.append(item)
