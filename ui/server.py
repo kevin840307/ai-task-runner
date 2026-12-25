@@ -474,7 +474,8 @@ class Handler(SimpleHTTPRequestHandler):
                     session_id=session_id,
                 )
                 identity = self.state.project_identity(project)
-                return self._json(self.state.tasks.create(
+                create = self.state.task_runs.create_and_enqueue if body.get("run") is True else self.state.tasks.create
+                return self._json(create(
                     project,
                     draft.get("draft"),
                     request_id=str(body.get("request_id", "")),
@@ -501,7 +502,8 @@ class Handler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/tasks/create":
                 project = self._project(body)
                 identity = self.state.project_identity(project)
-                return self._json(self.state.tasks.create(
+                create = self.state.task_runs.create_and_enqueue if body.get("run") is True else self.state.tasks.create
+                return self._json(create(
                     project,
                     body.get("draft"),
                     request_id=str(body.get("request_id", "")),

@@ -138,6 +138,10 @@ Committed progress 儲存在 `.ai-task-runner` runtime state。Resume 會還原 
 - `debug/last-result.txt`；
 - bounded debug history。
 
+## 直接開啟網頁介面的指定頁面
+
+在 UI 網址後加上 `?view=tasks`、`?view=prompts`、`?view=workflows` 或 `?view=chat`。切換頁面時網址會一併更新，因此可以將目前頁面加入書籤，或透過瀏覽器上一頁與下一頁返回。
+
 ## Workflow Studio
 
 Studio 直接編輯相同 YAML。Full Designer 支援 PASS/FAIL/Handoff edge、Stage parameter、Dynamic targets 排版與單積木 Test。

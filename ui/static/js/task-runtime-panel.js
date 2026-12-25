@@ -11,6 +11,7 @@ function hasRuntimeEvidence(task = {}) {
   const { runtime, run } = runtimeProjection(task);
   return !!(
     run
+    || task.queued
     || runtime.running
     || runtime.launching
     || runtime.has_state
@@ -124,6 +125,29 @@ function renderRuntime({ body, task, tr, trf, refreshError, actions }) {
     panel.appendChild(transition);
   }
 
+  const delivery = run?.workspace_result;
+  const mergeRecovery = delivery?.recovery;
+  if (mergeRecovery || delivery?.last_merge_failure || String(run?.phase || "").startsWith("waiting_target_")) {
+    const detail = document.createElement("section");
+    detail.className = "task-runtime-note";
+    const title = document.createElement("strong");
+    title.textContent = tr("task.delivery_progress", "Delivery progress");
+    detail.appendChild(title);
+    appendRuntimeMeta(detail, [
+      [tr("task.runtime_stage", "Stage"), tr(taskRuntimeStatus(task).labelKey, taskRuntimeStatus(task).fallback)],
+      [tr("task.conflicts", "Conflicts"), (delivery?.last_merge_failure?.conflict_files || delivery?.merge?.conflict_files || []).join(", ")],
+      [tr("task.runtime_recovery", "Recovery"), mergeRecovery?.status ? tr("task.recovery_" + mergeRecovery.status, mergeRecovery.status) : ""],
+      [tr("task.runtime_updated", "Last update"), formatRuntimeTime(run?.updated_at)],
+    ]);
+    const reason = delivery?.merge?.detail || delivery?.last_merge_failure?.detail;
+    if (reason) {
+      const note = document.createElement("p");
+      note.textContent = reason;
+      detail.appendChild(note);
+    }
+    panel.appendChild(detail);
+  }
+
   const recovery = runtime.recovery && typeof runtime.recovery === "object" ? runtime.recovery : {};
   if (Object.keys(recovery).length) {
     const note = document.createElement("p");
@@ -207,8 +231,8 @@ function activityText(item) {
   ].filter(Boolean).map(String).join(" · ");
 }
 
-function renderOutput({ body, task, tr, refreshError }) {
-  const { runtime } = runtimeProjection(task);
+function renderOutput({ body, task, tr, refreshError, recoveryOutput = false }) {
+  const runtime = recoveryOutput ? task.recovery_runtime : runtimeProjection(task).runtime;
   const cliLines = Array.isArray(runtime.cli_lines) ? runtime.cli_lines.map(String).slice(-200) : [];
   const activity = Array.isArray(runtime.activity_summary)
     ? runtime.activity_summary.map(activityText).filter(Boolean).slice(-16)
@@ -220,13 +244,14 @@ function renderOutput({ body, task, tr, refreshError }) {
   }
 
   const panel = document.createElement("section");
-  panel.id = "taskWorkspaceOutputPanel";
+  panel.id = recoveryOutput ? "taskWorkspaceRecoveryOutputPanel" : "taskWorkspaceOutputPanel";
   panel.className = "task-runtime-panel";
   const head = document.createElement("div");
   head.className = "task-runtime-head";
   const title = document.createElement("div");
   const strong = document.createElement("strong");
-  strong.textContent = tr("task.output_title", "CLI Runtime");
+  strong.textContent = recoveryOutput || task.run?.phase === "conflict_recovery"
+    ? tr("task.recovery_output", "Conflict recovery output") : tr("task.output_title", "CLI Runtime");
   const small = document.createElement("small");
   small.textContent = String(runtime.cli_detail || tr("task.output_canonical", "Same canonical Runner console snapshot"));
   title.append(strong, small);
@@ -242,7 +267,7 @@ function renderOutput({ body, task, tr, refreshError }) {
     const label = document.createElement("strong");
     label.textContent = tr("task.output_activity", "AI Activity");
     const list = document.createElement("div");
-    list.id = "taskWorkspaceActivityList";
+    if (!recoveryOutput) list.id = "taskWorkspaceActivityList";
     for (const line of activity) {
       const row = document.createElement("span");
       row.textContent = line;
@@ -255,7 +280,7 @@ function renderOutput({ body, task, tr, refreshError }) {
   const output = cliLines.length ? cliLines : streamLines;
   if (output.length) {
     const pre = document.createElement("pre");
-    pre.id = "taskWorkspaceCliOutput";
+    if (!recoveryOutput) pre.id = "taskWorkspaceCliOutput";
     pre.className = "task-runtime-console";
     pre.textContent = output.join("\n");
     panel.appendChild(pre);

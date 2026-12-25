@@ -1371,6 +1371,35 @@ def test_model_plain_answer_remains_plain_for_any_user_text(tmp_path: Path, chat
     assert chat.turn_message(tmp_path, session, result["turn_id"], "assistant")["content"] == "An ordinary answer"
 
 
+@pytest.mark.parametrize(("message", "expected"), [
+    ("隨便問我一個問題", True),
+    ("隨便問我一個問題 我要看到問答框", True),
+    ("請随机问我一个问题", True),
+    ("Ask me any question", True),
+    ("請不要問我一個問題", False),
+    ("請解釋「隨便問我一個問題」這句話", False),
+])
+def test_plain_agent_question_opens_form_only_when_invited(
+    tmp_path: Path, chat_without_native_ask, message: str, expected: bool
+) -> None:
+    chat = ChatService()
+    session = chat.sessions(tmp_path)["active_session_id"]
+    question = "如果可以選一個地方旅行，你想去哪裡？"
+    service = ChatAgentService(tmp_path, runner=lambda **kwargs: {"text": question})
+    result = service.turn(
+        tmp_path, chat, session_id=session, backend="qwen", request_id="invitation", message=message,
+    )
+    ask = chat.ask(tmp_path, session)["ask"]
+    if expected:
+        assert result["status"] == "waiting_ask"
+        assert ask["questions"][0]["prompt"] == question
+        assert ask["questions"][0]["kind"] == "text"
+    else:
+        assert result["status"] == "idle"
+        assert ask is None
+        assert chat.turn_message(tmp_path, session, result["turn_id"], "assistant")["content"] == question
+
+
 def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
@@ -2346,9 +2375,11 @@ def test_chat_agent_tool_timeout_signals_then_forces_cleanup(tmp_path: Path, mon
     assert CHAT_AGENT_CANCEL_GRACE_SECONDS > 0
 
 
+@pytest.mark.parametrize("preview", ["Partial reply before stop", chr(96) * 3 + 'chat_ask\n{"type":"chat_ask"'])
 def test_chat_turn_cancel_marks_current_item_cancelled_and_runs_queued_next_turn(
     tmp_path: Path,
     monkeypatch,
+    preview: str,
 ) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
@@ -2362,8 +2393,15 @@ def test_chat_turn_cancel_marks_current_item_cancelled_and_runs_queued_next_turn
 
     monkeypatch.setattr(
         "ui.chat_agent_service.chat_features",
-        lambda *args, **kwargs: ChatFeatureSpec(),
+        lambda *args, **kwargs: ChatFeatureSpec(ask=True, ask_transport="daemon_permission_request"),
     )
+    monkeypatch.setattr("ui.chat_agent_service.ensure_native_session", lambda *args: "agent-session")
+    monkeypatch.setattr("ui.chat_agent_service.pending_native_ask", lambda *args: None)
+    activity = {
+        "text": preview,
+        "details": {"tools": [{"name": "read_file", "status": "completed"}]},
+    }
+    monkeypatch.setattr("ui.chat_agent_service.chat_activity", lambda *args: dict(activity))
 
     def fake_runner(**kwargs):
         prompt = str(kwargs["prompt"]).rsplit("\n\n", 1)[0]
@@ -2402,6 +2440,7 @@ def test_chat_turn_cancel_marks_current_item_cancelled_and_runs_queued_next_turn
     assert queued["status"] == "queued"
 
     first_cancel = service.cancel_turn(project, chat, session_id=session_id)
+    activity.clear()
     repeated_cancel = service.cancel_turn(project, chat, session_id=session_id)
     assert first_cancel["cancelled"] is True
     assert first_cancel["duplicate"] is False
@@ -2414,12 +2453,18 @@ def test_chat_turn_cancel_marks_current_item_cancelled_and_runs_queued_next_turn
     assert len(result_box["value"]["cancelled"]) == 1
     assert calls == ["first", "second"]
     assert chat.queue(project, session_id)["items"] == []
-    assert [row["content"] for row in chat.messages(project, session_id)["messages"]] == [
+    messages = chat.messages(project, session_id)["messages"]
+    kept = [preview] if preview.startswith("Partial") else []
+    assert [row["content"] for row in messages] == [
         "first",
+        *kept,
         "Agent turn cancelled.",
         "second",
         "reply second",
     ]
+    if kept:
+        assert messages[1]["role"] == "assistant"
+        assert messages[1]["activity"] == {"plan": [], "tools": [{"name": "read_file", "status": "completed"}]}
 
 
 def test_chat_turn_cancel_http_endpoint_is_non_blocking_and_idempotent(

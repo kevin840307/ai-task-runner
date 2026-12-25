@@ -51,10 +51,24 @@ def _load_main_ui_document(page, html: str) -> None:
     # Use a real HTTP origin so localStorage/history/relative fetch behave like
     # production. <base href> alone does not change about:blank's opaque origin.
     page.route(
-        "http://local.test/",
+        re.compile(r"^http://local\.test/(?:\?[^#]*)?$"),
         lambda route: route.fulfill(status=200, content_type="text/html", body=html),
     )
     page.goto("http://local.test/", wait_until="domcontentloaded")
+
+
+def _enqueue_browser_chat_message(page, project: Path, session: str, message: str) -> None:
+    assert page.evaluate(
+        """async (body) => {
+            const response = await fetch('/api/chat/turn', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            return response.ok;
+        }""",
+        {"project": str(project), "session_id": session, "message": message},
+    )
 
 
 def _install_main_ui_styles(page, static_root: Path) -> None:
@@ -223,7 +237,7 @@ def _bridge_for(state: UIState):
                     data = {
                         "session_id": session_id,
                         "items": list(queue),
-                        "dispatching": None,
+                        "dispatching": getattr(state, "_browser_chat_dispatching", {}).get(session_id),
                         "activity": getattr(state, "_browser_chat_activity", {}).get(session_id, {}),
                         "busy": busy,
                         "status": "busy" if busy else "idle",
@@ -522,7 +536,8 @@ def _bridge_for(state: UIState):
                     state._browser_last_direct_task_create_draft = json.loads(
                         json.dumps(body.get("draft"))
                     )
-                    data = state.tasks.create(
+                    create = state.task_runs.create_and_enqueue if body.get("run") is True else state.tasks.create
+                    data = create(
                         Path(body["project"]),
                         body.get("draft"),
                         request_id=str(body.get("request_id", "")),
@@ -540,7 +555,8 @@ def _bridge_for(state: UIState):
                     state._browser_last_create_from_draft = json.loads(
                         json.dumps(canonical["draft"])
                     )
-                    data = state.tasks.create(
+                    create = state.task_runs.create_and_enqueue if body.get("run") is True else state.tasks.create
+                    data = create(
                         project_path,
                         canonical["draft"],
                         request_id=str(body.get("request_id", "")),
@@ -1822,6 +1838,27 @@ def test_tasks_board_project_filter_is_local_and_parent_matches_child_project() 
             page.wait_for_function("document.querySelector('#tasksProjectFilterSummary')?.textContent === 'All Projects · 1 Tasks'")
             assert_reload_state("All Projects · 1 Tasks", board_geometry)
 
+            task = raw["tasks"][0]
+            search = page.locator("#tasksBoardSearch")
+            search.fill("Cross-project")
+            task["status"] = "ongoing"
+            task_path.write_text(json.dumps(raw), encoding="utf-8")
+            page.locator("#tasksBoardOngoing .tasks-board-card").get_by_text("Cross-project parent").wait_for()
+            assert page.locator("#tasksBoardNew .tasks-board-card").count() == 0
+            assert page.locator("#tasksRunningCount").inner_text() == "1"
+            assert search.input_value() == "Cross-project"
+            assert search.evaluate("input => input === document.activeElement")
+
+            page.click("[data-tasks-view-mode='list']")
+            task["status"] = "closed"
+            task["completed_item_count"] = 1
+            task_path.write_text(json.dumps(raw), encoding="utf-8")
+            row = page.locator(".tasks-list-data").filter(has_text="Cross-project parent")
+            row.locator(".tasks-list-progress").get_by_text("1 / 1", exact=True).wait_for()
+            assert page.locator("#tasksRunningCount").inner_text() == "0"
+            page.click("[data-tasks-view-mode='board']")
+            assert page.locator("#tasksBoardClosed .tasks-board-card").get_by_text("Cross-project parent").is_visible()
+
             page.click("#tasksProjectFilterButton")
             page.click("#tasksProjectFilterClear")
             page.wait_for_function("document.querySelector('#tasksProjectFilterSummary')?.textContent === 'No Project'")
@@ -1913,8 +1950,28 @@ def test_reload_core_task_and_project_entrypoints_have_zero_page_errors() -> Non
             _load_main_ui_document(page, html)
             install(page)
 
+            page.goto("http://local.test/?view=tasks", wait_until="domcontentloaded")
+            install(page)
+            page.locator("#tasksBoardView").wait_for(state="visible")
+            page.click("#promptNav")
+            page.wait_for_url("**/?view=prompts")
+            page.locator("#workflowView").wait_for(state="visible")
+            page.locator("#promptNav.active").wait_for()
+            page.go_back()
+            page.wait_for_url("**/?view=tasks")
+            page.locator("#tasksBoardView").wait_for(state="visible")
+            page.go_forward()
+            page.wait_for_url("**/?view=prompts")
+            page.locator("#promptNav.active").wait_for()
             page.reload(wait_until="domcontentloaded")
             install(page)
+            page.locator("#promptNav.active").wait_for()
+            page.click("#workflowNav")
+            page.wait_for_url("**/?view=workflows")
+            page.locator("#workflowNav.active").wait_for()
+            page.goto("http://local.test/?view=chat", wait_until="domcontentloaded")
+            install(page)
+            page.locator("#projectChatView").wait_for(state="visible")
 
             # Tasks + New uses the same canonical menu for Task and Task List.
             page.click("#chatNav")
@@ -2271,13 +2328,21 @@ def test_guided_task_creation_runs_and_shows_result_in_narrow_window(tmp_path: P
             return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
                 && node.scrollWidth <= node.clientWidth;
         }""")
-        submit.click()
-        page.wait_for_selector("#taskWorkspaceStartTask")
+        if uses_git:
+            submit.click()
+            page.wait_for_selector("#taskWorkspaceStartTask")
+            page.click("#taskWorkspaceStartTask")
+        else:
+            state.task_runs._auto_watch = True
+            page.click("#taskCreateSubmitAndRun")
+            page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK INFO'")
+            page.get_by_role("button", name="Runtime", exact=True).click()
         assert page.locator("#taskCreateMenu").is_hidden()
         assert page.locator("#taskWorkspacePrompt").count() == 0
-        page.click("#taskWorkspaceStartTask")
         page.wait_for_selector("#taskWorkspaceRuntimePanel")
+        page.wait_for_selector("#taskWorkspaceRuntimePanel .task-runtime-badge[data-runtime-state=running]")
         assert len(launches) == 1
+        state.task_runs._auto_watch = False
         task_id = state.tasks.list(root)["tasks"][0]["task_id"]
         worktree, sent_goal, options = launches[0]
         assert sent_goal == goal
@@ -3624,11 +3689,12 @@ def test_paused_task_locks_completed_child_and_restarts_edited_current() -> None
     _browser_unavailable(),
     reason="Playwright/Chromium unavailable outside browser CI",
 )
-def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
+def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
     static_root = Path(__file__).resolve().parents[1] / "static"
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         state = _write_fixture_repo(root)
+        monkeypatch.setattr(state.task_runs, "_ensure_watcher", lambda *_: None)
         (state.repo_root / "runner" / "assets" / "workflows" / "workflow.yaml").write_text(
             "stages: {}\nflow: []\n",
             encoding="utf-8",
@@ -4393,11 +4459,40 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.get_by_role("button", name="Dismiss", exact=True).click()
             page.wait_for_function("document.querySelectorAll('.project-chat-task-draft').length === 0")
 
+            page.evaluate("""() => {
+                const fetch = window.fetch;
+                window.fetch = async (url, options) => {
+                    if (url === '/api/chat/task-draft' && options.body.includes('browser auto')) {
+                        await new Promise((resolve) => { window.__releaseTaskDraft = resolve; });
+                    }
+                    return fetch(url, options);
+                };
+            }""")
             page.fill("#projectChatInput", "@task browser auto")
             page.click("#projectChatSendButton")
-            page.wait_for_function("document.querySelectorAll('.project-chat-task-draft').length === 1")
-            page.get_by_role("button", name="Dismiss", exact=True).click()
-            page.wait_for_function("document.querySelectorAll('.project-chat-task-draft').length === 0")
+            indicator = page.locator("#projectChatTaskActivity")
+            indicator.get_by_text("Preparing task draft…").wait_for()
+            assert indicator.evaluate("el => getComputedStyle(el, '::before').animationName") == "project-chat-spin"
+            page.evaluate("window.__releaseTaskDraft()")
+            draft = page.locator(".project-chat-task-draft")
+            draft.wait_for()
+            assert indicator.is_hidden()
+            draft.get_by_role("button", name="Create and run").click()
+            receipt = page.locator(".project-chat-task-receipt").filter(has_text="Browser generated draft").last
+            receipt.locator('[data-runtime-state="queued"]').wait_for()
+            assert page.locator("#taskWorkspaceOverlay").is_hidden()
+            task_path = state.tasks._state_path(root)
+            raw = json.loads(task_path.read_text(encoding="utf-8"))
+            task = next(row for row in raw["tasks"] if row.get("queued"))
+            task["queued"] = False
+            task["status"] = "ongoing"
+            task_path.write_text(json.dumps(raw), encoding="utf-8")
+            receipt.locator('[data-runtime-state="running"]').wait_for()
+            assert "project-chat-working" in receipt.get_attribute("class")
+            task["status"] = "closed"
+            task_path.write_text(json.dumps(raw), encoding="utf-8")
+            receipt.locator('[data-runtime-state="completed"]').wait_for()
+            assert "project-chat-working" not in receipt.get_attribute("class")
 
             page.fill("#projectChatInput", "@task mock:error")
             page.click("#projectChatSendButton")
@@ -4431,15 +4526,18 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('.project-chat-ask') !== null")
             assert page.locator(".project-chat-ask-head").get_by_text("1 / 3").is_visible()
-            assert page.locator("#projectChatStatusBadge").get_attribute("data-runtime-tone") == "warning"
+            assert page.locator("#projectChatTurnLabel, #projectChatRunbar").count() == 0
+            assert page.locator("#projectChatSendButton").inner_text() == "Answer"
+            assert page.locator("#projectChatSendButton").is_disabled()
             page.click("#projectChatJumpToAsk")
             assert page.locator(".project-chat-ask-prompt").evaluate("prompt => document.activeElement === prompt")
 
 
             # Ask and Queue are Chat-session scoped while Agent/Model/Mode remain Project scoped.
+            ask_session = state.chat_service.sessions(state.repo_root)["active_session_id"]
+
             for queued_text in ("queued while ask 1", "queued while ask 2", "queued while ask 3"):
-                page.fill("#projectChatInput", queued_text)
-                page.click("#projectChatSendButton")
+                _enqueue_browser_chat_message(page, state.repo_root, ask_session, queued_text)
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 3")
             assert [
                 node.inner_text()
@@ -4488,7 +4586,21 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
 
             page.get_by_role("button", name="Other / custom answer").click()
             page.fill(".project-chat-ask-input[aria-label='Custom answer']", "Stale custom answer")
-            page.locator(".project-chat-ask-option").filter(has_text="Safe").first.click()
+            option = page.locator(".project-chat-ask-option").filter(has_text="Safe").first
+            option.scroll_into_view_if_needed()
+            page.evaluate("""() => {
+                const pane = document.querySelector('#projectChatMessages');
+                const card = pane.querySelector('.project-chat-ask');
+                window.__askScrollCheck = [pane.scrollTop, card];
+            }""")
+            option.click()
+            assert option.get_attribute("aria-pressed") == "true"
+            assert option.evaluate("(button) => button === document.activeElement")
+            assert page.evaluate("""() => {
+                const pane = document.querySelector('#projectChatMessages');
+                const [offset, card] = window.__askScrollCheck;
+                return Math.abs(pane.scrollTop - offset) <= 1 && pane.querySelector('.project-chat-ask') === card;
+            }""")
             page.get_by_role("button", name="Other / custom answer").click()
             assert page.locator(".project-chat-ask-input[aria-label='Custom answer']").input_value() == ""
             answer_input = page.locator(".project-chat-ask-input[aria-label='Custom answer']")
@@ -4515,7 +4627,12 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.wait_for_function("document.querySelector('.project-chat-ask-head')?.textContent.includes('2 / 3')")
             page.get_by_role("button", name="Previous question", exact=True).click()
             assert page.locator(".project-chat-ask-input[aria-label='Custom answer']").input_value() == "Custom browser approach"
-            page.get_by_role("button", name="Next", exact=True).click()
+            page.fill("#projectChatInput", "Safe")
+            page.click("#projectChatSendButton")
+            page.get_by_role("button", name="Previous question", exact=True).click()
+            assert option.get_attribute("aria-pressed") == "true"
+            page.fill("#projectChatInput", "Custom browser approach")
+            page.click("#projectChatSendButton")
             page.locator(".project-chat-ask-option").filter(has_text="Queue").first.click()
             page.locator(".project-chat-ask-option").filter(has_text="Ask").first.click()
             page.get_by_role("button", name="Other / custom answer").click()
@@ -4523,9 +4640,10 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.get_by_role("button", name="Next", exact=True).click()
             page.wait_for_function("document.querySelector('.project-chat-ask-head')?.textContent.includes('3 / 3')")
             assert page.get_by_role("button", name="Submit", exact=True).is_disabled()
-            page.fill(".project-chat-ask-input[aria-label='Ask text answer']", "Browser reason")
-            assert page.get_by_role("button", name="Submit", exact=True).is_enabled()
-            page.get_by_role("button", name="Submit", exact=True).click()
+            page.fill("#projectChatInput", "Browser reason")
+            assert page.locator("#projectChatSendButton").inner_text() == "Answer"
+            page.press("#projectChatInput", "Enter")
+            assert page.locator("#projectChatInput").input_value() == ""
             page.wait_for_function("document.querySelector('.project-chat-ask') === null")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 0")
             page.wait_for_function("document.querySelector('#projectChatMessages')?.textContent.includes('Browser queued reply · queued while ask 3')")
@@ -4549,8 +4667,7 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             page.fill("#projectChatInput", "@ask-demo")
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('.project-chat-ask') !== null")
-            page.fill("#projectChatInput", "queued before cancel")
-            page.click("#projectChatSendButton")
+            _enqueue_browser_chat_message(page, state.repo_root, ask_session, "queued before cancel")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 1")
             page.locator(".project-chat-ask-actions").get_by_role("button", name="Cancel", exact=True).click()
             page.wait_for_function("document.querySelector('.project-chat-ask') === null")
@@ -4563,11 +4680,11 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
             assert page.locator("#projectChatQueue").is_hidden()
             page.click("#projectChatQueueToggle")
             assert page.locator("#projectChatQueue").is_visible()
-            assert page.locator("#projectChatTurnStatus").is_visible()
-            assert page.locator("#projectChatStopButton").is_visible()
+            assert page.locator("#projectChatSendButton").inner_text() == "Stop"
             assert page.locator("#projectChatQueueList").get_by_text("queue browser message").is_visible()
-            page.locator("#projectChatStopButton").click()
-            page.wait_for_function("document.querySelector('#projectChatTurnStatus')?.hidden === true")
+            page.locator("#projectChatSendButton").click()
+            page.wait_for_function("document.querySelector('#projectChatSendButton').textContent === 'Send'")
+            assert page.locator("#projectChatSendButton").inner_text() == "Send"
             assert page.locator("#projectChatQueueList").get_by_text("queue browser message").is_visible()
             page.locator("#projectChatQueueList .project-chat-queue-item button").filter(has_text="Edit").click()
             page.wait_for_function("document.querySelector('#projectChatQueueList .project-chat-queue-item.editing textarea') !== null")
@@ -4683,7 +4800,7 @@ def test_browser_workflow_settings_manager_and_prompt_crud() -> None:
     _browser_unavailable(),
     reason="Playwright/Chromium unavailable outside browser CI",
 )
-def test_project_chat_goal_uses_one_backend_create_run_action() -> None:
+def test_project_chat_keeps_native_goal_in_chat_and_queues_explicit_runner_request() -> None:
     static_root = Path(__file__).resolve().parents[1] / "static"
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -4722,13 +4839,10 @@ def test_project_chat_goal_uses_one_backend_create_run_action() -> None:
             page.click("#projectChatStartSkills")
             assert page.locator("#projectChatInput").input_value() == "/"
             page.locator("#projectChatSuggest").wait_for(state="visible")
-            page.click("#projectChatStartGoal")
-            assert page.locator("#projectChatInput").input_value() == "@goal "
-
             page.fill("#projectChatInput", "/qrev")
             page.locator("#projectChatSuggestList button").filter(has_text="/qreview").click()
             assert page.locator("#projectChatInput").input_value() == "/qreview "
-            for command in ("/qreview inspect this patch", "/goal Verify the patch"):
+            for command in ("/qreview inspect this patch", "/goal Verify the patch", "@goal native alias"):
                 page.fill("#projectChatInput", command)
                 page.click("#projectChatSendButton")
                 page.locator(".project-chat-message.user").get_by_text(command, exact=True).wait_for()
@@ -4737,33 +4851,24 @@ def test_project_chat_goal_uses_one_backend_create_run_action() -> None:
                 message["content"]
                 for message in state.chat_service.messages(root, chat_id)["messages"]
                 if message["role"] == "user"
-            ] == ["/qreview inspect this patch", "/goal Verify the patch"]
+            ] == ["/qreview inspect this patch", "/goal Verify the patch", "@goal native alias"]
             assert state.tasks.list(root)["tasks"] == []
 
-            page.fill("#projectChatInput", "@go")
-            page.wait_for_function("!document.querySelector('#projectChatSuggest')?.hidden")
-            goal_suggestion = page.locator("#projectChatSuggestList .project-chat-suggest-item").filter(has_text="@goal")
-            assert goal_suggestion.count() == 1
-            assert "unavailable" not in goal_suggestion.inner_text().lower()
-            page.keyboard.press("Escape")
+            # Inspect the durable queue in the fixture without spawning the CLI.
+            state.task_runs._auto_watch = False
+            page.fill("#projectChatInput", "@task-list Draft these separately")
+            page.click("#projectChatSendButton")
+            page.locator(".project-chat-task-draft").wait_for()
+            assert state.tasks.list(root)["tasks"] == []
 
-            page.fill("#projectChatInput", "@goal browser quick run")
-            page.evaluate(
-                """() => {
-                    const button = document.querySelector('#projectChatSendButton');
-                    button.click();
-                    button.click();
-                }"""
-            )
+            page.fill("#projectChatInput", "請建立並執行任務清單：Tackle both requests")
+            page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK INFO'")
             tasks = state.tasks.list(root)["tasks"]
             assert len(tasks) == 1
-            assert tasks[0]["status"] == "ongoing"
-            assert tasks[0]["run"]["phase"] == "running"
-            assert tasks[0]["items"][0]["prompt"] == "browser quick run"
-            assert page.locator("#projectChatInput").input_value() == ""
-            assert page.locator(".project-chat-task-draft").count() == 0
-            assert page.locator(".task-workspace-status-pill").get_attribute("data-runtime-state") == "doing"
+            assert tasks[0]["queued"] is True
+            assert tasks[0]["kind"] == "task_list"
+            assert page.locator("#taskWorkspaceStartTask").count() == 0
             browser.close()
 
 
@@ -4914,16 +5019,25 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             assert abs(chat_geometry["modeSelectHeight"] - 26) <= 1
 
             session = state.chat_service.sessions(root)["active_session_id"]
+            turn = "turn-" + "a" * 32
+            state._browser_chat_dispatching = {session: {"turn_id": turn}}
             state._browser_chat_busy = {session: True}
-            state._browser_chat_activity = {session: {"text": "", "tool": "", "phase": "thinking"}}
+            state._browser_chat_activity = {}
             # Reopen Chat so the current queue snapshot is loaded as on a reconnect.
             _load_main_ui_document(page, html)
             install(page)
-            page.wait_for_function("""() => document.querySelector('#projectChatTurnLabel').textContent.includes('analyzing')""")
+            assert page.locator("#projectChatTurnLabel, #projectChatRunbar").count() == 0
             assert page.locator("#projectChatLiveReply").is_hidden()
             activity_panel = page.locator("#projectChatLiveActivity")
-            activity_panel.locator("summary").click()
-            assert activity_panel.evaluate("(panel) => panel.open")
+            activity_panel.get_by_text("Agent is working", exact=False).wait_for()
+            assert "project-chat-working" in activity_panel.get_attribute("class")
+            assert activity_panel.locator("summary").evaluate(
+                "el => getComputedStyle(el, '::after').animationName"
+            ) == "project-chat-spin"
+            assert activity_panel.get_by_text("No tool activity reported.").is_visible()
+            state._browser_chat_activity[session] = {"phase": "thinking"}
+            page.get_by_text("Agent is analyzing the question", exact=False).wait_for()
+            assert activity_panel.get_by_text("The Agent has not shared a public summary.").is_visible()
             details = {
                 "plan": [{"text": "Check the project overview", "status": "in_progress"}],
                 "tools": [{"name": "read_file", "status": "in_progress"}],
@@ -4931,8 +5045,13 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             state._browser_chat_activity[session] = {"text": "**Preview reply**", "tool": "read", "details": details}
             page.locator("#projectChatLiveReplyText strong").wait_for(state="visible")
             assert page.locator("#projectChatLiveReplyText").inner_text() == "Preview reply"
-            assert "read" in page.locator("#projectChatTurnLabel").inner_text()
+            page.locator("#projectChatLiveReplyText strong").evaluate("el => { window.__previewWord = el; }")
+            state._browser_chat_activity[session]["text"] = "**Preview reply** continues smoothly"
+            page.get_by_text("continues smoothly", exact=False).wait_for()
+            assert page.locator("#projectChatLiveReplyText strong").evaluate("el => el === window.__previewWord")
             activity_panel.get_by_text("Check the project overview").wait_for(state="visible")
+            assert activity_panel.get_by_text("Analysis summary").is_visible()
+            assert activity_panel.get_by_text("Tool results").is_visible()
             assert activity_panel.get_by_text("read_file", exact=True).is_visible()
             details["tools"] = [{"name": "read_file", "status": "completed", "exit_code": 0}]
             activity_panel.get_by_text("Exit code 0", exact=False).wait_for(state="visible")
@@ -4945,12 +5064,15 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
                 "- First\n\n- Second\n\n"
                 "```python\nprint('ok')\n```\n\n"
                 "[Example](https://example.com) [Unsafe](javascript:alert(1)) <img src=x>",
+                turn_id=turn,
                 activity=details,
             )
+            state._browser_chat_dispatching.clear()
             state._browser_chat_busy[session] = False
             state._browser_chat_activity.clear()
             page.locator("#projectChatLiveReply").wait_for(state="hidden")
-            previous_activity = page.locator(".project-chat-message .project-chat-activity")
+            previous_activity = page.locator(".project-chat-message").filter(has_text="Completed activity example").locator(".project-chat-activity")
+            assert not previous_activity.evaluate("(panel) => panel.open")
             previous_activity.locator("summary").click()
             assert previous_activity.get_by_text("Exit code 0", exact=False).is_visible()
             assert previous_activity.locator("li[data-status='completed'] code").inner_text() == "read_file"
@@ -4965,6 +5087,14 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             assert answer_body.locator("img").count() == 0
             assert "<img src=x>" in answer_body.inner_text()
             assert answer_body.evaluate("(body) => getComputedStyle(body).fontSize") == "16px"
+
+            state.chat_service.append_message(root, session, "assistant", "Short reply only", turn_id="turn-" + "b" * 32)
+            _load_main_ui_document(page, html)
+            install(page)
+            short_reply = page.locator(".project-chat-message").filter(has_text="Short reply only")
+            short_reply.get_by_text("No activity reported", exact=False).wait_for()
+            short_reply.locator("summary").click()
+            assert short_reply.get_by_text("Analysis summary", exact=True).is_visible()
 
             # Build the dynamic Chat surfaces before cycling themes so every
             # palette exercises the real composer / TaskDraft / Ask / Queue.
@@ -5006,10 +5136,9 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
                 return bounds.top >= thread.top && bounds.bottom <= thread.bottom;
             }""")
             page.set_viewport_size(desktop_viewport)
-            assert page.locator("#projectChatTurnLabel").inner_text() in ("等待你回答", "Waiting for your answer")
-            assert page.locator("#projectChatTurnStatus").is_visible()
-            page.fill("#projectChatInput", "theme queue item")
-            page.click("#projectChatSendButton")
+            assert page.locator("#projectChatSendButton").inner_text() in ("回答", "Answer")
+            assert page.locator("#projectChatSendButton").is_disabled()
+            _enqueue_browser_chat_message(page, root, session, "theme queue item")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 1")
 
             page.click("#projectChatQueueToggle")
@@ -5020,7 +5149,7 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
                         const selectors = {
                             composer: '#projectChatComposePanel .composer-box',
                             ask: '.project-chat-ask',
-                            queue: '#projectChatRunbar',
+                            queue: '#projectChatQueue',
                             settings: '#projectChatSettingsPopover',
                             draft: '.project-chat-task-draft'
                         };
@@ -5196,14 +5325,17 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             assert page.locator("#projectChatAskCapability").count() == 0
             page.click("#projectChatSettingsClose")
             assert page.locator("#projectChatNewTaskButton").inner_text() == "新增任務"
-            assert page.locator("#projectChatSendButton").inner_text() == "加入佇列"
+            page.fill("#projectChatInput", "")
+            assert page.locator("#projectChatSendButton").inner_text() == "回答"
+            assert page.locator("#projectChatSendButton").is_disabled()
+            page.fill("#projectChatInput", "回覆問題")
+            assert page.locator("#projectChatSendButton").is_enabled()
+            assert page.locator("#projectChatSendButton").inner_text() == "回答"
             assert page.locator(".project-chat-task-draft-actions").get_by_role("button", name="編輯草稿").is_visible()
             assert page.locator(".project-chat-ask-option").filter(has_text="其他／自行輸入").first.is_visible()
             assert page.locator("#projectChatQueueList .project-chat-queue-item").first.get_by_role("button", name="編輯").is_visible()
             page.fill("#projectChatInput", "/")
-            page.wait_for_function("!document.querySelector('#projectChatSuggest')?.hidden")
-            assert page.locator("#projectChatSuggestTitle").inner_text() == "Agent 技能 / 指令"
-            page.keyboard.press("Escape")
+            assert page.locator("#projectChatSuggest").is_hidden()
 
             page.click("#themeButton")
             page.locator("[data-language-option='en']").click()
@@ -5218,7 +5350,9 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             assert page.locator("#projectChatAskCapability").count() == 0
             page.click("#projectChatSettingsClose")
             assert page.locator("#projectChatNewTaskButton").inner_text() == "New Task"
-            assert page.locator("#projectChatSendButton").inner_text() == "Queue"
+            page.fill("#projectChatInput", "")
+            assert page.locator("#projectChatSendButton").inner_text() == "Answer"
+            assert page.locator("#projectChatSendButton").is_disabled()
             assert page.locator(".project-chat-task-draft-actions").get_by_role("button", name="Edit Draft").is_visible()
             assert page.locator(".project-chat-ask-option").filter(has_text="Other / custom answer").first.is_visible()
             assert page.locator("#projectChatQueueList .project-chat-queue-item").first.get_by_role("button", name="Edit").is_visible()
@@ -5326,10 +5460,15 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             page.wait_for_function(
                 "document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 1"
             )
-            assert page.locator("#projectChatSendButton").inner_text() == "Queue"
-            assert "Ctrl+Q" in (page.locator("#projectChatSendButton").get_attribute("title") or "")
+            send = page.locator("#projectChatSendButton")
+            assert send.inner_text() == "Stop"
+            assert page.locator("#projectChatRunbar").count() == 0
+            input_box.fill("   ")
+            assert send.inner_text() == "Stop"
 
             input_box.fill("queued by ctrl q")
+            assert send.inner_text() == "Queue"
+            assert "Ctrl+Q" in (send.get_attribute("title") or "")
             input_box.press("Control+q")
             page.wait_for_function(
                 "document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 2"

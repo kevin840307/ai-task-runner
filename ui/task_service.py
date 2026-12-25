@@ -10,6 +10,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
+from workspace import WorkspaceBlockedError
+
 import yaml
 
 try:
@@ -78,7 +80,10 @@ class TaskService:
         if completed < 0 or completed > len(items):
             raise ValueError("Task completed_item_count is out of range")
 
-        if status == "new":
+        if task.get("queued"):
+            editable = False
+            reason = "Task is queued to run"
+        elif status == "new":
             editable = True
             reason = ""
         elif status == "paused":
@@ -236,6 +241,7 @@ class TaskService:
         *,
         request_id: str,
         project_id: str = "",
+        enqueue: bool = False,
     ) -> dict[str, Any]:
         request = str(request_id or "").strip()
         if not request:
@@ -275,6 +281,8 @@ class TaskService:
                 "created_at": now,
                 "updated_at": now,
             }
+            if enqueue:
+                task["queued"] = True
             materialized = self._uploads.materialize_items(project, items) if self._uploads else []
             state["tasks"].append(task)
             state["create_requests"][request] = task_id
@@ -284,6 +292,16 @@ class TaskService:
             if self._uploads:
                 self._uploads.finalize(project, materialized)
             return {**self._project_task(task), "duplicate": False}
+
+    def fail_queued_run(self, project: Path, task_id: str, error: str) -> None:
+        with self._lock:
+            state = self._load(project)
+            for task in state["tasks"]:
+                if task["task_id"] == task_id and task.pop("queued", False):
+                    task["queue_error"] = error
+                    task["updated_at"] = time.time()
+                    self._write(project, state)
+                    return
 
     def update(
         self,
@@ -733,7 +751,7 @@ class TaskService:
                 return {**self._project_task(task), "duplicate": True}
 
             if workspace.get("kind") == "local" and self._has_local_runtime(state["tasks"], task_key):
-                raise ValueError("Finish or reset the other active Task before running in this folder")
+                raise WorkspaceBlockedError("Finish or reset the other active Task before running in this folder")
 
             status = str(task.get("status") or "")
             items = task.get("items") if isinstance(task.get("items"), list) else []
@@ -763,6 +781,8 @@ class TaskService:
             now = time.time()
             task["status"] = "ongoing"
             task.pop("workspace_cleanup", None)
+            task.pop("queued", None)
+            task.pop("queue_error", None)
             task["run_count"] = run_number
             task["restart_required"] = False
             task["run"] = {

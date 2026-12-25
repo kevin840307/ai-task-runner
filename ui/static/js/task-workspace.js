@@ -60,6 +60,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
             <button id="taskWorkspaceHeaderMoveExisting" class="ghost" type="button">Move existing</button>
             <button id="taskWorkspaceHeaderYaml" type="button">Edit YAML</button>
             <button id="taskWorkspaceHeaderCancel" type="button">Cancel</button>
+            <button id="taskWorkspaceHeaderCreateAndRun" type="button" hidden></button>
             <button id="taskWorkspaceHeaderCreateList" class="primary" type="button">Create Task List</button>
           </div>
           <button id="taskWorkspaceExpand" class="task-workspace-expand" type="button" aria-label="Expand task workspace" aria-pressed="false" title="Expand task workspace">⤢</button>
@@ -69,6 +70,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         <footer class="task-workspace-foot">
           <button id="taskWorkspaceFooterInfo" type="button" hidden>Back to Info</button>
           <button id="taskWorkspaceFooterBack" type="button">Back</button>
+          <button id="taskWorkspaceCreateAndRun" type="button" hidden></button>
           <button id="taskWorkspaceSave" class="primary" type="button">Save draft</button>
         </footer>
       </section>`;
@@ -140,6 +142,9 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     });
     byId("taskWorkspaceFooterInfo").addEventListener("click", () => void showTaskInfoFromList());
     byId("taskWorkspaceFooterBack").addEventListener("click", () => void handleBack());
+    for (const id of ["taskWorkspaceCreateAndRun", "taskWorkspaceHeaderCreateAndRun"]) {
+      byId(id).addEventListener("click", () => void saveWorkspace(true));
+    }
     byId("taskWorkspaceSave").addEventListener("click", () => void saveWorkspace());
     byId("taskWorkspaceHeaderOpenWorkflow").addEventListener("click", () => {
       if (state?.route !== "list" || state.kind !== "task") return;
@@ -370,6 +375,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       <p class="task-create-error" role="alert" hidden></p>
       <div class="task-create-actions">
         <button id="taskCreateAdvanced" type="button" class="ghost" data-create-copy="task.create_advanced">Advanced editor</button>
+        <button id="taskCreateSubmitAndRun" type="button" data-create-copy="task.create_and_run">Create and run</button>
         <button id="taskCreateSubmit" type="button" class="primary">Create Task</button>
       </div>`;
     document.body.appendChild(menu);
@@ -380,6 +386,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     });
     byId("taskCreateAddItem").addEventListener("click", () => addCreateListItem().focus());
     byId("taskCreateAdvanced").addEventListener("click", () => openNew(readCreateOptions()));
+    byId("taskCreateSubmitAndRun").addEventListener("click", () => void submitSimpleTask(true));
     byId("taskCreateSubmit").addEventListener("click", () => void submitSimpleTask());
     byId("taskCreateClose").addEventListener("click", closeCreateMenu);
     menu.addEventListener("cancel", (event) => {
@@ -458,18 +465,18 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     };
   }
 
-  function persistNewTask(project, draft, requestId) {
+  function persistNewTask(project, draft, requestId, run = false) {
     return api("/api/tasks/create", {
       method: "POST",
-      body: JSON.stringify({ project, draft, request_id: requestId }),
+      body: JSON.stringify({ project, draft, request_id: requestId, run }),
     });
   }
 
-  async function submitSimpleTask() {
+  async function submitSimpleTask(run = false) {
     const context = createContext;
     if (!context || byId("taskCreateSubmit").disabled) return;
     const options = readCreateOptions();
-    const fingerprint = JSON.stringify([options.requests, options.workflow, options.backend, options.workspace]);
+    const fingerprint = JSON.stringify([options.requests, options.workflow, options.backend, options.workspace, run]);
     if (context.fingerprint !== fingerprint) {
       context.fingerprint = fingerprint;
       context.requestId = newRequestId("task-create");
@@ -480,7 +487,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     context.saving = true;
     renderCreateSummary();
     try {
-      const task = await persistNewTask(context.project, context.draft, context.requestId);
+      const task = await persistNewTask(context.project, context.draft, context.requestId, run);
       context.saving = false;
       closeCreateMenu();
       openTask(task, options);
@@ -519,6 +526,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     submit.textContent = tr(saving ? "task.creating" : list ? "task.create_list" : "task.create",
       saving ? "Creating…" : list ? "Create Task List" : "Create Task");
     submit.disabled = !!(loading || saving || !byId("taskCreateWorkflow").value || readCreateOptions().requests.some((value) => !value));
+    byId("taskCreateSubmitAndRun").disabled = submit.disabled;
     byId("taskCreateAdvanced").disabled = !!(loading || saving);
   }
 
@@ -767,13 +775,17 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     const yaml = byId("taskWorkspaceHeaderYaml");
     const cancel = byId("taskWorkspaceHeaderCancel");
     const create = byId("taskWorkspaceHeaderCreateList");
-    for (const button of [openWorkflowButton, add, move, yaml, cancel, create]) if (button) button.hidden = true;
+    const createAndRun = byId("taskWorkspaceHeaderCreateAndRun");
+    for (const button of [openWorkflowButton, add, move, yaml, cancel, create, createAndRun]) if (button) button.hidden = true;
 
     if (newList) {
       if (cancel) {
         cancel.hidden = false;
         cancel.textContent = tr("task.cancel", "Cancel");
       }
+      createAndRun.hidden = false;
+      createAndRun.textContent = tr("task.create_and_run", "Create and run");
+      createAndRun.disabled = !state.draft?.items?.length;
       if (create) {
         create.hidden = false;
         create.textContent = tr("task.create_list", "Create Task List");
@@ -2940,11 +2952,11 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
   }
 
   function followTaskRun(owner) {
-    if (state !== owner || owner.route !== "info" || owner.task?.status !== "ongoing") return;
+    if (state !== owner || owner.route !== "info" || (!owner.task?.queued && owner.task?.status !== "ongoing")) return;
     window.setTimeout(async () => {
       if (state !== owner || owner.route !== "info") return;
       await refreshTaskProjection();
-      if (owner.task?.status === "ongoing") followTaskRun(owner);
+      if (owner.task?.queued || owner.task?.status === "ongoing") followTaskRun(owner);
       else await onTaskChanged?.();
     }, 1500);
   }
@@ -3024,7 +3036,12 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     renderRuntimeStatus(lifecycle, taskLifecycleStatus(task.status), tr);
     status.appendChild(lifecycle);
     appendTaskRuntimeSummary(status, task, tr, runtimeActions);
-    if (String(task.status || "new") === "new") {
+    if (task.queue_error) {
+      const error = document.createElement("p");
+      error.textContent = task.queue_error;
+      status.appendChild(error);
+    }
+    if (!task.queued && String(task.status || "new") === "new") {
       const run = document.createElement("button");
       run.id = "taskWorkspaceStartTask";
       run.type = "button";
@@ -3167,12 +3184,24 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         resultCard.appendChild(publishDetail);
       }
 
-      if (Array.isArray(mergeResult?.conflict_files) && mergeResult.conflict_files.length) {
+      const conflictFiles = workspaceResult?.last_merge_failure?.conflict_files || mergeResult?.conflict_files;
+      if (Array.isArray(conflictFiles) && conflictFiles.length) {
         const conflicts = document.createElement("p");
         conflicts.id = "taskWorkspaceConflicts";
         conflicts.className = "task-workspace-result-detail";
-        conflicts.textContent = tr("task.conflicts", "Conflicts") + ": " + mergeResult.conflict_files.join(", ");
+        conflicts.textContent = tr("task.conflicts", "Conflicts") + " · " + conflictFiles.join(", ");
         resultCard.appendChild(conflicts);
+        if (workspaceResult?.recovery) {
+          const recovery = document.createElement("button");
+          recovery.type = "button";
+          recovery.textContent = tr("task.recovery_output", "Conflict recovery output");
+          recovery.onclick = () => {
+            state.tab = "output";
+            render();
+            void refreshTaskProjection();
+          };
+          resultCard.appendChild(recovery);
+        }
       } else if (mergeResult?.detail || run.error) {
         const detail = document.createElement("p");
         detail.className = "task-workspace-result-detail";
@@ -3863,6 +3892,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     shell?.classList.toggle("task-yaml-route", state.route === "yaml");
     renderShellChrome();
     renderHeaderActions();
+    const createAndRun = byId("taskWorkspaceCreateAndRun");
+    createAndRun.hidden = true;
     const footer = byId("taskWorkspaceFooterBack")?.closest("footer");
     const save = byId("taskWorkspaceSave");
     const back = byId("taskWorkspaceHeaderBack");
@@ -3977,6 +4008,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
           ? (listRoute ? tr("task.create_list", "Create Task List") : tr("task.create", "Create Task"))
           : tr("task.save_draft", "Save draft");
     byId("taskWorkspaceSave").disabled = Boolean(listRoute && creating && count === 0);
+    createAndRun.hidden = !rootCreateTask;
+    createAndRun.textContent = tr("task.create_and_run", "Create and run");
     if (yamlRoute) renderYaml(); else if (listRoute) renderList(); else renderEditor();
   }
 
@@ -4133,11 +4166,11 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     return true;
   }
 
-  async function saveWorkspace() {
+  async function saveWorkspace(run = false) {
     if (state?.route === "yaml") return applyYaml();
     if (state?.kind === "task") return saveTaskEdit();
     if (isNewTaskListChildEditor()) return saveNewTaskListChild();
-    return saveDraft();
+    return saveDraft(run);
   }
 
   async function saveTaskEdit() {
@@ -4222,7 +4255,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     }
   }
 
-  async function saveDraft() {
+  async function saveDraft(run = false) {
     if (!isDraftState()) return;
     if (state.route === "list" && !state.draft.items.length) {
       state.error = "Task List must contain at least one Task";
@@ -4242,7 +4275,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       const normalized = cloneDraft(data.draft || data);
       if (state.createOnSave) {
         const { project, workflows, prompts, createRequestId } = state;
-        const task = await persistNewTask(project, normalized, createRequestId);
+        const task = await persistNewTask(project, normalized, createRequestId, run);
         const expanded = byId("taskWorkspaceShell").classList.contains("expanded");
         openTask(task, { workflows, prompts, returnFocus: restoreFocus });
         if (expanded) setWorkspaceExpanded(true);

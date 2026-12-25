@@ -12,7 +12,7 @@ import pytest
 from runner.utils import io_path
 from ui.task_run_service import TaskRunService
 from ui.task_service import TaskService
-from workspace import PublishResult, WorkspaceError, WorkspaceManager
+from workspace import WorkspaceBlockedError, PublishResult, WorkspaceError, WorkspaceManager
 
 
 def _git(path: Path, *args: str) -> str:
@@ -332,7 +332,7 @@ def test_local_task_list_runs_in_project_with_independent_runtime_history(tmp_pa
     assert first["run"]["workspace"]["kind"] == "local"
     assert launches[0][0] == project
     assert len(launches) == 1
-    with pytest.raises(ValueError, match="other active Task"):
+    with pytest.raises(WorkspaceBlockedError, match="active.*folder"):
         service.start(project, other["task_id"], request_id="parallel-local")
 
     runtime.update(completed=True)
@@ -348,6 +348,65 @@ def test_local_task_list_runs_in_project_with_independent_runtime_history(tmp_pa
     assert closed["edit_policy"]["can_delete"]
     assert not (project / ".git").exists()
     assert not (tmp_path / "worktrees").exists()
+
+
+def _wait_for_task(service, project, task_id, predicate, timeout=12):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        task = service.get(project, task_id)
+        if predicate(task):
+            return task
+        time.sleep(0.05)
+    pytest.fail(f"Task did not reach the expected state: {task.get('status')}, {task.get('run')}")
+
+
+def test_queued_task_waits_for_local_folder_and_preserves_order(tmp_path: Path):
+    project = tmp_path / "folder"
+    project.mkdir()
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    launches = []
+    service = _service(tasks, project, runtime={}, launches=launches, stops=[], resumes=[])
+    service._read_runtime = lambda _project, **options: (
+        {"completed": not active["busy"], "running": active["busy"]}
+        if options else {"running": active["external"]}
+    )
+    active = {"busy": True, "external": True}
+    service._auto_watch = True
+    def draft(title):
+        return {"title": title, "items": [{
+            "title": title, "prompt": title, "workflow": str(project / "workflow.yaml"),
+            "project": str(project), "workspace": "auto",
+        }]}
+    first = service.create_and_enqueue(project, draft("first"), request_id="first", project_id="")
+    second = service.create_and_enqueue(project, draft("second"), request_id="second", project_id="")
+    assert first["queued"] and second["queued"] and not launches
+    active["external"] = False
+    _wait_for_task(service, project, first["task_id"], lambda row: row["status"] == "ongoing")
+    assert [entry[1] for entry in launches] == ["first"]
+    active["busy"] = False
+    _wait_for_task(service, project, second["task_id"], lambda row: row["status"] == "closed")
+    assert [entry[1] for entry in launches] == ["first", "second"]
+
+
+def test_watcher_merges_after_dirty_target_is_clean(tmp_path: Path):
+    project = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    task = _task(tasks, project, workspace="main")
+    runtime = {"running": True}
+    service = _service(tasks, project, runtime=runtime, launches=[], stops=[], resumes=[])
+    service._auto_watch = True
+    service.start(project, task["task_id"], request_id="wait-for-target")
+    original = (project / "app.txt").read_bytes()
+    (project / "app.txt").write_text("uncommitted user edit", encoding="utf-8")
+    runtime.update(running=False, completed=True)
+    _wait_for_task(service, project, task["task_id"], lambda row: row["run"]["phase"] == "waiting_target_clean")
+    assert not (project / "result.txt").exists()
+    (project / "app.txt").write_bytes(original)
+    task = _wait_for_task(service, project, task["task_id"], lambda row: row["status"] == "closed")
+    assert task["run"]["phase"] == "merged"
+    assert (project / "result.txt").read_text(encoding="utf-8") == "done\n"
 
 
 def test_http_runs_real_command_workflow_in_plain_project(tmp_path: Path):

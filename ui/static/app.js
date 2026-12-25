@@ -491,7 +491,10 @@ const taskWorkspace = createTaskWorkspaceController({
   api,
   confirmDialog,
   showError: showActionError,
-  onTaskChanged: () => tasksBoard?.refresh(),
+  onTaskChanged: () => Promise.allSettled([
+    tasksBoard?.refresh(),
+    projectChat?.refreshTaskReceipts({ force: true }),
+  ]),
   openWorkflow: openTaskWorkflow,
   openPrompts: async () => {
     await switchView("prompt");
@@ -614,7 +617,7 @@ async function loadProjects() {
   if (!state.project && state.projects.length) {
     const saved = state.preferences?.lastProject || "";
     const first = state.projects.find((p) => sameProjectPath(p.path, saved) && p.exists !== false) || state.projects.find((p) => p.exists !== false);
-    if (first) await selectProject(first);
+    if (first) await selectProject(first, { updateUrl: false });
   }
 }
 
@@ -842,7 +845,7 @@ function showEmpty() {
   $("projectName").textContent = "Select a project"; $("projectPath").textContent = "Open a local project folder to begin."; if ($("runtimeHeadline")) $("runtimeHeadline").hidden = true;
   $("summary").hidden = true; $("messages").hidden = true; $("composePanel").hidden = true; $("emptyState").hidden = false; syncProjectSwitcherPath();
 }
-async function selectProject(project) {
+async function selectProject(project, { updateUrl = true } = {}) {
   if (!project || state.projectSwitching) return;
   state.lastRuntimeSignature = "";
   const changingProject = !sameProjectPath(state.project?.path, project.path);
@@ -856,7 +859,7 @@ async function selectProject(project) {
     if (state.studioDirty && !(await confirmDiscardStudio())) return;
     clearStudioEditor();
   }
-  if ((state.view === "workflow" || state.view === "prompt") && !(await switchView("project-chat"))) return;
+  if ((state.view === "workflow" || state.view === "prompt") && !(await switchView("project-chat", { updateUrl: false }))) return;
   state.projectSwitching = true;
   setViewLoading("projectChatView", true, "Opening project…");
   if (changingProject) {
@@ -867,7 +870,7 @@ async function selectProject(project) {
     state.aiValidatorPromptWorkflowPath = "";
   }
   state.project = project; state.projectPreferences = null; state.runtime = null; state.lastStream = ""; state.runtimeStartedAt = 0; state.runtimeStoppedAt = 0; state.historyPinnedToBottom = true; state.validatorWorkflowPath = ""; $("clearHistoryButton").disabled = true;
-  await switchView("project-chat");
+  await switchView("project-chat", { updateUrl });
   if (!state.preferences) state.preferences = loadUiPreferences(); state.preferences.lastProject = project.path; saveUiPreferences();
   if ($("workflowSelect")) $("workflowSelect").innerHTML = ""; renderProjects();
   $("projectName").textContent = project.name; $("projectPath").textContent = project.path; $("emptyState").hidden = true;
@@ -1419,11 +1422,38 @@ function browseAiValidatorPrompt() {
   });
 }
 
-async function switchView(view) {
+const viewLinks = new Map([
+  ["project-chat", "chat"],
+  ["tasks", "tasks"],
+  ["tasks-runtime", "runtime"],
+  ["workflow", "workflows"],
+  ["prompt", "prompts"],
+]);
+const linkedViews = new Map([...viewLinks].map(([view, link]) => [link, view]));
+linkedViews.set("task", "tasks");
+const studioReturnParams = ["source", "studio", "return_workflow", "return_stage", "viewport", "restore_draft"];
+
+function writeViewLink(view, { replace = false, project = "" } = {}) {
+  const url = new URL(window.location.href);
+  url.searchParams.set("view", viewLinks.get(view));
+  for (const key of studioReturnParams) url.searchParams.delete(key);
+  if (project) url.searchParams.set("project", project);
+  else url.searchParams.delete("project");
+  if (url.href === window.location.href) return;
+  if (replace) window.history.replaceState(window.history.state, "", url);
+  else window.history.pushState(null, "", url);
+}
+
+function activateView(view, updateUrl) {
+  state.view = view;
+  if (updateUrl) writeViewLink(view);
+}
+
+async function switchView(view, { updateUrl = true } = {}) {
   if (view !== "prompt" && !$("promptEditorBackdrop").hidden && !(await closePromptEditor())) return false;
   if (view === "workflow" || view === "prompt") {
     const kind = view === "prompt" ? "prompt" : "workflow";
-    state.view = view;
+    activateView(view, updateUrl);
     state.studioSourceKind = kind;
     $("projectChatView").hidden = true;
     $("tasksBoardView").hidden = true;
@@ -1442,7 +1472,11 @@ async function switchView(view) {
   if ((state.view === "workflow" || state.view === "prompt") && !$("workflowGeneratorPage").hidden) { if (!(await leaveGenerateWorkflowPage())) return false; }
   if (!$("newWorkflowBackdrop").hidden && !(await closeNewWorkflowModal())) return false;
   if (view === "project-chat") {
-    state.view = "project-chat";
+    activateView("project-chat", updateUrl);
+    if (!state.project) {
+      showEmpty();
+      return true;
+    }
     $("workflowView").hidden = true;
     $("tasksBoardView").hidden = true;
     $("chatView").hidden = true;
@@ -1453,7 +1487,7 @@ async function switchView(view) {
     return true;
   }
   if (view === "tasks-runtime") {
-    state.view = "tasks-runtime";
+    activateView("tasks-runtime", updateUrl);
     $("workflowView").hidden = true;
     $("projectChatView").hidden = true;
     $("tasksBoardView").hidden = true;
@@ -1471,7 +1505,7 @@ async function switchView(view) {
     }
     return true;
   }
-  state.view = "tasks";
+  activateView("tasks", updateUrl);
   $("workflowView").hidden = true;
   $("projectChatView").hidden = true;
   $("chatView").hidden = true;
@@ -1894,22 +1928,27 @@ async function openAssetItem(item) {
   await openStudioFile(item);
 }
 
-async function restoreWorkflowStudioNavigation() {
+async function restoreViewNavigation() {
   const params = new URLSearchParams(window.location.search);
-  if (params.get("view") !== "workflow") return;
-
+  const link = (params.get("view") || "").trim().toLowerCase();
+  const legacyPrompt = link === "workflow" && params.get("source") === "prompt";
+  const view = legacyPrompt ? "prompt"
+    : linkedViews.get(link) || (viewLinks.has(link) ? link : "project-chat");
   const projectPath = params.get("project") || "";
-  if (projectPath) {
-    const project = state.projects.find((item) => sameProjectPath(item.path, projectPath));
-    if (project && !sameProjectPath(state.project?.path, project.path)) await selectProject(project);
+  const requestedProject = projectPath && state.projects.find((item) =>
+    item.exists !== false && sameProjectPath(item.path, projectPath));
+  if (requestedProject && !sameProjectPath(state.project?.path, requestedProject.path)) {
+    await selectProject(requestedProject, { updateUrl: false });
+  }
+  if (!(await switchView(view, { updateUrl: false }))) {
+    writeViewLink(state.view, { replace: true });
+    return;
   }
 
-  const source = params.get("source") === "prompt" ? "prompt" : "workflow";
-  await switchView(source);
-  await refreshStudioFiles({ force: true });
-  renderStudioFiles();
   const studioId = params.get("studio") || "";
-  if (studioId && source === "prompt") {
+  if (studioId && view === "prompt") {
+    await refreshStudioFiles({ force: true });
+    renderStudioFiles();
     const item = (state.studioFiles.prompts || []).find((row) => row.id === studioId);
     if (item) {
       await openAssetItem(item);
@@ -1921,7 +1960,7 @@ async function restoreWorkflowStudioNavigation() {
       }
     }
   }
-  window.history.replaceState({}, "", window.location.pathname);
+  if (link) writeViewLink(view, { replace: true, project: requestedProject?.path || "" });
 }
 
 function renderStudioPanels() {
@@ -2834,13 +2873,27 @@ window.addEventListener("resize", () => {
   const menu = document.querySelector(".project-action-menu.project-action-menu-portal:not([hidden])"), owner = menu ? projectMenuOwners.get(menu) : null;
   if (menu && owner?.anchor) positionProjectMenu(menu, owner.anchor);
 }); Promise.allSettled([loadGlobalSettings(), refreshBackends(), refreshWorkflowCatalog(), loadProjects()]).then(async () => {
-  await restoreWorkflowStudioNavigation();
+  await restoreViewNavigation();
   await restoreActiveWorkflowGenerator();
-}).finally(() => window.UiBootstrap?.finish?.()); refreshPromptTags(); startNonOverlappingPoll(() => state.view === "tasks-runtime" ? refreshRuntime() : Promise.resolve(), 1200, 6000); setInterval(updateRuntimeFreshness, 1000); startNonOverlappingPoll(refreshProjectStatuses, projectStatusPollDelay, projectStatusHiddenPollDelay); startNonOverlappingPoll(refreshStudioGuard, 2500, 10000);
+}).finally(() => window.UiBootstrap?.finish?.());
+refreshPromptTags();
+startNonOverlappingPoll(async () => {
+  if (state.view === "tasks-runtime") await refreshRuntime();
+  if (state.view === "tasks" && !document.hidden) await tasksBoard.refresh({ background: true });
+  if (state.view === "project-chat" && !document.hidden) await projectChat.refreshTaskReceipts();
+}, 1200, 6000);
+setInterval(updateRuntimeFreshness, 1000);
+startNonOverlappingPoll(refreshProjectStatuses, projectStatusPollDelay, projectStatusHiddenPollDelay);
+startNonOverlappingPoll(refreshStudioGuard, 2500, 10000);
+window.addEventListener("popstate", () => {
+  void restoreViewNavigation().catch((error) => showActionError(error.message, "Page loading failed"));
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   const work = [refreshProjectStatuses()];
   if (state.view === "tasks-runtime") work.push(refreshRuntime());
+  if (state.view === "tasks") work.push(tasksBoard.refresh({ background: true }));
+  if (state.view === "project-chat") work.push(projectChat.refreshTaskReceipts({ force: true }));
   if (state.view === "workflow" || state.view === "prompt") work.push(refreshStudioGuard());
   Promise.allSettled(work);
 });

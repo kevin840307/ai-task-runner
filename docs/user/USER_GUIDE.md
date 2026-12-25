@@ -138,6 +138,10 @@ Useful diagnostics include:
 - `debug/last-result.txt`;
 - bounded debug history.
 
+## Open a web UI page directly
+
+Append a view to the UI address, such as `?view=tasks`, `?view=prompts`, `?view=workflows`, or `?view=chat`. The URL updates when you switch pages, so you can bookmark the current page or return using your browser history.
+
 ## Workflow Studio
 
 Studio edits the same YAML. Full Designer supports PASS/FAIL/Handoff edges, Stage parameters, Dynamic target layout and single-Stage Test.

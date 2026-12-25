@@ -1,4 +1,5 @@
 const statuses = {
+  queued: ["info", "task.queued", "Queued"],
   idle: ["neutral", "tasks.runtime_idle", "Idle"],
   running: ["info", "tasks.runtime_running", "Running"],
   waiting_answer: ["warning", "chat.turn_waiting_answer", "Waiting for your answer"],
@@ -46,6 +47,8 @@ export function validationStage(task) {
 }
 
 export function taskRuntimeStatus(task) {
+  if (task?.queued) return runtimeStatus("queued");
+  if (task?.queue_error && !task?.run) return runtimeStatus("attention");
   const run = task?.run || {};
   const runtime = task?.runner_runtime || {};
   const merge = run.workspace_result?.merge || {};

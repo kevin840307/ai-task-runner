@@ -7,11 +7,12 @@
   },
   "interface": {
     "appearance": "system",
-    "theme": "teal",
+    "theme": "blue",
     "motion": "full"
   },
   "language": "zh-TW",
   "defaults": {
+    "chat_ask_enabled": true,
     "agent": "",
     "model": "",
     "mode": "auto",

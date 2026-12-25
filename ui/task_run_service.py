@@ -65,6 +65,7 @@ class TaskRunService:
         self._poll_interval = max(0.05, float(poll_interval))
         self._auto_watch = bool(auto_watch)
         self._watch_lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self._watching: set[tuple[str, str]] = set()
 
     def list(self, project: Path) -> dict[str, Any]:
@@ -136,6 +137,12 @@ class TaskRunService:
             "main_running": main_running,
             "options": options,
         }
+
+    def create_and_enqueue(self, project: Path, draft: Any, *, request_id: str, project_id: str) -> dict[str, Any]:
+        task = self.tasks.create(project, draft, request_id=request_id, project_id=project_id, enqueue=True)
+        if task.get("queued"):
+            self._ensure_watcher(project, task["task_id"])
+        return task
 
     def start_goal(
         self,
@@ -219,6 +226,8 @@ class TaskRunService:
             self._ensure_watcher(project, str(task_id))
             return self.get(project, str(task_id))
         task = self.tasks.get(project, task_id)
+        if task.get("queued") and request != f"queued:{task_id}":
+            return self.start(project, task_id, request_id=f"queued:{task_id}")
         items = task.get("items") if isinstance(task.get("items"), list) else []
         completed = int(task.get("completed_item_count", 0))
         if completed >= len(items):
@@ -238,25 +247,28 @@ class TaskRunService:
             )
             return self._launch_task(project, task_id, item, prepared)
 
-        run_number = int(task.get("run_count", 0)) + 1
-        settings = self._execution_settings()
-        main_running = self._main_running(project, task_id)
-        prepared = self._workspaces.prepare(
-            project,
-            task_id=task_id,
-            run_number=run_number,
-            requested_mode=str(item.get("workspace") or "auto"),
-            execution_settings=settings,
-            main_running=main_running,
-        )
-        if isinstance(prepared, LocalWorkspace) and self._read_runtime(project).get("running"):
-            raise ValueError("Stop the active runtime before running a Task in this folder")
-        attached = self.tasks.begin_run(
-            project,
-            task_id,
-            request_id=request,
-            workspace=prepared.as_dict(),
-        )
+        with self._start_lock:
+            run_number = int(task.get("run_count", 0)) + 1
+            settings = self._execution_settings()
+            main_running = self._main_running(project, task_id)
+            prepared = self._workspaces.prepare(
+                project,
+                task_id=task_id,
+                run_number=run_number,
+                requested_mode=str(item.get("workspace") or "auto"),
+                execution_settings=settings,
+                main_running=main_running,
+            )
+            if isinstance(prepared, LocalWorkspace) and (
+                self.tasks.has_local_runtime(project, task_id) or self._read_runtime(project).get("running")
+            ):
+                raise WorkspaceBlockedError("Another Task or runtime is active in this folder")
+            attached = self.tasks.begin_run(
+                project,
+                task_id,
+                request_id=request,
+                workspace=prepared.as_dict(),
+            )
         if attached.get("duplicate"):
             self._ensure_watcher(project, task_id)
             return self.get(project, task_id)
@@ -708,7 +720,7 @@ class TaskRunService:
             except (OSError, ValueError):
                 continue
             for task in rows:
-                if task.get("status") == "ongoing" and isinstance(task.get("run"), dict):
+                if task.get("queued") or (task.get("status") == "ongoing" and isinstance(task.get("run"), dict)):
                     self._ensure_watcher(project, str(task.get("task_id") or ""))
 
     def _task_agent(self, project: Path, item: dict[str, Any], preferences: dict[str, Any]) -> tuple[str, str]:
@@ -849,7 +861,7 @@ class TaskRunService:
                 result,
                 value,
             )
-        else:
+        elif current != value or (task.get("run") or {}).get("phase") != result.status:
             self.tasks.transition_run(
                 project,
                 task_id,
@@ -1227,6 +1239,13 @@ class TaskRunService:
         try:
             prepared = self._runtime_workspace(value)
             value["runner_runtime"] = self._runtime_call(self._read_runtime, prepared)
+            recovery = self._recovery_record(value)
+            if recovery.get("status") == "completed" and isinstance(recovery.get("workspace"), dict):
+                try:
+                    recovery_workspace = self._workspaces.restore_merge_source(recovery["workspace"])
+                    value["recovery_runtime"] = self._read_runtime(recovery_workspace.project_root)
+                except WorkspaceError:
+                    pass
         except Exception as exc:
             value["runner_runtime"] = {
                 "running": False,
@@ -1443,7 +1462,24 @@ class TaskRunService:
         try:
             while True:
                 try:
+                    task = self.tasks.get(project, task_id)
+                    if task.get("queued"):
+                        first = next((row for row in self.tasks.list(project)["tasks"] if row.get("queued")), None)
+                        if first and first["task_id"] != task_id:
+                            time.sleep(max(2.0, self._poll_interval))
+                            continue
+                        try:
+                            self.start(project, task_id, request_id=f"queued:{task_id}")
+                        except WorkspaceBlockedError:
+                            time.sleep(max(2.0, self._poll_interval))
+                            continue
+                        except Exception as exc:
+                            self.tasks.fail_queued_run(project, task_id, str(exc))
+                            return
                     task = self.reconcile(project, task_id)
+                except WorkspaceBlockedError:
+                    time.sleep(max(2.0, self._poll_interval))
+                    continue
                 except Exception as exc:
                     try:
                         current = self.tasks.get(project, task_id)
@@ -1463,16 +1499,12 @@ class TaskRunService:
                 phase = str(run.get("phase") or "")
                 if task.get("status") != "ongoing":
                     return
-                if phase in {
-                    "validation_required",
-                    "waiting_target_history",
-                    "waiting_target_branch",
-                    "waiting_target_workspace",
-                    "waiting_target_clean",
-                    "technical_error",
-                }:
+                if phase in {"validation_required", "technical_error"}:
                     return
-                time.sleep(self._poll_interval)
+                if phase.startswith("waiting_target_"):
+                    time.sleep(max(5.0, self._poll_interval))
+                else:
+                    time.sleep(self._poll_interval)
         finally:
             with self._watch_lock:
                 self._watching.discard(key)

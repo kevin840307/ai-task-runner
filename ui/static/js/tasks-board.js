@@ -16,6 +16,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
   let search = "";
   let runningOnly = false;
   let refreshToken = 0;
+  let refreshing = false;
   let draggedTaskId = "";
   let taskContextMenu = null;
   let taskContextTask = null;
@@ -532,6 +533,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       const button = document.createElement("button");
       button.type = "button";
       button.className = "tasks-list-row tasks-list-data" + (taskUsesWorktree(task) ? " worktree-row" : "");
+      button.dataset.taskId = String(task.task_id || "");
 
       const lifecycle = document.createElement("span");
       lifecycle.className = "tasks-list-status";
@@ -599,29 +601,46 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
     renderList();
   }
 
-  async function refresh() {
+  function backgroundRefreshBlocked() {
+    return !!draggedTaskId
+      || Boolean(taskContextMenu && !taskContextMenu.hidden)
+      || byId("tasksProjectFilterMenu")?.hidden === false
+      || byId("tasksBoardView")?.hidden;
+  }
+
+  async function refresh({ background = false } = {}) {
+    if (background && (refreshing || backgroundRefreshBlocked())) return;
     initializeSelection();
-    renderFilter();
     const token = ++refreshToken;
+    refreshing = true;
     const rows = projects();
-    if (!rows.length) {
-      tasks = [];
-      render();
-      return;
-    }
-    const results = await Promise.allSettled(rows.map(async (project) => {
-      const data = await api("/api/tasks?project=" + encodeURIComponent(project.path), { timeoutMs: 15000 });
-      return (Array.isArray(data?.tasks) ? data.tasks : []).map((task) => ({
-        ...task,
-        _project_id: projectId(project),
-        _project_name: String(project.name || project.path),
+    let results;
+    try {
+      results = await Promise.allSettled(rows.map(async (project) => {
+        const data = await api("/api/tasks?project=" + encodeURIComponent(project.path), { timeoutMs: 15000 });
+        return (Array.isArray(data?.tasks) ? data.tasks : []).map((task) => ({
+          ...task,
+          _project_id: projectId(project),
+          _project_name: String(project.name || project.path),
+        }));
       }));
-    }));
-    if (token !== refreshToken) return;
-    tasks = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
-    const failed = results.filter((result) => result.status === "rejected");
-    if (failed.length) showError?.(failed[0].reason?.message || "Task list failed", "Task Board loading failed");
+    } finally {
+      if (token === refreshToken) refreshing = false;
+    }
+    if (token !== refreshToken || (background && backgroundRefreshBlocked())) return;
+    const next = results.flatMap((result, index) => result.status === "fulfilled" ? result.value
+      : tasks.filter((task) => task._project_id === projectId(rows[index])));
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed && !background) showError?.(failed.reason?.message || "Task list failed", "Task Board loading failed");
+    if (background && JSON.stringify(next) === JSON.stringify(tasks)) return;
+
+    const focused = document.activeElement;
+    tasks = next;
     render();
+    if (background && focused?.dataset.taskId && !focused.isConnected) {
+      const root = byId(mode === "board" ? "tasksBoardColumns" : "tasksListView");
+      root?.querySelector('[data-task-id="' + CSS.escape(focused.dataset.taskId) + '"]')?.focus({ preventScroll: true });
+    }
   }
 
   function mount() {

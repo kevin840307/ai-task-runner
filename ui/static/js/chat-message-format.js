@@ -41,8 +41,7 @@ function startsBlock(line) {
   return !line.trim() || FENCE.test(line) || HEADING.test(line) || LIST.test(line) || QUOTE.test(line) || RULE.test(line);
 }
 
-export function renderChatAnswer(root, source) {
-  root.replaceChildren();
+function appendBlocks(root, source) {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   for (let index = 0; index < lines.length;) {
     const line = lines[index++];
@@ -109,4 +108,40 @@ export function renderChatAnswer(root, source) {
     appendInline(block, content.join("\n"));
     root.append(block);
   }
+}
+
+function updateReplyNodes(root, next) {
+  let current = root.firstChild;
+  for (const incoming of [...next.childNodes]) {
+    if (!current) {
+      root.append(incoming);
+      continue;
+    }
+    const following = current.nextSibling;
+    if (!current.isEqualNode(incoming)) {
+      if (current.nodeType === Node.TEXT_NODE && incoming.nodeType === Node.TEXT_NODE) {
+        if (incoming.data.startsWith(current.data)) current.appendData(incoming.data.slice(current.length));
+        else current.data = incoming.data;
+      } else if (current.nodeName === incoming.nodeName && current.nodeType === Node.ELEMENT_NODE
+        && current.attributes.length === incoming.attributes.length
+        && [...incoming.attributes].every(({ name, value }) => current.getAttribute(name) === value)) {
+        updateReplyNodes(current, incoming);
+      } else {
+        current.replaceWith(incoming);
+      }
+    }
+    current = following;
+  }
+  while (current) {
+    const following = current.nextSibling;
+    current.remove();
+    current = following;
+  }
+}
+
+export function renderChatAnswer(root, source, { streaming = false } = {}) {
+  const content = document.createDocumentFragment();
+  appendBlocks(content, source);
+  if (streaming) updateReplyNodes(root, content);
+  else root.replaceChildren(content);
 }

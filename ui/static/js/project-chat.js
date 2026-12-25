@@ -1,5 +1,5 @@
-import { renderRuntimeStatus, runtimeStatus } from "./runtime-status.js";
 import { renderChatAnswer } from "./chat-message-format.js";
+import { renderRuntimeStatus, taskRuntimeStatus } from "./runtime-status.js";
 
 const CHAT_DRAFT_PREFIX = "ai-task-runner.chat-draft.v1:";
 
@@ -14,6 +14,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   let activeSessionId = "";
   let composerRevision = 0;
   let eventCursor = 0;
+  let lastChatSync = 0;
   let preferences = {};
   let agentCapabilities = [];
   let runnerCapabilities = [];
@@ -21,10 +22,13 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   let runnerCapabilitiesError = "";
   let suggestionIndex = 0;
   const taskDraftsBySession = new Map();
+  const taskOperations = new Map();
+  const taskReceipts = new Map();
+  let renderedMessageScope = "";
   let queueItems = [];
   let queueBusy = false;
   let activeActivity = null;
-  const expandedActivity = new Set();
+  const activityExpansion = new Map();
   let turnCancelPending = false;
   let queuePollTimer = 0;
   let runningQueuePoll = null;
@@ -40,6 +44,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   let askAnswers = {};
   let askError = "";
   let askVersion = 0;
+  let submittingAsk = null;
   let preferenceAction = Promise.resolve();
 
   const byId = (id) => document.getElementById(id);
@@ -106,6 +111,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     if (sessionId === activeSessionId) return;
     setComposerExpanded(false);
     activeSessionId = sessionId;
+    renderedMessageScope = "";
     queueExpanded = false;
     messageRows = [];
     setComposerValue(readComposerDraft(composerDraftKey()));
@@ -488,7 +494,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const retry = byId("projectChatSuggestRetry");
     if (!panel || !list) return;
     const context = suggestionQuery();
-    if (context === null || byId("projectChatExpandedEditor")?.open) {
+    if (activeAsk || context === null || byId("projectChatExpandedEditor")?.open) {
       panel.hidden = true;
       return;
     }
@@ -616,7 +622,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
 
   function scheduleQueuePoll() {
     clearQueuePoll();
-    if (!queueBusy || !project || !activeSessionId) return;
+    if ((!queueBusy && !activeAsk) || !project || !activeSessionId) return;
     const expectedProject = projectPath();
     const expectedSession = activeSessionId;
     if (runningQueuePoll?.project === expectedProject && runningQueuePoll.session === expectedSession) return;
@@ -626,69 +632,70 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       const poll = { project: expectedProject, session: expectedSession };
       runningQueuePoll = poll;
       try {
-        const [events] = await Promise.allSettled([refreshChatEvents(), refreshQueue(), refreshAsk()]);
-        if (!queueBusy && events.status === "rejected" && projectPath() === expectedProject && activeSessionId === expectedSession) {
-          await refreshMessages().catch(() => {});
+        const wasBusy = queueBusy;
+        await refreshQueue().catch(() => {});
+        if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
+        const now = performance.now();
+        if (now - lastChatSync >= 900 || (wasBusy && !queueBusy)) {
+          lastChatSync = now;
+          const [events] = await Promise.allSettled([refreshChatEvents(), refreshAsk()]);
+          if (!queueBusy && events.status === "rejected" && projectPath() === expectedProject && activeSessionId === expectedSession) {
+            await refreshMessages().catch(() => {});
+          }
         }
       } finally {
         if (runningQueuePoll === poll) runningQueuePoll = null;
         if (projectPath() === expectedProject && activeSessionId === expectedSession) scheduleQueuePoll();
       }
-    }, 900);
+    }, activeAsk ? 900 : 350);
   }
 
   function renderStartActions() {
     const input = byId("projectChatInput");
     const ask = byId("projectChatStartAsk");
     const skills = byId("projectChatStartSkills");
-    const goal = byId("projectChatStartGoal");
     if (ask) ask.disabled = !project;
     if (skills) skills.disabled = !project || (!!input?.value.trim() && !suggestionQuery());
-    if (goal) goal.disabled = !project || !runnerCapabilities.some(isGoalSuggestion);
   }
 
-  function isGoalSuggestion(item) {
-    return item.token === "@goal" && item.enabled && item.user_invocable;
-  }
-
-  function renderRunbar() {
-    const bar = byId("projectChatRunbar");
-    const status = byId("projectChatTurnStatus");
+  function renderQueueControls() {
     const toggle = byId("projectChatQueueToggle");
     const list = byId("projectChatQueue");
     const pending = queueItems.length > 0;
-    const waiting = activeAsk?.status === "waiting";
-    const active = queueBusy || waiting;
-    const jump = byId("projectChatJumpToAsk");
-    if (jump) jump.hidden = !waiting;
     if (!pending) queueExpanded = false;
-    bar.hidden = !active && !pending;
-    status.hidden = !active;
     toggle.hidden = !pending;
     toggle.setAttribute("aria-expanded", String(queueExpanded));
     list.hidden = !pending || !queueExpanded;
   }
 
+  function renderComposerAction() {
+    const input = byId("projectChatInput");
+    const waiting = activeAsk?.status === "waiting";
+    const answering = waiting && submittingAsk?.id === activeAsk.ask_id;
+    const hasText = !!input?.value.trim();
+    const stopping = !waiting && queueBusy && !hasText;
+    const label = waiting ? tr("chat.answer", "Answer") : stopping
+      ? tr("actions.stop", "Stop")
+      : queueBusy ? tr("chat.queue", "Queue") : tr("chat.send", "Send");
+    for (const button of [byId("projectChatSendButton"), byId("projectChatExpandedSend")]) {
+      if (!button) continue;
+      button.disabled = !project || !activeSessionId || (waiting && (!hasText || answering)) || (stopping && turnCancelPending);
+      button.setAttribute("aria-busy", String(answering || (stopping && turnCancelPending)));
+      button.classList.toggle("danger", stopping);
+      button.classList.toggle("primary", !stopping);
+      button.textContent = label;
+      button.title = waiting || stopping ? label
+        : queueBusy ? tr("chat.queue_hint", "Queue for next turn (Ctrl+Q)") : tr("chat.send_hint", "Send message");
+    }
+  }
+
   function renderTurnState() {
-    const stop = byId("projectChatStopButton");
-    const sendButtons = [byId("projectChatSendButton"), byId("projectChatExpandedSend")];
     const input = byId("projectChatInput");
     if (!queueBusy) turnCancelPending = false;
-    renderRunbar();
+    byId("projectChatJumpToAsk").hidden = activeAsk?.status !== "waiting";
+    renderQueueControls();
     renderChatActivity();
-    if (stop) {
-      stop.hidden = !queueBusy;
-      stop.disabled = !project || !activeSessionId || turnCancelPending;
-    }
-    for (const send of sendButtons) {
-      if (!send) continue;
-      send.disabled = !project || !activeSessionId;
-      send.setAttribute("aria-busy", String(queueBusy));
-      send.textContent = queueBusy ? tr("chat.queue", "Queue") : tr("chat.send", "Send");
-      if (send.id === "projectChatSendButton") {
-        send.title = queueBusy ? tr("chat.queue_hint", "Queue for next turn (Ctrl+Q)") : tr("chat.send_hint", "Send message");
-      }
-    }
+    renderComposerAction();
     if (input) input.disabled = !project || !activeSessionId;
     const expand = byId("projectChatExpandInput");
     if (expand) expand.disabled = !project || !activeSessionId;
@@ -703,15 +710,19 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     };
   }
 
-  function renderActivityPanel(panel, details) {
+  function renderActivityPanel(panel, details, status = "") {
     const { plan, tools } = activityRows(details);
     const summary = panel.querySelector("summary");
-    const label = tr("chat.activity", "Agent activity");
-    summary.textContent = tools.length
-      ? label + " · " + trf("chat.activity_tool_count", { count: tools.length }, "{count} tools") : label;
+    const label = tr("chat.activity", "Analysis & tools");
+    const count = tools.length === 1
+      ? tr("chat.activity_one_tool", "1 tool")
+      : tools.length ? trf("chat.activity_tool_count", { count: tools.length }, "{count} tools") : "";
+    const caption = [label, status || count].filter(Boolean).join(" · ");
+    if (summary.textContent !== caption) summary.textContent = caption;
     const content = panel.querySelector(".project-chat-activity-content");
     const sections = [
-      ["plan", tr("chat.activity_plan", "Plan summary"), plan.map((row) => [row.text, row.status, []])],
+      ["plan", tr("chat.activity_plan", "Analysis summary"), plan.map((row) => [row.text, row.status, []]),
+        tr("chat.activity_no_summary", "The Agent has not shared a public summary.")],
       ["tools", tr("chat.activity_tools", "Tool results"), tools.map((row) => {
         const outcome = [];
         if (Number.isInteger(row.exit_code)) {
@@ -721,7 +732,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
           outcome.push(trf("chat.activity_files", { count: row.files_changed }, "{count} files changed"));
         }
         return [row.name, row.status, outcome];
-      })],
+      }), tr("chat.activity_no_tools", "No tool activity reported.")],
     ];
     const statusLabels = {
       pending: tr("chat.activity_pending", "Pending"),
@@ -729,21 +740,21 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       completed: tr("chat.activity_completed", "Completed"),
       failed: tr("chat.activity_failed", "Failed"),
     };
-    const empty = tr("chat.activity_waiting", "Waiting for a published plan or tool activity.");
-    const noPlan = tr("chat.activity_no_plan", "The Agent has not published a plan.");
-    const snapshot = JSON.stringify([sections, statusLabels, empty, noPlan]);
+    const snapshot = JSON.stringify([sections, statusLabels]);
     if (panel.dataset.snapshot === snapshot) return;
     panel.dataset.snapshot = snapshot;
     content.replaceChildren();
-    if (!plan.length && tools.length) {
-      const note = document.createElement("p");
-      note.textContent = noPlan;
-      content.append(note);
-    }
-    for (const [kind, title, rows] of sections) {
-      if (!rows.length) continue;
+    for (const [kind, title, rows, emptyText] of sections) {
       const heading = document.createElement("strong");
       heading.textContent = title;
+      content.append(heading);
+      if (!rows.length) {
+        const note = document.createElement("p");
+        note.className = "project-chat-activity-empty";
+        note.textContent = emptyText;
+        content.append(note);
+        continue;
+      }
       const list = document.createElement("ul");
       for (const [name, status, outcome] of rows) {
         const item = document.createElement("li");
@@ -756,18 +767,18 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         item.append(nameNode, result);
         list.append(item);
       }
-      content.append(heading, list);
+      content.append(list);
     }
-    if (!content.childElementCount) content.textContent = empty;
   }
 
-  function rememberActivityExpansion(panel, turn) {
-    if (panel.open) expandedActivity.add(turn);
-    else expandedActivity.delete(turn);
+  function trackActivityExpansion(panel, turn) {
+    panel.querySelector("summary").onclick = () => {
+      if (turn) activityExpansion.set(turn, !panel.open);
+    };
   }
 
   function addCompletedActivity(message, item) {
-    if (!message.activity) return;
+    if (message.role !== "assistant" || (!message.turn_id && !message.activity)) return;
     const panel = document.createElement("details");
     panel.className = "project-chat-activity";
     panel.append(document.createElement("summary"));
@@ -775,59 +786,62 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     content.className = "project-chat-activity-content";
     panel.append(content);
     const turn = message.turn_id || message.message_id;
-    panel.open = expandedActivity.has(turn);
-    panel.ontoggle = () => rememberActivityExpansion(panel, turn);
-    renderActivityPanel(panel, message.activity);
+    const { plan, tools } = activityRows(message.activity);
+    const hasDetails = plan.length > 0 || tools.length > 0;
+    panel.open = activityExpansion.get(turn) ?? hasDetails;
+    trackActivityExpansion(panel, turn);
+    renderActivityPanel(panel, message.activity, hasDetails ? "" : tr("chat.activity_none", "No activity reported"));
     item.append(panel);
   }
 
   function renderChatActivity() {
-    let activity = queueBusy && activeActivity?.project === projectPath()
+    const activity = activeActivity?.project === projectPath()
       && activeActivity.session === activeSessionId ? activeActivity : null;
-    if (activity?.turn && messageRows.some((row) => row.role === "assistant" && row.turn_id === activity.turn)) {
-      activity = null;
-    }
     const waiting = activeAsk?.status === "waiting";
-    const badge = byId("projectChatStatusBadge");
-    if (badge) renderRuntimeStatus(badge, runtimeStatus(waiting ? "waiting_answer" : "running"), tr);
-    const detail = byId("projectChatTurnDetail");
-    if (detail) {
-      detail.textContent = waiting ? ""
-        : activity?.tool
-        ? trf("chat.turn_using_tool", { tool: activity.tool }, "Agent is using {tool}")
-        : activity?.phase === "thinking"
-        ? tr("chat.turn_thinking", "Agent is analyzing the question")
-        : activity?.text
-        ? tr("chat.turn_responding", "Agent is writing a reply")
-        : "";
-    }
+    const turn = activity?.turn || activeAsk?.turn_id || "";
+    const replySaved = turn && messageRows.some((row) => row.role === "assistant" && row.turn_id === turn);
+    const live = (queueBusy || waiting) && !replySaved;
+    const history = byId("projectChatMessages");
+    const height = history.scrollHeight;
+    const follow = !waiting && height - history.scrollTop - history.clientHeight < 96;
     const panel = byId("projectChatLiveActivity");
-    if (panel) {
-      const turn = activity?.turn || "";
-      if (panel.dataset.turn !== turn) {
-        panel.dataset.turn = turn;
-        panel.open = expandedActivity.has(turn);
+    const visibilityChanged = panel.hidden !== !live;
+    if (visibilityChanged || panel.dataset.turn !== turn) {
+      if (turn && live && !panel.hidden && !panel.dataset.turn && !panel.open) {
+        activityExpansion.set(turn, false);
       }
-      panel.ontoggle = () => rememberActivityExpansion(panel, panel.dataset.turn || "");
-      panel.hidden = !activity;
-      if (activity) renderActivityPanel(panel, activity.details);
+      panel.dataset.turn = turn;
+      panel.open = live && (activityExpansion.get(turn) ?? true);
+      trackActivityExpansion(panel, turn);
+    }
+    panel.hidden = !live;
+    panel.classList.toggle("project-chat-working", live && !waiting);
+    if (live) {
+      const status = waiting ? tr("chat.turn_waiting_answer", "Waiting for your answer")
+        : activity?.phase === "thinking" ? tr("chat.turn_thinking", "Agent is analyzing the question")
+        : activity?.tool ? trf("chat.turn_using_tool", { tool: activity.tool }, "Agent is using {tool}")
+        : activity?.text ? tr("chat.turn_responding", "Writing a reply")
+        : tr("chat.turn_working", "Agent is working");
+      renderActivityPanel(panel, activity?.details, status);
     }
     const liveReply = byId("projectChatLiveReply");
     const liveReplyText = byId("projectChatLiveReplyText");
     if (liveReply && liveReplyText) {
-      const preview = activity?.text || "";
+      const preview = live ? activity?.text || "" : "";
       const source = preview.trimStart();
       // The reserved question envelope is rendered as a form when the turn returns.
       const isAsk = /^\x60{3}chat_ask\b/i.test(source) || /^(?:\x60{3}json[^\S\n]*\n\s*)?\{\s*"type"\s*:\s*"chat_ask"/i.test(source);
       const text = isAsk ? "" : preview;
       liveReply.hidden = !text;
       if (liveReplyText.dataset.source !== text) {
-        const history = byId("projectChatMessages");
-        const follow = history && history.scrollHeight - history.scrollTop - history.clientHeight < 96;
         liveReplyText.dataset.source = text;
-        renderChatAnswer(liveReplyText, text);
-        if (!liveReply.hidden && follow) history.scrollTop = history.scrollHeight;
+        renderChatAnswer(liveReplyText, text, { streaming: !!text });
       }
+    }
+    if (live && follow && history.scrollHeight !== height) {
+      const motion = document.documentElement.dataset.motion;
+      const reduced = motion === "reduced" || (motion !== "full" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+      history.scrollTo({ top: history.scrollHeight, behavior: reduced ? "instant" : "smooth" });
     }
   }
 
@@ -836,7 +850,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const count = byId("projectChatQueueCount");
     if (!list || !count) return;
     count.textContent = String(queueItems.length);
-    renderRunbar();
+    renderQueueControls();
     list.innerHTML = "";
     for (const item of queueItems) {
       const row = document.createElement("div");
@@ -959,23 +973,31 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   }
 
   function applyQueueState(data = {}) {
-    queueItems = Array.isArray(data.items) ? data.items : [];
+    const next = Array.isArray(data.items) ? data.items : [];
+    const queueChanged = JSON.stringify(next) !== JSON.stringify(queueItems);
+    queueItems = next;
     if (editingQueueId && !queueItems.some((item) => item.queue_item_id === editingQueueId)) {
       editingQueueId = "";
       editingQueueValue = "";
       editingQueueError = "";
     }
     queueBusy = !!data.busy;
-    activeActivity = queueBusy && data.activity ? {
+    const activity = data.activity;
+    const turn = String(data.dispatching?.turn_id || "");
+    const sameTurn = activeActivity?.project === projectPath() && activeActivity.session === activeSessionId
+      && (!turn || activeActivity.turn === turn);
+    const hasUpdate = activity && (activity.text || activity.tool || activity.phase || activity.details);
+    if (!queueBusy) activeActivity = null;
+    else if (hasUpdate || (!sameTurn && (activity || turn))) activeActivity = {
       project: projectPath(),
       session: activeSessionId,
-      turn: String(data.dispatching?.turn_id || ""),
-      text: String(data.activity.text || ""),
-      tool: String(data.activity.tool || ""),
-      phase: String(data.activity.phase || ""),
-      details: data.activity.details,
-    } : null;
-    renderQueue();
+      turn: turn || (sameTurn ? activeActivity.turn : ""),
+      text: String(activity?.text || ""),
+      tool: String(activity?.tool || ""),
+      phase: String(activity?.phase || ""),
+      details: activity?.details,
+    };
+    if (queueChanged) renderQueue();
     renderTurnState();
   }
 
@@ -996,6 +1018,10 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       { timeoutMs: 15000 }
     );
     if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
+    if (queueBusy && !data.busy && activeActivity?.text) {
+      await refreshMessages().catch(() => {});
+      if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
+    }
     applyQueueState(data);
   }
 
@@ -1143,16 +1169,82 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     };
     const create = document.createElement("button");
     create.type = "button";
-    create.className = "primary";
     create.textContent = tr("chat.create_task", "Create Task");
     create.onclick = () => void createTaskFromDraft(entry.draft_id, create);
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.textContent = tr("chat.dismiss", "Dismiss");
     dismiss.onclick = () => void dismissTaskDraft(entry.draft_id);
-    actions.append(edit, create, dismiss);
+    const run = document.createElement("button");
+    run.type = "button";
+    run.className = "primary";
+    run.textContent = tr("task.create_and_run", "Create and run");
+    run.onclick = () => void createTaskFromDraft(entry.draft_id, run, true);
+    actions.append(edit, run, create, dismiss);
     card.append(head, items, actions);
     root.insertBefore(card, before);
+  }
+
+  function renderTaskActivity() {
+    const owner = composerDraftKey();
+    const operation = taskOperations.get(owner);
+    const progress = byId("projectChatTaskActivity");
+    const labels = { generating: "Preparing task draft…", creating: "Creating task…", starting: "Creating and queuing task…" };
+    const caption = operation ? tr("chat.task_" + operation, labels[operation]) : "";
+    progress.hidden = !operation;
+    if (progress.textContent !== caption) progress.textContent = caption;
+    byId("projectChatEmptyMessages").hidden = messageRows.length > 0 || activeDrafts().length > 0
+      || !!activeAsk || !!operation || !!taskReceipts.get(owner)?.length
+      || !!byId("projectChatMessages").querySelector(".project-chat-pending");
+
+    const receipts = taskReceipts.get(owner) || [];
+    const display = byId("projectChatTaskReceipts");
+    display.hidden = !receipts.length;
+    const snapshot = JSON.stringify([owner, window.I18n?.getLanguage?.(),
+      receipts.map((task) => [task.task_id, task.title, taskRuntimeStatus(task).key])]);
+    if (display.dataset.snapshot === snapshot) return;
+    display.dataset.snapshot = snapshot;
+    const nodes = receipts.map((task) => {
+      const runtime = taskRuntimeStatus(task);
+      const status = document.createElement("span");
+      if (runtime.key === "idle") status.textContent = tr("chat.task_created", "Task created");
+      else renderRuntimeStatus(status, runtime, tr);
+      const card = document.createElement("article");
+      card.className = "project-chat-task-receipt";
+      card.classList.toggle("project-chat-working", ["running", "merging", "recovering", "retrying"].includes(runtime.key));
+      const title = document.createElement("strong");
+      title.textContent = task.title;
+      const view = document.createElement("button");
+      view.type = "button";
+      view.textContent = tr("chat.view_task", "View task");
+      view.onclick = () => {
+        const latest = taskReceipts.get(owner)?.find((row) => row.task_id === task.task_id) || task;
+        openTask?.(latest, { returnFocus: view, workflows: settingsCatalog.workflows, focus: taskRuntimeStatus(latest).action });
+      };
+      card.append(title, status, view);
+      return card;
+    });
+    display.replaceChildren(...nodes);
+  }
+
+  async function refreshTaskReceipts({ force = false } = {}) {
+    const owner = composerDraftKey();
+    const receipts = taskReceipts.get(owner);
+    if (!receipts?.length || (!force && !receipts.some((task) => task.queued || task.status === "ongoing"))) return;
+    const path = projectPath();
+    const data = await api("/api/tasks?project=" + encodeURIComponent(path), { timeoutMs: 15000 });
+    if (taskReceipts.get(owner) !== receipts) return;
+    const tasks = new Map((data.tasks || []).map((task) => [task.task_id, task]));
+    const next = receipts.map((task) => tasks.get(task.task_id) || task);
+    if (JSON.stringify(next) === JSON.stringify(receipts)) return;
+    taskReceipts.set(owner, next);
+    if (composerDraftKey() === owner) renderTaskActivity();
+  }
+
+  function setTaskOperation(owner, operation) {
+    if (operation) taskOperations.set(owner, operation);
+    else taskOperations.delete(owner);
+    if (composerDraftKey() === owner) renderTaskActivity();
   }
 
   function currentAskQuestion() {
@@ -1234,107 +1326,57 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       text: tr("chat.ask_format_text", "Enter your answer."),
     }[question.kind] || "";
     if (hint.textContent) body.append(hint);
-    if (question.kind === "multi_choice") {
-      const selected = askAnswers[question.question_id];
-      const values = Array.isArray(selected?.values) ? selected.values : [];
-      for (const option of (Array.isArray(question.options) ? question.options : [])) {
-        const button = askOption(option.label || option.value, option.description, values.includes(option.value), () => {
-          const current = askAnswers[question.question_id];
-          const nextValues = Array.isArray(current?.values) ? current.values.slice() : [];
-          const index = nextValues.indexOf(option.value);
-          if (index >= 0) nextValues.splice(index, 1);
-          else nextValues.push(option.value);
-          askAnswers = {
-            ...askAnswers,
-            [question.question_id]: {
-              values: nextValues,
-              ...(String(current?.other || "").trim() ? { other: String(current.other) } : {}),
-            },
-          };
-          askError = "";
-          renderMessages();
+    let updateChoice = null;
+    if (question.kind !== "text") {
+      const multiple = question.kind === "multi_choice";
+      const choices = new Map();
+      const custom = document.createElement("textarea");
+      custom.className = "project-chat-ask-input";
+      custom.rows = 2;
+      custom.placeholder = tr("chat.ask_other_placeholder", "Type another answer…");
+      custom.setAttribute("aria-label", tr("chat.ask_custom_answer", "Custom answer"));
+      const selected = () => askAnswers[question.question_id] || {};
+      const setAnswer = (answer) => {
+        askAnswers = { ...askAnswers, [question.question_id]: answer };
+        askError = "";
+        card.querySelector(".project-chat-ask-error")?.remove();
+        updateChoice();
+        next.disabled = !askAnswerValid(question);
+      };
+      for (const option of question.options || []) {
+        const button = askOption(option.label || option.value, option.description, false, () => {
+          const current = selected();
+          if (!multiple) {
+            setAnswer({ value: option.value });
+            return;
+          }
+          const values = current.values || [];
+          const nextValues = values.includes(option.value)
+            ? values.filter((value) => value !== option.value)
+            : [...values, option.value];
+          setAnswer({ ...current, values: nextValues });
         });
+        choices.set(option.value, button);
         body.appendChild(button);
       }
-      const other = askOption(
-        tr("chat.ask_other", "Other / custom answer"),
-        "",
-        !!(selected && typeof selected === "object" && "other" in selected),
-        () => {
-          const current = askAnswers[question.question_id];
-          askAnswers = {
-            ...askAnswers,
-            [question.question_id]: {
-              values: Array.isArray(current?.values) ? current.values.slice() : [],
-              other: String(current?.other || ""),
-            },
-          };
-          askError = "";
-          renderMessages();
+      const other = askOption(tr("chat.ask_other", "Other / custom answer"), "", false, () => {
+        const current = selected();
+        setAnswer({ ...(multiple ? { values: current.values || [] } : {}), other: current.other || "" });
+        custom.focus({ preventScroll: true });
+      });
+      body.append(other, custom);
+      custom.oninput = () => setAnswer({ ...selected(), other: custom.value });
+      updateChoice = () => {
+        const answer = selected();
+        for (const [value, button] of choices) {
+          button.setAttribute("aria-pressed", String(multiple ? (answer.values || []).includes(value) : answer.value === value));
         }
-      );
-      body.appendChild(other);
-      if (selected && typeof selected === "object" && "other" in selected) {
-        const custom = document.createElement("textarea");
-        custom.className = "project-chat-ask-input";
-        custom.rows = 2;
-        custom.placeholder = tr("chat.ask_other_placeholder", "Type another answer…");
-        custom.setAttribute("aria-label", tr("chat.ask_custom_answer", "Custom answer"));
-        custom.value = String(selected.other || "");
-        custom.oninput = () => {
-          askAnswers = {
-            ...askAnswers,
-            [question.question_id]: {
-              values: Array.isArray(selected?.values) ? selected.values.slice() : [],
-              other: custom.value,
-            },
-          };
-          askError = "";
-          const next = card.querySelector(".project-chat-ask-primary");
-          if (next) next.disabled = !askAnswerValid(question);
-        };
-        body.appendChild(custom);
-        requestAnimationFrame(() => custom.focus());
-      }
-    } else if (question.kind === "choice") {
-      const selected = askAnswers[question.question_id];
-      for (const option of (Array.isArray(question.options) ? question.options : [])) {
-        const button = askOption(option.label || option.value, option.description, selected?.value === option.value, () => {
-          askAnswers = { ...askAnswers, [question.question_id]: { value: option.value } };
-          askError = "";
-          renderMessages();
-        });
-        body.appendChild(button);
-      }
-      const other = askOption(
-        tr("chat.ask_other", "Other / custom answer"),
-        "",
-        !!(selected && typeof selected === "object" && "other" in selected),
-        () => {
-          const current = askAnswers[question.question_id];
-          const keep = current && typeof current === "object" && "other" in current ? String(current.other || "") : "";
-          askAnswers = { ...askAnswers, [question.question_id]: { other: keep } };
-          askError = "";
-          renderMessages();
-        }
-      );
-      body.appendChild(other);
-      if (selected && typeof selected === "object" && "other" in selected) {
-        const custom = document.createElement("textarea");
-        custom.className = "project-chat-ask-input";
-        custom.rows = 2;
-        custom.placeholder = tr("chat.ask_answer_placeholder", "Type your answer…");
-        custom.setAttribute("aria-label", tr("chat.ask_custom_answer", "Custom answer"));
-        custom.value = String(selected.other || "");
-        custom.oninput = () => {
-          askAnswers = { ...askAnswers, [question.question_id]: { other: custom.value } };
-          askError = "";
-          const next = card.querySelector(".project-chat-ask-primary");
-          if (next) next.disabled = !askAnswerValid(question);
-        };
-        body.appendChild(custom);
-        requestAnimationFrame(() => custom.focus());
-      }
+        const customSelected = "other" in answer;
+        other.setAttribute("aria-pressed", String(customSelected));
+        custom.hidden = !customSelected;
+        const text = answer.other || "";
+        if (custom.value !== text) custom.value = text;
+      };
     } else {
       const input = document.createElement("textarea");
       input.className = "project-chat-ask-input";
@@ -1345,8 +1387,8 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       input.oninput = () => {
         askAnswers = { ...askAnswers, [question.question_id]: input.value };
         askError = "";
-        const next = card.querySelector(".project-chat-ask-primary");
-        if (next) next.disabled = !askAnswerValid(question);
+        card.querySelector(".project-chat-ask-error")?.remove();
+        next.disabled = !askAnswerValid(question);
       };
       body.appendChild(input);
     }
@@ -1369,19 +1411,14 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     next.className = "primary project-chat-ask-primary";
     next.textContent = askIndex + 1 === questions.length ? tr("chat.ask_submit", "Submit") : tr("chat.ask_next", "Next");
     next.disabled = !askAnswerValid(question);
+    updateChoice?.();
     next.onclick = () => {
       if (!askAnswerValid(question)) {
         askError = tr("chat.ask_required", "Answer this question before continuing.");
         renderMessages();
         return;
       }
-      if (askIndex + 1 < questions.length) {
-        askIndex += 1;
-        askError = "";
-        renderMessages();
-        return;
-      }
-      void submitAsk();
+      void advanceAsk();
     };
     actions.append(cancel);
     if (askIndex > 0) {
@@ -1408,6 +1445,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     askAnswers = {};
     askError = "";
     activeAsk = next;
+    if (next) panelHideSuggestions();
     renderTurnState();
     renderMessages();
   }
@@ -1430,13 +1468,45 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     applyAskState(data);
   }
 
+  function composerAskAnswer(question, text) {
+    if (question.kind === "text") return text;
+    const matchOption = (label) => {
+      const key = label.toLowerCase();
+      return question.options.find(({ value, label }) =>
+        value.toLowerCase() === key || label.toLowerCase() === key)?.value;
+    };
+    const exact = matchOption(text);
+    if (question.kind === "multi_choice") {
+      const values = exact ? [exact] : text.split(/[,，、\n]/).map((part) => matchOption(part.trim()));
+      if (values.every(Boolean)) return { values: [...new Set(values)] };
+      return question.allow_other ? { values: [], other: text } : null;
+    }
+    if (exact) return { value: exact };
+    return question.allow_other ? { other: text } : null;
+  }
+
+  async function advanceAsk() {
+    if (askIndex + 1 < activeAsk.questions.length) {
+      askIndex += 1;
+      askError = "";
+      renderMessages();
+      return true;
+    }
+    return submitAsk();
+  }
+
   async function submitAsk() {
     const path = projectPath();
     const session = activeSessionId;
     const ask = activeAsk;
-    if (!path || !session || !ask) return;
+    if (!path || !session || !ask || submittingAsk?.id === ask.ask_id) return false;
+    const request = { id: ask.ask_id };
+    submittingAsk = request;
+    renderComposerAction();
+    const currentSession = () => projectPath() === path && activeSessionId === session;
+    let data;
     try {
-      const data = await api("/api/chat/ask/submit", {
+      data = await api("/api/chat/ask/submit", {
         method: "POST",
         body: JSON.stringify({
           project: path,
@@ -1446,16 +1516,28 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
           request_id: requestId(),
         }),
       });
-      if (projectPath() !== path || activeSessionId !== session || activeAsk?.ask_id !== ask.ask_id) return;
-      applyAskState(data);
-      applyQueueState(data);
-      await Promise.all([refreshMessages(), refreshQueue()]);
-      showToast?.("Answer submitted");
     } catch (error) {
-      askError = String(error?.message || "Ask submit failed");
-      renderMessages();
-      showError?.(error.message, "Ask submit failed");
+      if (currentSession() && activeAsk?.ask_id === ask.ask_id) {
+        askError = String(error?.message || "Ask submit failed");
+        renderMessages();
+        showError?.(error.message, "Ask submit failed");
+      }
+      return false;
+    } finally {
+      if (submittingAsk === request) {
+        submittingAsk = null;
+        renderComposerAction();
+      }
     }
+    if (currentSession()) {
+      if (activeAsk?.ask_id === ask.ask_id) {
+        applyAskState(data);
+        applyQueueState(data);
+      }
+      await Promise.allSettled([refreshMessages(), refreshQueue()]);
+      if (currentSession()) showToast?.("Answer submitted");
+    }
+    return true;
   }
 
   async function cancelAsk() {
@@ -1485,21 +1567,41 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
   }
 
-  function renderMessages(rows = messageRows, { preserveAsk = false } = {}) {
+  function renderMessages(rows = messageRows, { preserveAsk = false, refreshCopy = false } = {}) {
     messageRows = Array.isArray(rows) ? rows : [];
     const root = byId("projectChatMessages");
     const empty = byId("projectChatEmptyMessages");
     if (!root || !empty) return;
+    const scope = composerDraftKey();
+    const sameScope = renderedMessageScope === scope;
+    renderedMessageScope = scope;
+    const follow = !sameScope || root.scrollHeight - root.scrollTop - root.clientHeight < 96;
     const existingAsk = root.querySelector(".project-chat-ask");
     const askCard = preserveAsk && existingAsk?.dataset.askId === activeAsk?.ask_id ? existingAsk : null;
+    const askTop = askCard?.getBoundingClientRect().top;
+    const stored = new Map();
     root.querySelectorAll(".project-chat-message").forEach((node) => {
-      if (node !== askCard) node.remove();
+      if (node === askCard) return;
+      if (sameScope && !refreshCopy && node.dataset.messageId) stored.set(node.dataset.messageId, node);
+      else node.remove();
     });
     const drafts = activeDrafts();
-    const liveActivity = byId("projectChatLiveActivity");
-    empty.hidden = messageRows.length > 0 || drafts.length > 0 || !!activeAsk;
+    const livePanel = byId("projectChatLiveActivity");
+    let cursor = empty.nextElementSibling;
     for (const message of messageRows) {
+      const snapshot = JSON.stringify(message);
+      const previous = stored.get(message.message_id);
+      stored.delete(message.message_id);
+      if (previous?.dataset.snapshot === snapshot) {
+        if (previous !== cursor) root.insertBefore(previous, cursor);
+        cursor = previous.nextElementSibling;
+        continue;
+      }
+      if (previous === cursor) cursor = cursor.nextElementSibling;
+      previous?.remove();
       const item = document.createElement("article");
+      item.dataset.messageId = message.message_id;
+      item.dataset.snapshot = snapshot;
       const role = ["user", "assistant", "system"].includes(message.role) ? message.role : "assistant";
       item.className = "message project-chat-message " + role + (role === "assistant" ? " project-chat-answer" : "");
       const meta = document.createElement("div");
@@ -1520,16 +1622,21 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       item.append(meta);
       addCompletedActivity(message, item);
       item.append(body);
-      root.insertBefore(item, liveActivity || askCard);
+      root.insertBefore(item, cursor || livePanel);
+      cursor = item.nextElementSibling;
     }
+    for (const node of stored.values()) node.remove();
     for (const draft of drafts) renderTaskDraftCard(draft, root, askCard);
     if (!askCard) renderAskCard(root);
+    renderTaskActivity();
     renderChatActivity();
-    if (!askCard) {
+    if (askCard) {
+      root.scrollTop += askCard.getBoundingClientRect().top - askTop;
+    } else {
       const nextAsk = root.querySelector(".project-chat-ask");
       const sameQuestion = nextAsk && existingAsk?.dataset.askId === nextAsk.dataset.askId
         && existingAsk.dataset.questionId === nextAsk.dataset.questionId;
-      if (!sameQuestion) requestAnimationFrame(() => {
+      if (!sameQuestion && (nextAsk || follow)) requestAnimationFrame(() => {
         if (nextAsk && nextAsk.offsetHeight > root.clientHeight - 24) {
           root.scrollTop += nextAsk.getBoundingClientRect().top - root.getBoundingClientRect().top - 12;
         } else {
@@ -1551,7 +1658,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     );
     if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
     const rows = Array.isArray(data.messages) ? data.messages : [];
-    if (!activeAsk || JSON.stringify(rows) !== JSON.stringify(messageRows)) renderMessages(rows, { preserveAsk: true });
+    if (renderedMessageScope !== composerDraftKey() || JSON.stringify(rows) !== JSON.stringify(messageRows)) {
+      renderMessages(rows, { preserveAsk: true });
+    }
   }
 
   async function refreshSessions() {
@@ -1563,6 +1672,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     sessions = Array.isArray(data.sessions) ? data.sessions : [];
     activateChatSession(String(data.active_session_id || data.session_id || sessions[0]?.session_id || ""));
     eventCursor = 0;
+    lastChatSync = 0;
     renderSessions();
     await Promise.all([refreshMessages(), refreshQueue(), refreshAsk()]);
   }
@@ -1581,25 +1691,27 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     body.className = "message-body";
     body.textContent = text;
     item.append(meta, body);
-    root.appendChild(item);
+    root.insertBefore(item, byId("projectChatLiveActivity"));
     requestAnimationFrame(() => { root.scrollTop = root.scrollHeight; });
   }
 
   function taskCommand(text) {
-    const match = String(text || "").match(/^@(task|task-single|task-list)(?:\s+([\s\S]*))?$/i);
-    if (!match) return null;
-    const mode = match[1].toLowerCase() === "task-single"
-      ? "single"
-      : match[1].toLowerCase() === "task-list"
-        ? "list"
-        : "auto";
-    return { mode, spec: String(match[2] || "").trim(), token: "@" + match[1].toLowerCase() };
-  }
-
-  function goalCommand(text) {
-    const match = String(text || "").match(/^@goal(?:\s+([\s\S]*))?$/i);
-    if (!match) return null;
-    return { spec: String(match[1] || "").trim() };
+    const value = String(text || "").trim();
+    const command = value.match(/^@(task|task-single|task-list)(?=\s|$)([\s\S]*)$/i);
+    if (command) {
+      const token = command[1].toLowerCase();
+      const mode = { task: "auto", "task-single": "single", "task-list": "list" }[token];
+      const spec = command[2].trim();
+      const run = /^--run(?:\s|$)/i.test(spec);
+      return { mode, spec: run ? spec.replace(/^--run(?:\s+|$)/i, "") : spec, token: "@" + token, run };
+    }
+    // Only a leading, affirmative instruction with a separate task description
+    // can bypass normal Agent Chat. Questions, examples and quoted text stay in Chat.
+    const chinese = value.match(/^(?:(?:請|请)?\s*(?:(?:幫我|帮我|AI)\s*)?)?(?:建立|新增|创建)(並執行|并执行|並開始執行|并开始执行)?(?:一個|一个|一份|一項|一项)?(任務清單|任务清单|任務|任务)(並執行|并执行|並開始執行|并开始执行)?\s*(?:[：:，,]|內容(?:是|為)|内容(?:是|为))\s*([\s\S]+)$/i);
+    if (chinese) return { mode: /清單|清单/.test(chinese[2]) ? "list" : "single", spec: chinese[4], run: Boolean(chinese[1] || chinese[3]) };
+    const english = value.match(/^(?:please\s+)?create\s+(and\s+(?:run|execute)\s+)?(?:a\s+)?(task list|task)(\s+and\s+(?:run|execute)(?:\s+it)?)?\s*:\s*([\s\S]+)$/i);
+    if (english) return { mode: english[2].toLowerCase() === "task list" ? "list" : "single", spec: english[4], run: Boolean(english[1] || english[3]) };
+    return null;
   }
 
   async function dismissTaskDraft(draftId) {
@@ -1619,15 +1731,16 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       });
       const rows = (taskDraftsBySession.get(viewSession) || []).filter((row) => row.draft_id !== draftId);
       taskDraftsBySession.set(viewSession, rows);
-      if (projectPath() === path && activeSessionId === viewSession) await refreshMessages();
+      if (projectPath() === path && activeSessionId === viewSession) renderMessages();
     } catch (error) {
       showError?.(error.message, "Dismiss TaskDraft failed");
     }
   }
 
-  async function createTaskFromDraft(draftId, returnFocus = null) {
-    const path = projectPath();
-    const viewSession = activeSessionId;
+  async function createTaskFromDraft(draftId, returnFocus = null, run = false, origin = null) {
+    const path = origin?.path || projectPath();
+    const viewSession = origin?.session || activeSessionId;
+    const owner = origin?.owner || composerDraftKey();
     if (!path || !viewSession) return;
     const entry = findTaskDraft(viewSession, draftId);
     if (!entry) {
@@ -1636,6 +1749,14 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
     const ownerSession = String(entry.session_id || viewSession || "");
     if (!ownerSession) return;
+    if (entry.creating || (!origin && taskOperations.has(owner))) return;
+    entry.creating = true;
+    const action = returnFocus instanceof HTMLButtonElement ? returnFocus : null;
+    if (action) {
+      action.disabled = true;
+      action.setAttribute("aria-busy", "true");
+    }
+    setTaskOperation(owner, run ? "starting" : "creating");
     try {
       const task = await api("/api/tasks/create-from-draft", {
         method: "POST",
@@ -1644,6 +1765,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
           session_id: ownerSession,
           draft_id: entry.draft_id,
           request_id: "create-" + entry.draft_id,
+          run,
         }),
       });
       try {
@@ -1658,12 +1780,23 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       } catch (_) {}
       const rows = (taskDraftsBySession.get(viewSession) || []).filter((row) => row.draft_id !== entry.draft_id);
       taskDraftsBySession.set(viewSession, rows);
-      if (projectPath() !== path || activeSessionId !== viewSession) return;
-      await refreshMessages();
-      showToast?.("Task created · New · " + String(task.title || task.task_id || ""));
-      openTask?.(task, { returnFocus, workflows: settingsCatalog.workflows });
+      const receipts = (taskReceipts.get(owner) || []).filter((row) => row.task_id !== task.task_id);
+      taskReceipts.set(owner, [...receipts, task]);
+      if (composerDraftKey() !== owner) return;
+      renderMessages();
+      if (!run) openTask?.(task, {
+        returnFocus: returnFocus?.isConnected ? returnFocus : byId("projectChatInput"),
+        workflows: settingsCatalog.workflows,
+      });
     } catch (error) {
       showError?.(error.message, "Create Task failed");
+    } finally {
+      entry.creating = false;
+      if (action) {
+        action.disabled = false;
+        action.removeAttribute("aria-busy");
+      }
+      setTaskOperation(owner, null);
     }
   }
 
@@ -1683,54 +1816,35 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     applyAskState(data);
   }
 
-  async function runGoal(command, returnFocus = null) {
-    if (!command.spec) {
-      showError?.("Usage: @goal <spec>", "Goal spec required");
-      return;
-    }
-    const path = projectPath();
-    if (!path) return;
-    const task = await api("/api/tasks/goal", {
-      method: "POST",
-      body: JSON.stringify({
-        project: path,
-        spec: command.spec,
-        request_id: requestId(),
-      }),
-    });
-    if (projectPath() !== path) return;
-    if (task.goal_run_started) {
-      showToast?.("Goal started · Ongoing · " + String(task.title || task.task_id || ""));
-    } else {
-      showError?.(
-        task.goal_run_error || "Task was created but Runner did not start.",
-        "Goal created · Run needs attention",
-      );
-    }
-    openTask?.(task, { returnFocus, workflows: settingsCatalog.workflows });
-  }
-
   async function generateTaskDraft(command) {
     if (!command.spec) {
-      showError?.("Usage: " + command.token + " <spec>", "TaskDraft spec required");
+      showError?.("Usage: " + (command.token || "@task") + " <spec>", "TaskDraft spec required");
       return;
     }
     const path = projectPath();
     const session = activeSessionId;
-    const data = await api("/api/chat/task-draft", {
-      method: "POST",
-      body: JSON.stringify({
-        project: path,
-        session_id: session,
-        mode: command.mode,
-        spec: command.spec,
-        request_id: requestId(),
-      }),
-    });
-    if (projectPath() !== path || activeSessionId !== session) return;
-    const rows = [...activeDrafts(), data];
-    taskDraftsBySession.set(session, rows);
-    await refreshMessages();
+    const owner = composerDraftKey();
+    setTaskOperation(owner, "generating");
+    const thread = byId("projectChatMessages");
+    thread.scrollTop = thread.scrollHeight;
+    try {
+      const data = await api("/api/chat/task-draft", {
+        method: "POST",
+        body: JSON.stringify({
+          project: path,
+          session_id: session,
+          mode: command.mode,
+          spec: command.spec,
+          request_id: requestId(),
+        }),
+      });
+      const rows = [...(taskDraftsBySession.get(session) || []), data];
+      taskDraftsBySession.set(session, rows);
+      if (command.run) await createTaskFromDraft(data.draft_id, byId("projectChatInput"), true, { path, session, owner });
+      else if (composerDraftKey() === owner) renderMessages();
+    } finally {
+      setTaskOperation(owner, null);
+    }
   }
 
   async function sendMessage() {
@@ -1738,13 +1852,28 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const draft = String(input?.value || "");
     const text = draft.trim();
     if (!project || !activeSessionId || !text) return;
-    const command = taskCommand(text);
-    const goal = goalCommand(text);
-    const askDemo = /^@ask-demo\s*$/i.test(text);
-    if (goal && !goal.spec) {
-      showError?.("Usage: @goal <spec>", "Goal spec required");
+    if (activeAsk?.status === "waiting") {
+      const question = currentAskQuestion();
+      if (!question || submittingAsk?.id === activeAsk.ask_id) return;
+      const answer = composerAskAnswer(question, text);
+      if (answer === null) {
+        askError = tr("chat.ask_choose_option", "Enter an option as shown or select it on the question card.");
+        renderMessages();
+        return;
+      }
+      const draftKey = composerDraftKey();
+      askAnswers[question.question_id] = answer;
+      setComposerExpanded(false);
+      setComposerValue("");
+      const revision = composerRevision;
+      if (!await advanceAsk() && composerDraftKey() === draftKey && composerRevision === revision) {
+        setComposerValue(draft);
+      }
       return;
     }
+    const command = taskCommand(text);
+    if (command && taskOperations.has(composerDraftKey())) return;
+    const askDemo = /^@ask-demo\s*$/i.test(text);
     const draftKey = composerDraftKey();
     setComposerExpanded(false);
     setComposerValue("");
@@ -1752,17 +1881,6 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const restoreDraft = () => {
       if (composerRevision === clearedAt && composerDraftKey() === draftKey) setComposerValue(draft);
     };
-    if (goal) {
-      try {
-        await runGoal(goal, input);
-      } catch (error) {
-        restoreDraft();
-        showError?.(error.message, "Start Goal failed");
-      } finally {
-        input?.focus();
-      }
-      return;
-    }
     if (askDemo) {
       try {
         await openAskDemo();
@@ -1802,8 +1920,11 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         }),
       });
       if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
+      const savedReply = !data.busy && activeActivity?.text ? refreshMessages() : null;
+      if (savedReply) await savedReply.catch(() => {});
+      if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
       applyQueueState(data);
-      await Promise.all([refreshMessages(), refreshAsk()]);
+      await Promise.all([savedReply || refreshMessages(), refreshAsk()]);
       if (data.status === "error" && data.error) {
         showError?.(String(data.error), "Chat turn failed");
       }
@@ -1863,6 +1984,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     activateChatSession(String(data.session_id || data.active_session_id || ""));
     queueExpanded = false;
     eventCursor = 0;
+    lastChatSync = 0;
     renderSessions();
     await Promise.all([refreshMessages(), refreshQueue(), refreshAsk()]);
     return activeSessionId;
@@ -1976,7 +2098,8 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     queueItems = [];
     queueBusy = false;
     activeActivity = null;
-    expandedActivity.clear();
+    activityExpansion.clear();
+    renderedMessageScope = "";
     messageRows = [];
     activeAsk = null;
     askIndex = 0;
@@ -2010,7 +2133,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
 
   byId("projectChatQueueToggle")?.addEventListener("click", () => {
     queueExpanded = !queueExpanded;
-    renderRunbar();
+    renderQueueControls();
   });
   const sessionActions = byId("projectChatSessionActions");
   function closeSessionActions() {
@@ -2096,15 +2219,18 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const panel = byId("projectChatSettingsPopover");
     if (!(event.target instanceof Node) || !panel?.contains(event.target)) closeSettingsPopover();
   }, true);
-  byId("projectChatSendButton")?.addEventListener("click", () => void sendMessage());
-  byId("projectChatExpandedSend")?.addEventListener("click", () => void sendMessage());
+  for (const id of ["projectChatSendButton", "projectChatExpandedSend"]) {
+    byId(id)?.addEventListener("click", () => {
+      if (!activeAsk && queueBusy && !byId("projectChatInput")?.value.trim()) void cancelTurn();
+      else void sendMessage();
+    });
+  }
   byId("projectChatExpandInput")?.addEventListener("click", () => setComposerExpanded(true));
   byId("projectChatCollapseInput")?.addEventListener("click", () => setComposerExpanded(false));
   byId("projectChatExpandedEditor")?.addEventListener("cancel", (event) => {
     event.preventDefault();
     setComposerExpanded(false);
   });
-  byId("projectChatStopButton")?.addEventListener("click", () => void cancelTurn());
   byId("projectChatJumpToAsk")?.addEventListener("click", () => {
     const question = byId("projectChatMessages")?.querySelector(".project-chat-ask-prompt");
     question?.scrollIntoView({ block: "start" });
@@ -2120,18 +2246,6 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
     input.focus();
   });
-  byId("projectChatStartGoal")?.addEventListener("click", () => {
-    const goal = runnerCapabilities.find(isGoalSuggestion);
-    const input = byId("projectChatInput");
-    if (!goal || !input || input.disabled) return;
-    const draft = suggestionQuery() ? "" : input.value.trimStart();
-    if (!/^@goal(?:\s|$)/i.test(draft)) {
-      acceptSuggestion(goal);
-      input.value += draft;
-      input.dispatchEvent(new Event("input"));
-    }
-    input.focus();
-  });
   byId("projectChatInput")?.addEventListener("input", (event) => {
     composerRevision += 1;
     saveComposerDraft(composerDraftKey(), event.currentTarget.value);
@@ -2139,6 +2253,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       autosizeTextarea?.(event.currentTarget, { minHeight: 44, maxHeight: 180 });
     }
     suggestionIndex = 0;
+    renderComposerAction();
     renderStartActions();
     renderSuggestions();
   });
@@ -2152,7 +2267,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
     const panel = byId("projectChatSuggest");
     const values = visibleSuggestions();
-    if (panel && !panel.hidden && values.length) {
+    if (!activeAsk && panel && !panel.hidden && values.length) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const delta = event.key === "ArrowDown" ? 1 : -1;
@@ -2212,10 +2327,11 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     renderSuggestions();
     renderQueue();
     renderTurnState();
-    renderMessages();
+    renderMessages(messageRows, { refreshCopy: true });
   });
 
   return {
+    refreshTaskReceipts,
     openProject,
     clearProject,
     refreshSessions,

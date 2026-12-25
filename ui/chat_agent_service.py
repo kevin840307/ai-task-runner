@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import signal
 import subprocess
@@ -25,7 +26,7 @@ from tool.chat_agent import (
     resolve_native_ask,
 )
 
-from .chat_ask import MODEL_ASK_SOURCE, normalize_agent_questions
+from .chat_ask import MAX_PROMPT, MODEL_ASK_SOURCE, normalize_agent_questions
 from .chat_service import ChatService
 
 
@@ -36,8 +37,10 @@ CHAT_AGENT_ERROR_CHARS = 4000
 
 _CHAT_ASK_INSTRUCTION = (
     "Decide whether a clarification or a question for the user is needed. "
-    "When the user invites a question on any topic, choose a topic and ask immediately. "
-    "Use choices for such an invitation unless the user requests a different format. "
+    "A direct request to ask the user a question counts as needing their answer. "
+    "For that request, choose a topic and open the interactive question immediately. "
+    "Use choices unless the user requests a different format. "
+    "Do not answer a direct request to ask a question with a question written only in ordinary text. "
     "Whenever you need the user's answer, call the native `ask_user_question` tool (or equivalent) if available. "
     "If you cannot use the tool, your entire reply must be a ```chat_ask fenced JSON block. "
     "The Chat client renders the JSON as a form. Follow this schema: "
@@ -49,12 +52,46 @@ _CHAT_ASK_INSTRUCTION = (
 )
 
 
+_ASK_PREVIEW = re.compile(
+    r'^\x60{3}chat_ask\b|^(?:\x60{3}json[^\S\n]*\n\s*)?\{\s*"type"\s*:\s*"chat_ask"',
+    re.IGNORECASE,
+)
+
+
+_ASK_INVITATION = re.compile(
+    r"^(?:(?:請|请|現在|现在|先|你可以|你能不能)\s*)*(?:(?:隨便|随便|任意|隨機|随机|直接|來|来)\s*)?"
+    r"問我(?=\s|[一兩两幾几个個題题問问题些]|[，。！!？?、]|$)"
+    r"|^(?:(?:please|can you|could you)\s+)?ask me(?:\s+(?:a|one|any|some|anything|something|\d+)\b|[.!?]|$)",
+    re.IGNORECASE,
+)
+
+
+def _invited_plain_question(message: str, answer: str) -> list[dict[str, str]] | None:
+    """Keep the Agent's question when an invitation gets an ordinary reply."""
+    if not _ASK_INVITATION.match(message.strip().replace("问", "問")):
+        return None
+    lines = [line.strip() for line in answer.splitlines() if line.strip().endswith(("?", "？"))]
+    if len(lines) != 1 or len(lines[0]) > MAX_PROMPT:
+        return None
+    question = lines[0]
+    header = "提問" if re.search(r"[㐀-鿿]", question) else "Question"
+    return [{"id": "question", "header": header, "question": question, "kind": "text"}]
+
+
 def _chat_prompt(message: str, *, ask_enabled: bool = True) -> str:
     policy = _CHAT_ASK_INSTRUCTION if ask_enabled else (
         "Interactive Chat questions are disabled for this turn. Reply in ordinary text. "
         "Do not use the native user-question tool or return a chat_ask form."
     )
-    return message + "\n\n" + policy
+    if message.lstrip().startswith(("/", "@goal")):
+        return message
+    task_policy = (
+        "Handle ordinary chat, skills and Agent requests normally. Do not create or launch Runner Tasks via tools. "
+        "If the user might be asking for a Runner Task or Task List but the action or authorization is unclear, ask what they want. "
+        "If they clearly ask for a Runner Task but their wording did not invoke it, ask them to confirm with "
+        "'@task <request>' or '@task-list <request>'. Include '--run' after the command only if they also explicitly want it to start."
+    )
+    return message + "\n\n" + policy + "\n" + task_policy
 
 
 class ChatTurnCancelled(RuntimeError):
@@ -78,7 +115,7 @@ class ChatAgentService:
         self._active_items: dict[tuple[str, str], str] = {}
         self._active_processes: dict[tuple[str, str, str], subprocess.Popen[str]] = {}
         self._active_native_sessions: dict[tuple[str, str, str], tuple[str, str]] = {}
-        self._cancelled_turns: set[tuple[str, str, str]] = set()
+        self._cancelled_turns: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._ask_resolution_guard = threading.Lock()
         self._ask_resolutions: set[tuple[str, str, str, str]] = set()
 
@@ -194,11 +231,10 @@ class ChatAgentService:
         dispatching = snapshot["dispatching"]
         with self._turn_guard:
             item_id = dispatching["queue_item_id"] if dispatching else ""
-            active_native = self._active_native_sessions.get((*key, item_id))
-        activity = {}
-        if active_native:
-            backend, native_session = active_native
-            activity = chat_activity(backend, project, native_session)
+            execution_key = (*key, item_id)
+            active_native = self._active_native_sessions.get(execution_key)
+            cancelled_activity = self._cancelled_turns.get(execution_key)
+        activity = cancelled_activity if cancelled_activity is not None else self._read_activity(project, active_native)
         return {
             **snapshot,
             "activity": activity,
@@ -236,7 +272,9 @@ class ChatAgentService:
             if queue_item_id:
                 execution_key = (*key, queue_item_id)
                 duplicate = execution_key in self._cancelled_turns
-                self._cancelled_turns.add(execution_key)
+                if not duplicate:
+                    native = self._active_native_sessions.get(execution_key)
+                    self._cancelled_turns[execution_key] = self._read_activity(project, native)
                 process = self._active_processes.get(execution_key)
         if process is not None:
             self._signal_cancel(process)
@@ -251,6 +289,17 @@ class ChatAgentService:
             "cancelled": active or ask_cancelled,
             "duplicate": duplicate,
         }
+
+    @staticmethod
+    def _read_activity(project: Path, native: tuple[str, str] | None) -> dict[str, Any]:
+        if not native:
+            return {}
+        try:
+            backend, session = native
+            return chat_activity(backend, project, session)
+        except Exception:
+            # Visibility failures must never prevent stopping the Agent.
+            return {}
 
     def _drain_locked(
         self,
@@ -269,6 +318,7 @@ class ChatAgentService:
                 break
             execution_key = (*session_key, str(item["queue_item_id"]))
             self._begin_execution(session_key, execution_key)
+            cancelled_during_execution = False
             try:
                 completed = self._execute_item(
                     project,
@@ -278,22 +328,8 @@ class ChatAgentService:
                     execution_key=execution_key,
                 )
             except ChatTurnCancelled:
-                self._close_execution(session_key, execution_key)
-                chat.append_message(
-                    project,
-                    session_id,
-                    "system",
-                    "Agent turn cancelled.",
-                    turn_id=str(item["turn_id"]),
-                )
-                chat.complete_queue_item(
-                    project,
-                    session_id,
-                    item["queue_item_id"],
-                    outcome="cancelled",
-                )
-                cancelled.append(item["queue_item_id"])
-                continue
+                completed = False
+                cancelled_during_execution = True
             except Exception as exc:
                 self._close_execution(session_key, execution_key)
                 failure = str(exc) or exc.__class__.__name__
@@ -319,7 +355,8 @@ class ChatAgentService:
                     outcome="failed",
                 )
                 break
-            was_cancelled = self._close_execution(session_key, execution_key)
+            stopped_activity = self._close_execution(session_key, execution_key)
+            was_cancelled = cancelled_during_execution or stopped_activity is not None
             if not completed and not was_cancelled:
                 return {
                     **chat.queue(project, session_id),
@@ -336,6 +373,17 @@ class ChatAgentService:
                     if pending and pending["turn_id"] == item["turn_id"] and pending["status"] == "waiting":
                         chat.cancel_ask(
                             project, session_id, pending["ask_id"], request_id=f"turn-cancel-{pending['ask_id']}",
+                        )
+                if not completed and stopped_activity:
+                    preview = str(stopped_activity.get("text") or "").strip()
+                    if preview and not _ASK_PREVIEW.match(preview):
+                        chat.append_message(
+                            project,
+                            session_id,
+                            "assistant",
+                            preview,
+                            turn_id=str(item["turn_id"]),
+                            activity=stopped_activity.get("details"),
                         )
                 chat.append_message(
                     project,
@@ -475,8 +523,13 @@ class ChatAgentService:
         if next_session:
             chat.set_agent_session(project, session_id, agent, next_session)
         form = chat_ask_envelope(answer)
-        if form is not None:
-            questions = normalize_agent_questions(form["questions"])
+        raw_questions = form["questions"] if form is not None else None
+        if form is None and ask_enabled and not ask_replies:
+            current_ask = chat.ask(project, session_id).get("ask")
+            if not current_ask or current_ask["turn_id"] != turn_id:
+                raw_questions = _invited_plain_question(str(item["content"]), answer)
+        if raw_questions is not None:
+            questions = normalize_agent_questions(raw_questions)
             if ask_enabled:
                 chat.create_ask(
                     project, session_id,
@@ -889,14 +942,13 @@ class ChatAgentService:
         self,
         session_key: tuple[str, str],
         execution_key: tuple[str, str, str],
-    ) -> bool:
+    ) -> dict[str, Any] | None:
         with self._turn_guard:
-            cancelled = execution_key in self._cancelled_turns
+            cancelled = self._cancelled_turns.pop(execution_key, None)
             if self._active_items.get(session_key) == execution_key[2]:
                 self._active_items.pop(session_key, None)
             self._active_processes.pop(execution_key, None)
             self._active_native_sessions.pop(execution_key, None)
-            self._cancelled_turns.discard(execution_key)
             return cancelled
 
     def _invoke_runner(

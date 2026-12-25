@@ -16,17 +16,6 @@ SYSTEM_COMMANDS = (
         "availability": "available",
     },
     {
-        "token": "@goal",
-        "name": "goal",
-        "description": "Create one durable Task and run it immediately.",
-        "kind": "runner_command",
-        "source": "Runner",
-        "user_invocable": True,
-        "enabled": True,
-        "permission": "explicit",
-        "availability": "available",
-    },
-    {
         "token": "@task",
         "name": "task",
         "description": "Generate a TaskDraft; AI chooses one Task or an ordered Task List.",

@@ -16,9 +16,9 @@ Project Chat UI
   -> Task service / Runner public boundary
 ```
 
-普通 Chat 永遠不會推測 Runner 執行意圖或自行建立 Task。明確輸入的 `@goal` 是刻意設計的例外：它只呼叫一個 Backend-owned、具冪等性的 create-then-run action，並重用既有 Task service、Workspace resolver 與 TaskRunService。`@task*` 仍只負責 Draft / Review / Create。
+一般 Chat 交給所選 Agent。明確輸入 `@task <需求>`、`@task-list <需求>` 或「請建立任務：需求」會產生草稿。若同時授權執行，可在指令加上 `--run`，或輸入「請建立並執行任務清單：需求」。這會驗證草稿、建立任務並入列。意思不明時由 Agent 先詢問。
 
-可選取 Agent Skill，或直接輸入其原生斜線指令。Chat 會將指令與參數送到所選 Agent Session。Qwen 的 `/goal <條件>` 在 Chat 執行原生目標，`/goal` 查詢狀態，`/goal clear` 清除目標。Chat 會即時接收公開回覆，並保存原生目標的結果，包含 Agent 無法繼續時的暫停狀態。Runner 的 `@goal <需求>` 會建立並啟動 Task。
+可選取 Agent Skill，或直接輸入其原生斜線指令。Chat 會將指令與參數送到所選 Agent Session。Qwen 的 `/goal <條件>` 在 Chat 執行原生目標，`/goal` 查詢狀態，`/goal clear` 清除目標。Chat 會即時接收公開回覆，並保存原生目標的結果，包含 Agent 無法繼續時的暫停狀態。`@goal` 會交給所選 Agent。Qwen 將它視為原生 `/goal` 的別名。
 
 ## Durable identity 與 state
 
@@ -51,9 +51,13 @@ Qwen 對話執行時，Queue 狀態可包含有長度上限的公開回覆預覽
 
 Queue 順序刻意由 service 擁有並維持 FIFO。公開操作只有 Edit/Delete；產品契約不允許使用者排序，因此不提供 reorder endpoint。Merge preflight/status 透過 canonical Task Workspace result 與 `/api/tasks/merge` 回傳；Merge Chat 也直接用同一份 Task result 組 handoff prompt，不建立重複的 merge-context API。Publish 是獨立且明確的結果動作，正常 Task lifecycle 永遠不會自動呼叫。Workspace cleanup 同樣是獨立 explicit action：Reset/Rerun 只 archive 並保留 Run history；Cleanup 只移除通過 ownership 驗證的 Task/Recovery worktree 與 local branch，同時保留 Task history；只有 retained workspace cleanup 完成後才允許刪除 Task record。Task Editor 不複製 Workspace policy；`/api/tasks/workspace-options` 直接由 canonical Backend resolver 投影 Auto/Main/Isolated 的可用性，包含目前 Main 是否忙碌與 Global concurrent-Main 設定。
 
+提問等待回答時，Chat 輸入框會將文字送為目前問題的答案。提問和目前回合結束後，佇列中的對話會自動續跑。「分析與工具」在回合開始時展開，並在對話中持續顯示 Agent 提供的公開摘要和工具結果，也可手動收合。回合完成後可從回覆中查看。
+
+Chat 在準備任務草稿時會顯示進度提示。「建立並執行」會將任務加入佇列，並在開啟的 Chat 留下狀態卡。「建立任務」會先儲存任務，供稍後執行。重新整理後仍可在 Tasks 查看任務與執行紀錄。
+
 ## Cancel、reconnect、restart
 
-- Turn cancel 對目前 active turn 是 idempotent，也會取消 waiting Ask。
+- Turn cancel 對目前 active turn 是 idempotent，也會取消 waiting Ask。停止串流回合後，已收到的公開回覆預覽會保存在對話紀錄中。
 - Agent subprocess timeout 有上限；cancel 會沿 canonical backend process runner unwind，因此 child process tree 會被清理。
 - Client disconnect 只停止寫回該 HTTP response，不會刪除 durable Chat state。
 - Restart 後，沒有 owner 的 `dispatching` Queue item 會在 drain 前恢復為 `queued`。若某 turn 的 assistant message 已 durable，不會再次送給 Agent。

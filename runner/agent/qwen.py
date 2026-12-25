@@ -1161,6 +1161,8 @@ class QwenBackend(BaseBackend):
     def _ask_project_chat(self, prompt: str, session_id: str) -> BackendResult:
         if not prompt.strip():
             raise BackendError("qwen prompt is empty")
+        if prompt.split(maxsplit=1)[:1] == ["@goal"]:
+            prompt = "/goal" + prompt[len("@goal"):]
         is_goal_command = prompt.split(maxsplit=1)[0] == "/goal"
         session_id = self.ensure_native_session(self.root, session_id)
         native_mode = next(
