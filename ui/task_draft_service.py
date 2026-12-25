@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -39,6 +41,10 @@ CACHE_LIMIT = 128
 _DRAFT_ID = re.compile(r"^draft-[0-9a-f]{32}$")
 
 
+class TaskDraftCancelled(ValueError):
+    """Raised when an in-flight TaskDraft generation is cancelled."""
+
+
 class TaskDraftService:
     def __init__(
         self,
@@ -53,6 +59,8 @@ class TaskDraftService:
         self._lock = threading.RLock()
         self._requests: dict[tuple[str, str, str], str] = {}
         self._drafts: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._active_processes: dict[tuple[str, str, str], subprocess.Popen[str]] = {}
+        self._cancelled_requests: set[tuple[str, str, str]] = set()
 
     def generate(
         self,
@@ -77,6 +85,9 @@ class TaskDraftService:
         session = str(session_id or "").strip()
         key = (str(project.resolve()), session, request)
         with self._lock:
+            if key in self._cancelled_requests:
+                self._cancelled_requests.discard(key)
+                raise TaskDraftCancelled("TaskDraft generation cancelled")
             draft_id = str(self._requests.get(key) or "")
             if draft_id:
                 cached = self._drafts.get((key[0], key[1], draft_id))
@@ -84,14 +95,21 @@ class TaskDraftService:
                     return {**deepcopy(cached), "duplicate": True}
                 self._requests.pop(key, None)
 
-        generated = self._runner(
-            project=project,
-            backend=agent,
-            model=str(model or "").strip(),
-            reasoning=str(reasoning or "").strip(),
-            draft_mode=mode,
-            spec=text,
-        )
+        runner_kwargs: dict[str, Any] = {
+            "project": project,
+            "backend": agent,
+            "model": str(model or "").strip(),
+            "reasoning": str(reasoning or "").strip(),
+            "draft_mode": mode,
+            "spec": text,
+        }
+        if self._runner == self._run_tool:
+            runner_kwargs["execution_key"] = key
+        try:
+            generated = self._runner(**runner_kwargs)
+        finally:
+            with self._lock:
+                self._cancelled_requests.discard(key)
         draft = validate_generated_draft(
             generated.get("draft"),
             mode=mode,
@@ -189,6 +207,73 @@ class TaskDraftService:
                 "requests_removed": len(request_keys),
             }
 
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen[str]) -> None:
+        if process.poll() is not None:
+            return
+        pid = int(getattr(process, "pid", 0) or 0)
+        if os.name == "nt" and pid > 0:
+            try:
+                result = subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+                if result.returncode != 0:
+                    process.kill()
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            return
+        try:
+            if pid > 0:
+                os.killpg(pid, signal.SIGTERM)
+            else:
+                process.terminate()
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    def cancel(
+        self,
+        project: Path,
+        *,
+        session_id: str = "",
+        request_id: str = "",
+    ) -> dict[str, Any]:
+        canonical_project_path(project)
+        project_key = str(project.resolve())
+        session = str(session_id or "").strip()
+        request = str(request_id or "").strip()
+        processes: list[subprocess.Popen[str]] = []
+        with self._lock:
+            if request:
+                key = (project_key, session, request)
+                self._cancelled_requests.add(key)
+                process = self._active_processes.get(key)
+                if process is not None:
+                    processes.append(process)
+            else:
+                for key, process in list(self._active_processes.items()):
+                    if key[0] == project_key and (not session or key[1] == session):
+                        self._cancelled_requests.add(key)
+                        processes.append(process)
+        for process in processes:
+            self._terminate_process(process)
+        return {
+            "cancelled": True,
+            "session_id": session,
+            "request_id": request,
+            "terminated": len(processes),
+        }
+
     def _run_tool(
         self,
         *,
@@ -198,6 +283,7 @@ class TaskDraftService:
         reasoning: str,
         draft_mode: str,
         spec: str,
+        execution_key: tuple[str, str, str] | None = None,
     ) -> dict[str, Any]:
         command = [
             sys.executable,
@@ -213,28 +299,65 @@ class TaskDraftService:
             command.extend(["--model", model])
         if reasoning:
             command.extend(["--reasoning", reasoning])
+        options: dict[str, Any] = {
+            "cwd": self.repo_root,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            options["start_new_session"] = True
         try:
-            completed = subprocess.run(
-                command,
-                cwd=self.repo_root,
-                input=spec,
-                text=True,
-                capture_output=True,
-                timeout=TASK_DRAFT_AGENT_TIMEOUT_SECONDS + TASK_DRAFT_WRAPPER_GRACE_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            process = subprocess.Popen(command, **options)
+        except OSError as exc:
             raise ValueError(f"TaskDraft generation failed: {exc}") from exc
-        raw = completed.stdout.strip()
+        if execution_key is not None:
+            with self._lock:
+                self._active_processes[execution_key] = process
+                cancel_now = execution_key in self._cancelled_requests
+            if cancel_now:
+                self._terminate_process(process)
+        try:
+            stdout, stderr = process.communicate(
+                input=spec,
+                timeout=TASK_DRAFT_AGENT_TIMEOUT_SECONDS + TASK_DRAFT_WRAPPER_GRACE_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self._terminate_process(process)
+            try:
+                process.communicate(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            raise ValueError(f"TaskDraft generation failed: {exc}") from exc
+        except OSError as exc:
+            raise ValueError(f"TaskDraft generation failed: {exc}") from exc
+        finally:
+            if execution_key is not None:
+                with self._lock:
+                    if self._active_processes.get(execution_key) is process:
+                        self._active_processes.pop(execution_key, None)
+
+        if execution_key is not None:
+            with self._lock:
+                if execution_key in self._cancelled_requests:
+                    self._cancelled_requests.discard(execution_key)
+                    raise TaskDraftCancelled("TaskDraft generation cancelled")
+
+        raw = (stdout or "").strip()
         try:
             payload = json.loads(raw) if raw else {}
         except json.JSONDecodeError as exc:
-            detail = completed.stderr.strip() or raw or f"exit {completed.returncode}"
+            detail = (stderr or "").strip() or raw or f"exit {process.returncode}"
             raise ValueError(
                 f"TaskDraft generator returned invalid JSON: {detail[-TASK_DRAFT_ERROR_CHARS:]}"
             ) from exc
-        if completed.returncode or payload.get("error"):
-            detail = str(payload.get("error") or completed.stderr or f"exit {completed.returncode}").strip()
+        if process.returncode or payload.get("error"):
+            detail = str(payload.get("error") or stderr or f"exit {process.returncode}").strip()
             detail = detail[-TASK_DRAFT_ERROR_CHARS:] if detail else "TaskDraft generation failed"
             raise ValueError(detail)
         if not isinstance(payload, dict):

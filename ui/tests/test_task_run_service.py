@@ -155,6 +155,12 @@ def test_publish_is_explicit_closed_result_action_and_idempotent_by_request(tmp_
         launches=[],
         stops=[],
         resumes=[],
+        settings={
+            "auto_workspace_policy": "busy-worktree",
+            "merge_failure_limit": 3,
+            "allow_concurrent_main_tasks": False,
+            "auto_merge_worktree": False,
+        },
         publish_manager=publisher,
     )
 
@@ -501,9 +507,20 @@ def test_task_list_runs_children_in_order_with_distinct_run_workspaces(tmp_path:
     created = _task_list(tasks, repo)
     runtime = {"running": True, "launching": False, "completed": False, "resumable": False, "actions": {}}
     launches = []
-    service = _service(tasks, repo, runtime=runtime, launches=launches, stops=[], resumes=[])
-
-    first = service.start(repo, created["task_id"], request_id="run-list")
+    service = _service(
+        tasks,
+        repo,
+        runtime=runtime,
+        launches=launches,
+        stops=[],
+        resumes=[],
+        settings={
+            "auto_workspace_policy": "busy-worktree",
+            "merge_failure_limit": 3,
+            "allow_concurrent_main_tasks": False,
+            "auto_merge_worktree": False,
+        },
+    )
     first_workspace = dict(first["run"]["workspace"])
     assert first["run"]["run_number"] == 1
     assert first["run"]["item_index"] == 0
@@ -1012,7 +1029,20 @@ def test_task_run_worktree_closes_as_worktree_ready_without_touching_project(tmp
     created = _task(tasks, repo, workspace="worktree")
     runtime = {"running": True, "launching": False, "completed": False, "resumable": False, "actions": {}}
     launches, stops, resumes = [], [], []
-    service = _service(tasks, repo, runtime=runtime, launches=launches, stops=stops, resumes=resumes)
+    service = _service(
+        tasks,
+        repo,
+        runtime=runtime,
+        launches=launches,
+        stops=stops,
+        resumes=resumes,
+        settings={
+            "auto_workspace_policy": "busy-worktree",
+            "merge_failure_limit": 3,
+            "allow_concurrent_main_tasks": False,
+            "auto_merge_worktree": False,
+        },
+    )
 
     started = service.start(repo, created["task_id"], request_id="run-1")
     assert started["status"] == "ongoing"
@@ -1028,6 +1058,82 @@ def test_task_run_worktree_closes_as_worktree_ready_without_touching_project(tmp
     assert closed["completed_item_count"] == 1
     assert closed["run"]["workspace_result"]["merge"]["status"] == "worktree_ready"
     assert not (repo / "result.txt").exists()
+
+
+def test_task_run_worktree_auto_merges_by_default_and_respects_per_task_override(tmp_path: Path):
+    repo = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
+    created = _task(tasks, repo, workspace="worktree", request_id="auto-merge-default")
+    runtime = {"running": True, "launching": False, "completed": False, "resumable": False, "actions": {}}
+    service = _service(tasks, repo, runtime=runtime, launches=[], stops=[], resumes=[])
+
+    service.start(repo, created["task_id"], request_id="run-auto-merge-1")
+    runtime.update({"running": False, "completed": True})
+    closed = service.reconcile(repo, created["task_id"])
+    assert closed["status"] == "closed"
+    assert closed["run"]["phase"] == "merged"
+    assert closed["run"]["workspace_result"]["merge"]["status"] == "merged"
+    assert (repo / "result.txt").read_text(encoding="utf-8") == "done\n"
+
+    # Per-task auto_merge="off" overrides global auto_merge_worktree=True
+    manual_task = tasks.create(
+        repo,
+        {
+            "title": "Manual merge override",
+            "items": [{
+                "title": "Implement manual",
+                "prompt": "Implement manual",
+                "workflow": str(repo / "workflow.yaml"),
+                "project": str(repo),
+                "workspace": "worktree",
+                "auto_merge": "off",
+            }],
+        },
+        request_id="create-manual-override",
+    )
+    runtime.update({"running": True, "completed": False})
+    service.start(repo, manual_task["task_id"], request_id="run-manual-override")
+    runtime.update({"running": False, "completed": True})
+    manual_closed = service.reconcile(repo, manual_task["task_id"])
+    assert manual_closed["status"] == "closed"
+    assert manual_closed["run"]["phase"] == "worktree_ready"
+
+    # Per-task auto_merge="on" overrides global auto_merge_worktree=False
+    off_service = _service(
+        tasks,
+        repo,
+        runtime=runtime,
+        launches=[],
+        stops=[],
+        resumes=[],
+        settings={
+            "auto_workspace_policy": "busy-worktree",
+            "merge_failure_limit": 3,
+            "allow_concurrent_main_tasks": False,
+            "auto_merge_worktree": False,
+        },
+    )
+    on_task = tasks.create(
+        repo,
+        {
+            "title": "Force auto merge override",
+            "items": [{
+                "title": "Implement force auto",
+                "prompt": "Implement force auto",
+                "workflow": str(repo / "workflow.yaml"),
+                "project": str(repo),
+                "workspace": "worktree",
+                "auto_merge": "on",
+            }],
+        },
+        request_id="create-on-override",
+    )
+    runtime.update({"running": True, "completed": False})
+    off_service.start(repo, on_task["task_id"], request_id="run-on-override")
+    runtime.update({"running": False, "completed": True})
+    on_closed = off_service.reconcile(repo, on_task["task_id"])
+    assert on_closed["status"] == "closed"
+    assert on_closed["run"]["phase"] == "merged"
 
 
 def test_task_run_main_merges_unchanged_target_and_is_idempotent(tmp_path: Path):
@@ -1225,7 +1331,20 @@ def test_rerun_closed_task_uses_fresh_run_workspace_and_is_idempotent(tmp_path: 
     created = _task(tasks, repo, workspace="worktree", request_id="create-rerun")
     runtime = {"running": True, "launching": False, "completed": False, "resumable": False, "actions": {}}
     launches = []
-    service = _service(tasks, repo, runtime=runtime, launches=launches, stops=[], resumes=[])
+    service = _service(
+        tasks,
+        repo,
+        runtime=runtime,
+        launches=launches,
+        stops=[],
+        resumes=[],
+        settings={
+            "auto_workspace_policy": "busy-worktree",
+            "merge_failure_limit": 3,
+            "allow_concurrent_main_tasks": False,
+            "auto_merge_worktree": False,
+        },
+    )
 
     first = service.start(repo, created["task_id"], request_id="first-rerun-source")
     original_workspace = Path(first["run"]["workspace"]["worktree_path"])

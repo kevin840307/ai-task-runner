@@ -3,7 +3,8 @@
   "execution": {
     "auto_workspace_policy": "busy-worktree",
     "merge_failure_limit": 3,
-    "allow_concurrent_main_tasks": false
+    "allow_concurrent_main_tasks": false,
+    "auto_merge_worktree": true
   },
   "interface": {
     "appearance": "system",

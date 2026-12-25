@@ -53,6 +53,7 @@
           <p id="projectChatPath">Open a local project folder to begin.</p>
         </div>
         <div class="project-chat-header-actions workspace-header-actions">
+          <button id="projectChatRunningTasksBadge" class="project-chat-running-badge" type="button" hidden aria-live="polite"></button>
           <select id="projectChatSessionSelect" class="project-chat-session-select" aria-label="Chat session" data-i18n-aria="chat.session"></select>
           <details id="projectChatSessionActions" class="project-chat-session-actions">
             <summary id="projectChatSessionActionsToggle" aria-label="Chat actions" data-i18n-aria="chat.session_actions">⋯</summary>
@@ -82,11 +83,18 @@
           </div>
           <div id="projectChatMessages" class="history">
             <div id="projectChatEmptyMessages" class="project-chat-empty">
+              <div class="project-chat-empty-badge" aria-hidden="true">✦</div>
               <h2>Project Chat</h2>
-              <p data-i18n="chat.start_hint">Ask about this project, use a Skill, or create a Goal for the Runner.</p>
+              <p data-i18n="chat.start_hint">Ask about this project, use a Skill, or use @task for 24H autonomous execution and auto-merge.</p>
+              <div class="project-chat-capabilities" aria-label="Runner capabilities">
+                <span data-i18n="chat.cap_24h">24H Autonomous</span>
+                <span data-i18n="chat.cap_merge">Auto Merge</span>
+                <span data-i18n="chat.cap_conflict">Auto Conflict Resolution</span>
+              </div>
               <div class="project-chat-start-actions">
                 <button id="projectChatStartAsk" type="button" data-i18n="chat.start_ask">Ask about project</button>
                 <button id="projectChatStartSkills" type="button" data-i18n="chat.start_skills">Browse Skills</button>
+                <button id="projectChatStartTask" type="button" data-i18n="chat.start_task">Create 24H Task (@task)</button>
               </div>
             </div>
             <details id="projectChatLiveActivity" class="project-chat-activity" hidden>
@@ -95,7 +103,6 @@
             </details>
             <div id="projectChatLiveReply" class="message assistant project-chat-answer" hidden><div id="projectChatLiveReplyText" class="message-body"></div></div>
             <div id="projectChatTaskActivity" class="project-chat-task-activity" role="status" hidden></div>
-            <div id="projectChatTaskReceipts" class="project-chat-task-receipts" hidden></div>
           </div>
           <div id="projectChatComposePanel" class="compose-panel project-chat-compose">
             <div id="projectChatSuggest" class="project-chat-suggest" hidden>
@@ -482,6 +489,7 @@
           <label class="settings-field"><span><strong>Auto workspace policy</strong><small>Choose how Auto resolves when a Project is idle or busy.</small></span><select id="globalAutoWorkspacePolicy"><option value="busy-worktree">Busy project → Worktree</option><option value="always-main">Always Main</option><option value="always-worktree">Always Worktree</option></select></label>
           <label class="settings-field"><span><strong>Merge failure limit</strong><small>Automatic merge/recovery budget before falling back to an isolated Worktree.</small></span><input id="globalMergeFailureLimit" type="number" min="0" max="99" step="1" /></label>
           <label class="settings-field"><span><strong>Allow concurrent Main tasks</strong><small>Allow multiple Main Tasks to execute in isolated worktrees and merge later.</small></span><span class="settings-check-control"><input id="globalAllowConcurrentMain" type="checkbox" /><span>Allow</span></span></label>
+          <label class="settings-field"><span><strong data-i18n="settings.auto_merge_worktree">Auto-merge worktree</strong><small data-i18n="settings.auto_merge_worktree_help">Automatically merge completed worktree tasks back into the target branch.</small></span><span class="settings-check-control"><input id="globalAutoMergeWorktree" type="checkbox" checked /><span data-i18n="settings.auto_merge_enable">Enable</span></span></label>
         </section>
 
         <section id="settingsPanelDefaults" class="settings-panel" data-settings-panel="defaults" role="tabpanel" hidden>

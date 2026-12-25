@@ -30,6 +30,7 @@ def default_global_settings() -> dict[str, Any]:
             "auto_workspace_policy": "busy-worktree",
             "merge_failure_limit": 3,
             "allow_concurrent_main_tasks": False,
+            "auto_merge_worktree": True,
         },
         "interface": {
             "appearance": "system",
@@ -146,10 +147,14 @@ class GlobalSettingsStore:
         concurrent = execution.get("allow_concurrent_main_tasks")
         if not isinstance(concurrent, bool):
             raise ValueError("Allow concurrent Main tasks must be boolean")
+        auto_merge = execution.get("auto_merge_worktree", True)
+        if not isinstance(auto_merge, bool):
+            raise ValueError("Auto merge worktree must be boolean")
         value["execution"] = {
             "auto_workspace_policy": policy,
             "merge_failure_limit": merge_limit,
             "allow_concurrent_main_tasks": concurrent,
+            "auto_merge_worktree": auto_merge,
         }
 
         appearance = str(interface.get("appearance") or "").strip()

@@ -61,3 +61,55 @@ def test_task_draft_agent_uses_canonical_backend_timeout(tmp_path, monkeypatch, 
     assert captured["mode"] == "read"
     assert captured["reasoning"] == "high"
     assert '"draft"' in capsys.readouterr().out
+
+
+def test_task_draft_agent_falls_back_to_fresh_session_after_same_session_retries(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+
+    class Backend:
+        def configure_interaction(self, mode):
+            pass
+
+        def configure_reasoning(self, reasoning):
+            pass
+
+        def ask(self, prompt, session_id):
+            calls.append(session_id)
+            if len(calls) <= 3:
+                return SimpleNamespace(text="I need more details first.", session_id="sess-1")
+            return SimpleNamespace(
+                text='{"title":"Recovered","items":[{"title":"One","prompt":"Do one"}]}',
+                session_id="sess-2",
+            )
+
+    monkeypatch.setattr(
+        task_draft_agent,
+        "create_backend",
+        lambda *args, **kwargs: Backend(),
+    )
+    monkeypatch.setattr(
+        task_draft_agent,
+        "configure_interaction_args",
+        lambda backend, mode, args: list(args),
+    )
+    monkeypatch.setattr(
+        task_draft_agent,
+        "configure_model_args",
+        lambda backend, args, model: list(args),
+    )
+    monkeypatch.setattr(task_draft_agent.sys, "stdin", io.StringIO("build one task"))
+
+    code = task_draft_agent.main([
+        "--project-root",
+        str(tmp_path),
+        "--backend",
+        "qwen",
+        "--draft-mode",
+        "single",
+    ])
+
+    assert code == 0
+    assert calls == ["", "sess-1", "sess-1", ""]
+    assert '"Recovered"' in capsys.readouterr().out

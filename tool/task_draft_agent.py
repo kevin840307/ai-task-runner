@@ -12,6 +12,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from runner.agent import BackendError, configure_interaction_args, configure_model_args, create_backend
+from runner.agent.structured import parse_result, require_object, structured_call
+from runner.errors import RunnerError, StructuredOutputError
 from tool.task_draft_contract import (
     TASK_DRAFT_AGENT_TIMEOUT_SECONDS,
     TASK_DRAFT_ERROR_CHARS,
@@ -21,28 +23,7 @@ PROMPT_FILE = ROOT / "ui" / "task_draft_prompt.md"
 
 
 def _extract_object(text: str) -> dict:
-    raw = str(text or "").strip()
-    fence = chr(96) * 3
-    candidates = [raw]
-    if fence in raw:
-        candidates.extend(raw.split(fence))
-    for candidate in candidates:
-        value = candidate.strip()
-        if value.lower().startswith("json"):
-            value = value[4:].lstrip()
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            start, end = value.find("{"), value.rfind("}")
-            if start < 0 or end <= start:
-                continue
-            try:
-                parsed = json.loads(value[start:end + 1])
-            except json.JSONDecodeError:
-                continue
-        if isinstance(parsed, dict):
-            return parsed
-    raise ValueError("TaskDraft Agent did not return one JSON object")
+    return parse_result(text, require_object)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,7 +34,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reasoning", default="")
     parser.add_argument("--draft-mode", choices=("auto", "single", "list"), required=True)
     args = parser.parse_args(argv)
-    spec = sys.stdin.read().strip()
+    try:
+        if hasattr(sys.stdin, "buffer"):
+            spec = sys.stdin.buffer.read().decode("utf-8").strip()
+        else:
+            spec = sys.stdin.read().strip()
+    except UnicodeDecodeError:
+        print(json.dumps({"error": "TaskDraft spec must be UTF-8"}))
+        return 2
     if not spec:
         print(json.dumps({"error": "TaskDraft spec is empty"}))
         return 2
@@ -71,9 +59,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         backend.configure_interaction("read")
         backend.configure_reasoning(args.reasoning)
-        result = backend.ask(prompt, "")
-        payload = _extract_object(result.text)
-    except (BackendError, OSError, ValueError) as exc:
+        session_id = ""
+
+        def ask(text: str) -> str:
+            nonlocal session_id
+            result = backend.ask(text if session_id or text == prompt else prompt + "\n\n" + text, session_id)
+            session_id = getattr(result, "session_id", "") or session_id
+            return result.text
+
+        try:
+            payload = structured_call(prompt, _extract_object, ask, retries=2)
+        except StructuredOutputError:
+            if not session_id:
+                raise
+            session_id = ""
+            payload = structured_call(prompt, _extract_object, ask, retries=0)
+    except (BackendError, OSError, ValueError, RunnerError) as exc:
         detail = str(exc)
         print(json.dumps({"error": detail[-TASK_DRAFT_ERROR_CHARS:]}, ensure_ascii=False))
         return 1

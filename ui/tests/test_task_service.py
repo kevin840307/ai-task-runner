@@ -43,22 +43,34 @@ def test_task_draft_tool_uses_shared_timeout_and_bounded_errors(
     project.mkdir(parents=True)
     captured: dict[str, object] = {}
 
-    class Completed:
-        returncode = 0
-        stdout = json.dumps({
-            "draft": {
-                "title": "Generated",
-                "items": [{"title": "One", "prompt": "Do one"}],
-            }
-        })
-        stderr = ""
+    class CompletedProcess:
+        def __init__(self, returncode: int, stdout: str, stderr: str) -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+            self.pid = 4242
 
-    def fake_run(command, **kwargs):
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, input=None, timeout=None):
+            captured["timeout"] = timeout
+            return self.stdout, self.stderr
+
+    def fake_popen(command, **kwargs):
         captured["command"] = list(command)
-        captured["timeout"] = kwargs.get("timeout")
-        return Completed()
+        return CompletedProcess(
+            0,
+            json.dumps({
+                "draft": {
+                    "title": "Generated",
+                    "items": [{"title": "One", "prompt": "Do one"}],
+                }
+            }),
+            "",
+        )
 
-    monkeypatch.setattr("ui.task_draft_service.subprocess.run", fake_run)
+    monkeypatch.setattr("ui.task_draft_service.subprocess.Popen", fake_popen)
     service = TaskDraftService(repo)
     result = service._run_tool(
         project=project,
@@ -73,14 +85,13 @@ def test_task_draft_tool_uses_shared_timeout_and_bounded_errors(
         TASK_DRAFT_AGENT_TIMEOUT_SECONDS + TASK_DRAFT_WRAPPER_GRACE_SECONDS
     )
 
-    class Failed:
-        returncode = 1
-        stdout = ""
-        stderr = ("x" * (TASK_DRAFT_ERROR_CHARS + 200)) + "TAIL"
-
     monkeypatch.setattr(
-        "ui.task_draft_service.subprocess.run",
-        lambda *args, **kwargs: Failed(),
+        "ui.task_draft_service.subprocess.Popen",
+        lambda *args, **kwargs: CompletedProcess(
+            1,
+            "",
+            ("x" * (TASK_DRAFT_ERROR_CHARS + 200)) + "TAIL",
+        ),
     )
     with pytest.raises(ValueError) as exc_info:
         service._run_tool(
@@ -101,13 +112,28 @@ def test_task_draft_tool_timeout_is_fail_closed(tmp_path: Path, monkeypatch) -> 
     project = repo / "project"
     project.mkdir(parents=True)
 
-    def timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(
-            cmd="task-draft-agent",
-            timeout=kwargs.get("timeout", 0),
-        )
+    class TimeoutProcess:
+        pid = 4243
 
-    monkeypatch.setattr("ui.task_draft_service.subprocess.run", timeout)
+        def poll(self):
+            return None
+
+        def communicate(self, input=None, timeout=None):
+            if input is not None:
+                raise subprocess.TimeoutExpired(
+                    cmd="task-draft-agent",
+                    timeout=timeout or 0,
+                )
+            return "", ""
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(
+        "ui.task_draft_service.subprocess.Popen",
+        lambda *args, **kwargs: TimeoutProcess(),
+    )
+    monkeypatch.setattr(TaskDraftService, "_terminate_process", staticmethod(lambda _p: None))
     service = TaskDraftService(repo)
     with pytest.raises(ValueError, match="TaskDraft generation failed"):
         service._run_tool(
@@ -118,6 +144,65 @@ def test_task_draft_tool_timeout_is_fail_closed(tmp_path: Path, monkeypatch) -> 
             draft_mode="single",
             spec="timeout",
         )
+
+
+def test_task_draft_cancel_terminates_active_process(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    repo = tmp_path / "repo"
+    project = repo / "project"
+    project.mkdir(parents=True)
+    started = threading.Event()
+    unblock = threading.Event()
+    terminated: list[int] = []
+
+    class RunningProcess:
+        pid = 5151
+
+        def poll(self):
+            return None if not unblock.is_set() else 1
+
+        def communicate(self, input=None, timeout=None):
+            started.set()
+            unblock.wait(timeout=5)
+            return "", ""
+
+    monkeypatch.setattr(
+        "ui.task_draft_service.subprocess.Popen",
+        lambda *args, **kwargs: RunningProcess(),
+    )
+    monkeypatch.setattr(
+        TaskDraftService,
+        "_terminate_process",
+        staticmethod(lambda proc: (terminated.append(proc.pid), unblock.set())),
+    )
+    service = TaskDraftService(repo)
+    errors: list[Exception] = []
+
+    def run_generate() -> None:
+        try:
+            service.generate(
+                project,
+                spec="long running spec",
+                draft_mode="single",
+                backend="qwen",
+                request_id="req-cancel-1",
+                session_id="chat-1",
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_generate)
+    worker.start()
+    assert started.wait(timeout=3)
+    cancelled = service.cancel(project, session_id="chat-1", request_id="req-cancel-1")
+    worker.join(timeout=3)
+
+    assert cancelled["cancelled"] is True
+    assert cancelled["terminated"] == 1
+    assert terminated == [5151]
+    assert len(errors) == 1
+    assert "cancelled" in str(errors[0]).lower()
 
 
 def test_missing_project_fails_before_task_draft_agent_or_task_validation(
@@ -1417,6 +1502,16 @@ def test_task_draft_and_create_http_contract_are_separate(tmp_path: Path) -> Non
             },
         )
         assert dismissed["dismissed"] is True
+        cancelled = _json_request(
+            f"{base}/api/chat/task-draft/cancel",
+            method="POST",
+            body={
+                "project": str(project),
+                "session_id": session_id,
+                "request_id": "http-draft-cancel-1",
+            },
+        )
+        assert cancelled["cancelled"] is True
 
         dumped = _json_request(
             f"{base}/api/tasks/yaml/dump",

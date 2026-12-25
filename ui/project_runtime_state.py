@@ -158,11 +158,13 @@ class ProjectRuntimeMixin:
             if not raw_path:
                 continue
             path = self._project_display_path(raw_path)
+            project_path = Path(path)
+            if any(part.lower() == ".worktrees" for part in project_path.parts):
+                continue
             key = self._project_path_key(path)
             if key in seen:
                 continue
             seen.add(key)
-            project_path = Path(path)
             summary = (
                 {"status": "idle", "stage": "", "completed_count": 0, "total": 0}
                 if exclude_key and key == exclude_key

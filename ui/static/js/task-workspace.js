@@ -2618,7 +2618,30 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       previewCopy.textContent = tr("task.workspace_safe", "Isolated Worktree is always safe to select.");
     }
     availabilityNote.append(previewTitle, previewCopy);
-    workspaceSection.append(workspaceHead, workspace, workspaceOptions, availabilityNote);
+    const autoMergeRow = document.createElement("label");
+    autoMergeRow.className = "task-workspace-field task-workspace-auto-merge";
+    const autoMergeLabel = document.createElement("span");
+    autoMergeLabel.textContent = tr("task.auto_merge", "Worktree auto-merge");
+    const autoMergeSelect = document.createElement("select");
+    autoMergeSelect.id = "taskWorkspaceAutoMerge";
+    for (const [value, label] of [
+      ["inherit", tr("task.auto_merge_inherit", "Use global default")],
+      ["on", tr("task.auto_merge_on", "Auto-merge when complete")],
+      ["off", tr("task.auto_merge_off", "Manual merge (worktree ready)")],
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      autoMergeSelect.appendChild(option);
+    }
+    autoMergeSelect.value = String(item.auto_merge || "inherit");
+    autoMergeSelect.addEventListener("change", () => {
+      captureVisibleEditorInputs(editorDraft()?.items?.[state.index] || item);
+      updateItem(state.index, "auto_merge", autoMergeSelect.value);
+      render();
+    });
+    autoMergeRow.append(autoMergeLabel, autoMergeSelect);
+    workspaceSection.append(workspaceHead, workspace, workspaceOptions, availabilityNote, autoMergeRow);
 
     const source = sourceState(item);
 

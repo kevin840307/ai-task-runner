@@ -464,6 +464,15 @@ class Handler(SimpleHTTPRequestHandler):
                     str(body.get("draft_id", "")),
                     session_id=session_id,
                 ))
+            if parsed.path == "/api/chat/task-draft/cancel":
+                project = self._project(body)
+                session_id = str(body.get("session_id", ""))
+                self.state.chat_service.messages(project, session_id)
+                return self._json(self.state.task_drafts.cancel(
+                    project,
+                    session_id=session_id,
+                    request_id=str(body.get("request_id", "")),
+                ))
             if parsed.path == "/api/tasks/create-from-draft":
                 project = self._project(body)
                 session_id = str(body.get("session_id", ""))

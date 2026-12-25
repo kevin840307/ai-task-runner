@@ -66,6 +66,8 @@ class TaskRunService:
         self._auto_watch = bool(auto_watch)
         self._watch_lock = threading.Lock()
         self._start_lock = threading.Lock()
+        self._merge_locks_guard = threading.Lock()
+        self._merge_locks: dict[str, threading.RLock] = {}
         self._watching: set[tuple[str, str]] = set()
 
     def list(self, project: Path) -> dict[str, Any]:
@@ -655,7 +657,7 @@ class TaskRunService:
                 "branch": prepared.task_branch,
                 "path": str(prepared.worktree_path),
             }
-            if prepared.effective_mode == "worktree":
+            if prepared.effective_mode == "worktree" and not self._should_auto_merge_worktree(task):
                 return self._complete_item(
                     project,
                     task_id,
@@ -781,7 +783,35 @@ class TaskRunService:
         self._ensure_watcher(source_project, task_id)
         return self.get(source_project, task_id)
 
+    def _merge_lock_for(self, project: Path) -> threading.RLock:
+        key = str(Path(project).expanduser().resolve())
+        with self._merge_locks_guard:
+            return self._merge_locks.setdefault(key, threading.RLock())
+
+    def _should_auto_merge_worktree(self, task: dict[str, Any]) -> bool:
+        run = task.get("run") if isinstance(task.get("run"), dict) else {}
+        item_index = int(run.get("item_index") or 0)
+        items = task.get("items") if isinstance(task.get("items"), list) else []
+        item = items[item_index] if 0 <= item_index < len(items) and isinstance(items[item_index], dict) else {}
+        mode = str(item.get("auto_merge") or task.get("auto_merge") or "inherit").strip().lower()
+        if mode == "on":
+            return True
+        if mode == "off":
+            return False
+        settings = self._execution_settings()
+        return bool(settings.get("auto_merge_worktree", True))
+
     def _apply_merge(
+        self,
+        project: Path,
+        task_id: str,
+        prepared: PreparedWorkspace,
+        snapshot: WorkspaceSnapshot,
+    ) -> dict[str, Any]:
+        with self._merge_lock_for(project):
+            return self._apply_merge_unlocked(project, task_id, prepared, snapshot)
+
+    def _apply_merge_unlocked(
         self,
         project: Path,
         task_id: str,

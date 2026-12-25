@@ -4478,8 +4478,11 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
             draft.wait_for()
             assert indicator.is_hidden()
             draft.get_by_role("button", name="Create and run").click()
-            receipt = page.locator(".project-chat-task-receipt").filter(has_text="Browser generated draft").last
-            receipt.locator('[data-runtime-state="queued"]').wait_for()
+            assert page.locator(".project-chat-task-receipt").count() == 0
+            badge = page.locator("#projectChatView .project-chat-header-actions #projectChatRunningTasksBadge")
+            badge.wait_for(state="visible")
+            assert badge.get_attribute("data-state") == "queued"
+            assert "1 queued" in badge.inner_text()
             assert page.locator("#taskWorkspaceOverlay").is_hidden()
             task_path = state.tasks._state_path(root)
             raw = json.loads(task_path.read_text(encoding="utf-8"))
@@ -4487,12 +4490,15 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
             task["queued"] = False
             task["status"] = "ongoing"
             task_path.write_text(json.dumps(raw), encoding="utf-8")
-            receipt.locator('[data-runtime-state="running"]').wait_for()
-            assert "project-chat-working" in receipt.get_attribute("class")
+            page.wait_for_function("document.querySelector('#projectChatRunningTasksBadge')?.getAttribute('data-state') === 'running'")
+            assert "1 running" in badge.inner_text()
+            page.click("#projectChatRunningTasksBadge")
+            page.locator("#tasksBoardView").wait_for(state="visible")
+            page.locator("#projectList .project-root").first.click()
+            page.locator("#projectChatView").wait_for(state="visible")
             task["status"] = "closed"
             task_path.write_text(json.dumps(raw), encoding="utf-8")
-            receipt.locator('[data-runtime-state="completed"]').wait_for()
-            assert "project-chat-working" not in receipt.get_attribute("class")
+            badge.wait_for(state="hidden")
 
             page.fill("#projectChatInput", "@task mock:error")
             page.click("#projectChatSendButton")
@@ -4834,6 +4840,9 @@ def test_project_chat_keeps_native_goal_in_chat_and_queues_explicit_runner_reque
             page.locator("#projectList .project-root").first.click()
             page.wait_for_function("!document.querySelector('#projectChatView')?.hidden")
 
+            page.click("#projectChatStartTask")
+            assert page.locator("#projectChatInput").input_value() == "@task "
+            page.fill("#projectChatInput", "")
             page.click("#projectChatStartAsk")
             assert page.locator("#projectChatInput").evaluate("(input) => input === document.activeElement")
             page.click("#projectChatStartSkills")
@@ -5245,6 +5254,13 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             page.locator("#globalAllowConcurrentMain").check()
             page.wait_for_timeout(30)
             assert state.global_settings.get()["execution"]["allow_concurrent_main_tasks"] is True
+
+            page.locator("#globalAutoMergeWorktree").uncheck()
+            page.wait_for_timeout(30)
+            assert state.global_settings.get()["execution"]["auto_merge_worktree"] is False
+            page.locator("#globalAutoMergeWorktree").check()
+            page.wait_for_timeout(30)
+            assert state.global_settings.get()["execution"]["auto_merge_worktree"] is True
 
             page.click("[data-settings-tab='interface']")
             answer_colors = []
@@ -6680,6 +6696,10 @@ def test_workspace_options_follow_backend_resolver_and_merge_failure_count_is_ta
                 assert main_option.get_attribute("data-effective-mode") == ("main" if main_enabled else "")
                 assert worktree_option.evaluate("(node) => node.disabled") is False
                 assert worktree_option.get_attribute("data-effective-mode") == "worktree"
+                assert page.locator("#taskWorkspaceAutoMerge").input_value() == "inherit"
+                page.select_option("#taskWorkspaceAutoMerge", "off")
+                assert page.locator("#taskWorkspaceAutoMerge").input_value() == "off"
+                page.select_option("#taskWorkspaceAutoMerge", "inherit")
                 page.click("#taskWorkspaceFooterBack")
                 page.wait_for_function("document.querySelector('#taskWorkspaceOverlay')?.hidden === true")
 

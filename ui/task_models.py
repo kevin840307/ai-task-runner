@@ -129,6 +129,9 @@ def validate_task_draft_for_create(
         workspace = str(raw.get("workspace") or "auto").strip().lower()
         if workspace not in WORKSPACE_POLICIES:
             raise ValueError(f"Unsupported workspace policy: {workspace}")
+        auto_merge = str(raw.get("auto_merge") or "inherit").strip().lower()
+        if auto_merge not in {"inherit", "on", "off"}:
+            raise ValueError(f"Unsupported auto_merge policy: {auto_merge}")
         item_id = optional_item_id(raw.get("item_id"), f"Task item {index + 1} id")
         if item_id and item_id in seen_item_ids:
             raise ValueError("TaskDraft contains duplicate Task item ids")
@@ -177,6 +180,8 @@ def validate_task_draft_for_create(
         backend = bounded_text(raw.get("backend"), f"Task item {index + 1} Agent", 120, required=False)
         if backend:
             item["backend"] = backend
+        if auto_merge in {"on", "off"}:
+            item["auto_merge"] = auto_merge
         if item_id:
             item["item_id"] = item_id
         items.append(item)

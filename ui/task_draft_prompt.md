@@ -23,3 +23,4 @@ Mode contract:
 - Each prompt must be self-contained enough for a Runner execution/review workflow.
 - Do not output Project, Workflow, workspace, runtime, retry, recovery, merge, session, branch, or worktree fields. Backend owns those values.
 - Do not claim files were changed or tests were run.
+- Always output the single JSON object directly with no surrounding prose, questions, or explanations—even if the specification is brief, ambiguous, or written in a non-English language.

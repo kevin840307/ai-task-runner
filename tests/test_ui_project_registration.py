@@ -91,3 +91,18 @@ def test_register_ui_project_explicit_name_overrides_existing_display_name(tmp_p
 
     rows = json.loads(projects.read_text(encoding="utf-8"))
     assert rows == [{"name": "YAML Project", "path": str(project.resolve())}]
+
+
+def test_register_ui_project_skips_worktree_paths(tmp_path):
+    repo = tmp_path / "repo"
+    worktree = tmp_path / ".worktrees" / "test2" / "task-123-r1"
+    worktree.mkdir(parents=True)
+    linked = tmp_path / "linked-worktree"
+    linked.mkdir()
+    (linked / ".git").write_text("gitdir: C:/repo/.git/worktrees/task-123-r1\n", encoding="utf-8")
+
+    register_ui_project(worktree, repo_root=repo)
+    register_ui_project(linked, repo_root=repo)
+
+    projects = repo / "ui" / "data" / "projects.json"
+    assert not projects.exists()

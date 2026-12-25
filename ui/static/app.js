@@ -285,6 +285,7 @@ function renderGlobalSettingsForm() {
   if ($("globalAutoWorkspacePolicy")) $("globalAutoWorkspacePolicy").value = execution.auto_workspace_policy || "busy-worktree";
   if ($("globalMergeFailureLimit")) $("globalMergeFailureLimit").value = String(execution.merge_failure_limit ?? 3);
   if ($("globalAllowConcurrentMain")) $("globalAllowConcurrentMain").checked = !!execution.allow_concurrent_main_tasks;
+  if ($("globalAutoMergeWorktree")) $("globalAutoMergeWorktree").checked = execution.auto_merge_worktree !== false;
   const agent = $("globalDefaultAgent");
   if (agent) {
     const selected = String(defaults.agent || "");
@@ -2748,6 +2749,7 @@ document.querySelectorAll("[data-settings-tab]").forEach((button) => {
 $("globalAutoWorkspacePolicy")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { auto_workspace_policy: event.currentTarget.value } }).catch((error) => showActionError(error.message, "Settings update failed")));
 $("globalMergeFailureLimit")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { merge_failure_limit: Number(event.currentTarget.value) } }).catch((error) => showActionError(error.message, "Settings update failed")));
 $("globalAllowConcurrentMain")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { allow_concurrent_main_tasks: !!event.currentTarget.checked } }).catch((error) => showActionError(error.message, "Settings update failed")));
+$("globalAutoMergeWorktree")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { auto_merge_worktree: !!event.currentTarget.checked } }).catch((error) => showActionError(error.message, "Settings update failed")));
 $("globalDefaultAgent")?.addEventListener("change", (event) => {
   const agent = event.currentTarget.value;
   void updateGlobalSettings({ defaults: { agent, model: "", reasoning: "" } })

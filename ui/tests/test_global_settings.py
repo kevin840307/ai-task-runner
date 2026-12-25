@@ -15,6 +15,7 @@ def test_global_settings_defaults_and_roundtrip(tmp_path: Path) -> None:
     assert initial["version"] == 1
     assert initial["execution"]["merge_failure_limit"] == 3
     assert initial["execution"]["allow_concurrent_main_tasks"] is False
+    assert initial["execution"]["auto_merge_worktree"] is True
     assert initial["interface"] == {
         "appearance": "system",
         "theme": "teal",

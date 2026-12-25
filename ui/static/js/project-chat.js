@@ -23,7 +23,8 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   let suggestionIndex = 0;
   const taskDraftsBySession = new Map();
   const taskOperations = new Map();
-  const taskReceipts = new Map();
+  const activeTaskDraftRequests = new Map();
+  let lastTasksSummary = [];
   let renderedMessageScope = "";
   let queueItems = [];
   let queueBusy = false;
@@ -654,8 +655,10 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const input = byId("projectChatInput");
     const ask = byId("projectChatStartAsk");
     const skills = byId("projectChatStartSkills");
+    const startTask = byId("projectChatStartTask");
     if (ask) ask.disabled = !project;
     if (skills) skills.disabled = !project || (!!input?.value.trim() && !suggestionQuery());
+    if (startTask) startTask.disabled = !project;
   }
 
   function renderQueueControls() {
@@ -673,14 +676,20 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const waiting = activeAsk?.status === "waiting";
     const answering = waiting && submittingAsk?.id === activeAsk.ask_id;
     const hasText = !!input?.value.trim();
-    const stopping = !waiting && queueBusy && !hasText;
+    const owner = composerDraftKey();
+    const taskOp = taskOperations.get(owner);
+    const stoppingDraft = taskOp === "generating" && activeTaskDraftRequests.has(owner);
+    const stopping = stoppingDraft || (!waiting && !taskOp && queueBusy && !hasText);
+    const cancelPending = stoppingDraft
+      ? !!activeTaskDraftRequests.get(owner)?.cancelPending
+      : turnCancelPending;
     const label = waiting ? tr("chat.answer", "Answer") : stopping
       ? tr("actions.stop", "Stop")
       : queueBusy ? tr("chat.queue", "Queue") : tr("chat.send", "Send");
     for (const button of [byId("projectChatSendButton"), byId("projectChatExpandedSend")]) {
       if (!button) continue;
-      button.disabled = !project || !activeSessionId || (waiting && (!hasText || answering)) || (stopping && turnCancelPending);
-      button.setAttribute("aria-busy", String(answering || (stopping && turnCancelPending)));
+      button.disabled = !project || !activeSessionId || (!!taskOp && !stoppingDraft) || (waiting && (!hasText || answering)) || (stopping && cancelPending);
+      button.setAttribute("aria-busy", String(answering || (stopping && cancelPending)));
       button.classList.toggle("danger", stopping);
       button.classList.toggle("primary", !stopping);
       button.textContent = label;
@@ -696,9 +705,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     renderQueueControls();
     renderChatActivity();
     renderComposerAction();
-    if (input) input.disabled = !project || !activeSessionId;
+    if (input) input.disabled = !project || !activeSessionId || taskOperations.has(composerDraftKey());
     const expand = byId("projectChatExpandInput");
-    if (expand) expand.disabled = !project || !activeSessionId;
+    if (expand) expand.disabled = !project || !activeSessionId || taskOperations.has(composerDraftKey());
     renderStartActions();
     scheduleQueuePoll();
   }
@@ -1185,6 +1194,37 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     root.insertBefore(card, before);
   }
 
+  function renderRunningTasksBadge(tasks = lastTasksSummary) {
+    lastTasksSummary = Array.isArray(tasks) ? tasks : [];
+    const badge = byId("projectChatRunningTasksBadge");
+    if (!badge) return;
+    if (!project) {
+      badge.hidden = true;
+      badge.textContent = "";
+      delete badge.dataset.state;
+      return;
+    }
+    const runningCount = lastTasksSummary.filter((task) =>
+      ["running", "merging", "recovering", "retrying"].includes(taskRuntimeStatus(task).key)).length;
+    const queuedCount = lastTasksSummary.filter((task) =>
+      taskRuntimeStatus(task).key === "queued").length;
+    if (runningCount > 0) {
+      badge.hidden = false;
+      badge.dataset.state = "running";
+      badge.textContent = trf("chat.tasks_running", { count: runningCount }, "{count} running");
+      badge.title = tr("nav.tasks", "Tasks");
+    } else if (queuedCount > 0) {
+      badge.hidden = false;
+      badge.dataset.state = "queued";
+      badge.textContent = trf("chat.tasks_queued", { count: queuedCount }, "{count} queued");
+      badge.title = tr("nav.tasks", "Tasks");
+    } else {
+      badge.hidden = true;
+      badge.textContent = "";
+      delete badge.dataset.state;
+    }
+  }
+
   function renderTaskActivity() {
     const owner = composerDraftKey();
     const operation = taskOperations.get(owner);
@@ -1194,57 +1234,30 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     progress.hidden = !operation;
     if (progress.textContent !== caption) progress.textContent = caption;
     byId("projectChatEmptyMessages").hidden = messageRows.length > 0 || activeDrafts().length > 0
-      || !!activeAsk || !!operation || !!taskReceipts.get(owner)?.length
+      || !!activeAsk || !!operation
       || !!byId("projectChatMessages").querySelector(".project-chat-pending");
-
-    const receipts = taskReceipts.get(owner) || [];
-    const display = byId("projectChatTaskReceipts");
-    display.hidden = !receipts.length;
-    const snapshot = JSON.stringify([owner, window.I18n?.getLanguage?.(),
-      receipts.map((task) => [task.task_id, task.title, taskRuntimeStatus(task).key])]);
-    if (display.dataset.snapshot === snapshot) return;
-    display.dataset.snapshot = snapshot;
-    const nodes = receipts.map((task) => {
-      const runtime = taskRuntimeStatus(task);
-      const status = document.createElement("span");
-      if (runtime.key === "idle") status.textContent = tr("chat.task_created", "Task created");
-      else renderRuntimeStatus(status, runtime, tr);
-      const card = document.createElement("article");
-      card.className = "project-chat-task-receipt";
-      card.classList.toggle("project-chat-working", ["running", "merging", "recovering", "retrying"].includes(runtime.key));
-      const title = document.createElement("strong");
-      title.textContent = task.title;
-      const view = document.createElement("button");
-      view.type = "button";
-      view.textContent = tr("chat.view_task", "View task");
-      view.onclick = () => {
-        const latest = taskReceipts.get(owner)?.find((row) => row.task_id === task.task_id) || task;
-        openTask?.(latest, { returnFocus: view, workflows: settingsCatalog.workflows, focus: taskRuntimeStatus(latest).action });
-      };
-      card.append(title, status, view);
-      return card;
-    });
-    display.replaceChildren(...nodes);
+    renderRunningTasksBadge(lastTasksSummary);
   }
 
   async function refreshTaskReceipts({ force = false } = {}) {
-    const owner = composerDraftKey();
-    const receipts = taskReceipts.get(owner);
-    if (!receipts?.length || (!force && !receipts.some((task) => task.queued || task.status === "ongoing"))) return;
     const path = projectPath();
+    if (!path) {
+      renderRunningTasksBadge([]);
+      return;
+    }
+    if (!force && document.hidden) return;
     const data = await api("/api/tasks?project=" + encodeURIComponent(path), { timeoutMs: 15000 });
-    if (taskReceipts.get(owner) !== receipts) return;
-    const tasks = new Map((data.tasks || []).map((task) => [task.task_id, task]));
-    const next = receipts.map((task) => tasks.get(task.task_id) || task);
-    if (JSON.stringify(next) === JSON.stringify(receipts)) return;
-    taskReceipts.set(owner, next);
-    if (composerDraftKey() === owner) renderTaskActivity();
+    if (projectPath() !== path) return;
+    renderRunningTasksBadge(data.tasks || []);
   }
 
   function setTaskOperation(owner, operation) {
     if (operation) taskOperations.set(owner, operation);
     else taskOperations.delete(owner);
-    if (composerDraftKey() === owner) renderTaskActivity();
+    if (composerDraftKey() === owner) {
+      renderTaskActivity();
+      renderTurnState();
+    }
   }
 
   function currentAskQuestion() {
@@ -1780,8 +1793,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       } catch (_) {}
       const rows = (taskDraftsBySession.get(viewSession) || []).filter((row) => row.draft_id !== entry.draft_id);
       taskDraftsBySession.set(viewSession, rows);
-      const receipts = (taskReceipts.get(owner) || []).filter((row) => row.task_id !== task.task_id);
-      taskReceipts.set(owner, [...receipts, task]);
+      void refreshTaskReceipts({ force: true }).catch(() => {});
       if (composerDraftKey() !== owner) return;
       renderMessages();
       if (!run) openTask?.(task, {
@@ -1824,18 +1836,22 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const path = projectPath();
     const session = activeSessionId;
     const owner = composerDraftKey();
+    const reqId = requestId();
+    const controller = new AbortController();
+    activeTaskDraftRequests.set(owner, { path, session, requestId: reqId, controller, cancelPending: false });
     setTaskOperation(owner, "generating");
     const thread = byId("projectChatMessages");
     thread.scrollTop = thread.scrollHeight;
     try {
       const data = await api("/api/chat/task-draft", {
         method: "POST",
+        signal: controller.signal,
         body: JSON.stringify({
           project: path,
           session_id: session,
           mode: command.mode,
           spec: command.spec,
-          request_id: requestId(),
+          request_id: reqId,
         }),
       });
       const rows = [...(taskDraftsBySession.get(session) || []), data];
@@ -1843,15 +1859,44 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       if (command.run) await createTaskFromDraft(data.draft_id, byId("projectChatInput"), true, { path, session, owner });
       else if (composerDraftKey() === owner) renderMessages();
     } finally {
+      if (activeTaskDraftRequests.get(owner)?.requestId === reqId) {
+        activeTaskDraftRequests.delete(owner);
+      }
       setTaskOperation(owner, null);
     }
+  }
+
+  async function cancelTaskDraft() {
+    const owner = composerDraftKey();
+    const active = activeTaskDraftRequests.get(owner);
+    if (!active || active.cancelPending) return;
+    active.cancelPending = true;
+    renderTurnState();
+    try {
+      await api("/api/chat/task-draft/cancel", {
+        method: "POST",
+        body: JSON.stringify({
+          project: active.path,
+          session_id: active.session,
+          request_id: active.requestId,
+        }),
+      });
+    } catch (error) {
+      if (activeTaskDraftRequests.get(owner) === active) {
+        active.cancelPending = false;
+        renderTurnState();
+      }
+      showError?.(error.message, "Stop TaskDraft generation failed");
+      return;
+    }
+    active.controller.abort();
   }
 
   async function sendMessage() {
     const input = byId("projectChatInput");
     const draft = String(input?.value || "");
     const text = draft.trim();
-    if (!project || !activeSessionId || !text) return;
+    if (!project || !activeSessionId || !text || taskOperations.has(composerDraftKey())) return;
     if (activeAsk?.status === "waiting") {
       const question = currentAskQuestion();
       if (!question || submittingAsk?.id === activeAsk.ask_id) return;
@@ -1872,7 +1917,6 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       return;
     }
     const command = taskCommand(text);
-    if (command && taskOperations.has(composerDraftKey())) return;
     const askDemo = /^@ask-demo\s*$/i.test(text);
     const draftKey = composerDraftKey();
     setComposerExpanded(false);
@@ -1897,7 +1941,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         await generateTaskDraft(command);
       } catch (error) {
         restoreDraft();
-        showError?.(error.message, "TaskDraft generation failed");
+        if (error?.name !== "AbortError" && !error?.cancelled) {
+          showError?.(error.message, "TaskDraft generation failed");
+        }
       } finally {
         input?.focus();
       }
@@ -2110,6 +2156,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       refreshSettingsCatalog(),
       refreshAgentCapabilities(),
       refreshRunnerCapabilities(),
+      refreshTaskReceipts({ force: true }),
     ]);
     const newChat = byId("newProjectChatButton");
     if (newChat) newChat.disabled = !project;
@@ -2221,7 +2268,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   }, true);
   for (const id of ["projectChatSendButton", "projectChatExpandedSend"]) {
     byId(id)?.addEventListener("click", () => {
-      if (!activeAsk && queueBusy && !byId("projectChatInput")?.value.trim()) void cancelTurn();
+      const owner = composerDraftKey();
+      if (taskOperations.get(owner) === "generating" && activeTaskDraftRequests.has(owner)) void cancelTaskDraft();
+      else if (!activeAsk && queueBusy && !byId("projectChatInput")?.value.trim()) void cancelTurn();
       else void sendMessage();
     });
   }
@@ -2245,6 +2294,18 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       input.dispatchEvent(new Event("input"));
     }
     input.focus();
+  });
+  byId("projectChatStartTask")?.addEventListener("click", () => {
+    const input = byId("projectChatInput");
+    if (!input || input.disabled) return;
+    if (!input.value.trim() || suggestionQuery()) {
+      input.value = "@task ";
+      input.dispatchEvent(new Event("input"));
+    }
+    input.focus();
+  });
+  byId("projectChatRunningTasksBadge")?.addEventListener("click", () => {
+    byId("chatNav")?.click();
   });
   byId("projectChatInput")?.addEventListener("input", (event) => {
     composerRevision += 1;
