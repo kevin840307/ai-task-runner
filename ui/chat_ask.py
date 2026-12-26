@@ -211,6 +211,7 @@ _ASK_INVITATION = re.compile(
 
 
 _ASK_LIST_ITEM = re.compile(r"^(?:[-+*]\s+|(?:\d+|[A-Za-z])[.)）、]\s*)(.+)$")
+_ASK_DESCRIBED_OPTION = re.compile(r"\*\*([^*\n]+)\*\*\s*(?:[-–—:：])\s*(\S.*)")
 _ASK_INLINE_PAIR = re.compile(r"\*\*([^*\n]+)\*\*\s*(?:\bor\b|或者?|／)\s*\*\*([^*\n]+)\*\*", re.IGNORECASE)
 _ASK_MULTIPLE = re.compile(r"多[選选]|[複复][選选]|\b(?:multi[- ](?:select|choice)|(?:choose|select) multiple)\b", re.IGNORECASE)
 
@@ -230,24 +231,34 @@ def invited_plain_questions(message: str, answer: str) -> list[dict[str, Any]] |
     questions = []
     for number, (index, prompt) in enumerate(prompts[:MAX_QUESTIONS], start=1):
         end = prompts[number][0] if number < len(prompts) else len(lines)
-        labels = []
+        options: dict[str, str] = {}
         for line in lines[index + 1:end]:
             option = _ASK_LIST_ITEM.fullmatch(line)
             if option is None:
                 break
-            labels.append(option[1].strip("*_").strip())
-        if not labels:
+            described = _ASK_DESCRIBED_OPTION.fullmatch(option[1])
+            if described:
+                label, description = (part.strip() for part in described.groups())
+            else:
+                label, description = option[1].strip("*_").strip(), ""
+            options.setdefault(label, description)
+        if not options:
             pairs = _ASK_INLINE_PAIR.findall(prompt)
             if len(pairs) == 1:
-                labels = [label.strip() for label in pairs[0]]
-        labels = list(dict.fromkeys(labels))
+                options = {label.strip(): "" for label in pairs[0]}
         question: dict[str, Any] = {
             "id": f"q{number}", "header": "提問" if re.search(r"[㐀-鿿]", prompt) else "Question",
             "question": prompt, "kind": "text",
         }
-        if 1 < len(labels) <= MAX_OPTIONS and all(0 < len(label) <= MAX_OPTION_TEXT for label in labels):
+        if 1 < len(options) <= MAX_OPTIONS and all(
+            0 < len(label) <= MAX_OPTION_TEXT and len(description) <= MAX_OPTION_TEXT
+            for label, description in options.items()
+        ):
             question["kind"] = "multi_choice" if _ASK_MULTIPLE.search(f"{message}\n{prompt}") else "choice"
-            question["options"] = [{"value": label, "label": label} for label in labels]
+            question["options"] = [
+                {"value": label, "label": label, "description": description}
+                for label, description in options.items()
+            ]
         questions.append(question)
     return questions or None
 

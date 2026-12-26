@@ -1462,6 +1462,23 @@ def test_invited_plain_questions_keep_visible_choices(
     assert [option["label"] for option in form["questions"][0]["options"]] == choices
 
 
+def test_invited_plain_question_keeps_list_option_descriptions(tmp_path: Path, chat_without_native_ask) -> None:
+    chat = ChatService()
+    session = chat.sessions(tmp_path)["active_session_id"]
+    reply = "Which format would you like?\n\n1. **Markdown** - Headers and code blocks\n2. **YAML** - Key-value pairs"
+    service = ChatAgentService(tmp_path, runner=lambda **_: {"text": reply})
+    result = service.turn(
+        tmp_path, chat, session_id=session, backend="qwen",
+        request_id="described-options", message="Ask me one question with two output formats",
+    )
+    assert result["status"] == "waiting_ask"
+    question = chat.ask(tmp_path, session)["ask"]["questions"][0]
+    assert question["options"] == [
+        {"value": "Markdown", "label": "Markdown", "description": "Headers and code blocks"},
+        {"value": "YAML", "label": "YAML", "description": "Key-value pairs"},
+    ]
+
+
 def test_native_ask_ends_turn_and_answer_uses_new_turn(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
