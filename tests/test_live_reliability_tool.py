@@ -3035,6 +3035,23 @@ def test_parallel_files_checks_every_delivered_file_on_merge(tmp_path, monkeypat
     assert len((tmp_path / "merge-checks.jsonl").read_text(encoding="utf-8").splitlines()) == 1
 
 
+def test_source_delivery_uses_a_separate_process_and_retains_its_report(tmp_path, monkeypatch):
+    config = settings(tmp_path)
+
+    def run_case(command, log, timeout):
+        assert Path(command[1]).name == "qwen_parallel_files_probe.py"
+        assert command[3:] == [str(config.agent_timeout), config.command, "disjoint"]
+        assert timeout == config.run_timeout
+        case = Path(command[2])
+        case.mkdir()
+        (case / "result.json").write_text('{"tasks": 2}', encoding="utf-8")
+        assert log.parent.name == "_harness-logs"
+        return 0
+
+    monkeypatch.setattr(live, "run_command", run_case)
+    assert live.parallel_files_delivery_probe(config, tmp_path, "parallel") == {"tasks": 2}
+
+
 def test_same_function_validates_both_changes_together(tmp_path, monkeypatch):
     from tool import qwen_parallel_files_probe as probe
 

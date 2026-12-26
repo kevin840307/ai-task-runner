@@ -20,7 +20,6 @@ if str(ROOT) not in sys.path:
 
 from process_launch import process_launch_options
 from runner.agent.qwen import ensure_qwen_rules
-from ui.server import UIState
 
 FILES = {
     "sorting": ("bubble_sort.py", "Define bubble_sort(values) using adjacent swaps. Return a new "
@@ -200,6 +199,8 @@ def _qwen_interval(workspace: Path, qwen_command: str) -> tuple[float, float]:
 
 
 def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "disjoint") -> dict:
+    from ui.server import UIState
+
     case = CASES[variant]
     root.mkdir(parents=True, exist_ok=False)
     project, app = root / "project", root / "app"
@@ -309,4 +310,5 @@ if __name__ == "__main__":
     if sys.argv[1] == "fixture":
         _fixture_stage(*sys.argv[2:])
     else:
-        print(json.dumps(run_probe(Path(sys.argv[1]).resolve(), float(sys.argv[2]), sys.argv[3])))
+        variant = sys.argv[4] if len(sys.argv) > 4 else "disjoint"
+        print(json.dumps(run_probe(Path(sys.argv[1]).resolve(), float(sys.argv[2]), sys.argv[3], variant=variant)))

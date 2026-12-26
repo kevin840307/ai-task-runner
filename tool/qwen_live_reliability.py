@@ -5304,17 +5304,29 @@ def multi_project_multi_task_delivery_probe(
     return summary
 
 
-def parallel_files_delivery_probe(settings: Settings, root: Path, case_name: str) -> dict:
-    from tool.qwen_parallel_files_probe import run_probe
+def _source_delivery_case(settings: Settings, case: Path, variant: str) -> dict:
+    """Run each short-lived UI service in its own process."""
+    log = console_log(case, "console.log")
+    command = [
+        sys.executable, str(Path(__file__).with_name("qwen_parallel_files_probe.py")),
+        str(case), str(settings.agent_timeout), settings.command, variant,
+    ]
+    code = run_command(command, log, settings.run_timeout)
+    if code:
+        detail = _tail_text(log.read_text(encoding="utf-8", errors="replace"))
+        raise RuntimeError(f"{variant} delivery probe exited {code}: {detail}")
+    return json.loads((case / "result.json").read_text(encoding="utf-8"))
 
-    return run_probe(root / case_name, settings.agent_timeout, settings.command)
+
+def parallel_files_delivery_probe(settings: Settings, root: Path, case_name: str) -> dict:
+    return _source_delivery_case(settings, root / case_name, "disjoint")
 
 
 def source_code_conflicts_probe(settings: Settings, root: Path, case_name: str) -> dict:
-    from tool.qwen_parallel_files_probe import CASES, run_probe
+    from tool.qwen_parallel_files_probe import CASES
 
     return {
-        variant: run_probe(root / case_name / variant, settings.agent_timeout, settings.command, variant=variant)
+        variant: _source_delivery_case(settings, root / case_name / variant, variant)
         for variant, case in CASES.items()
         if case.conflict_file
     }
