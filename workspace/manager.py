@@ -1,6 +1,8 @@
 """Single resolver/prepare owner for Task execution workspaces."""
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -89,6 +91,16 @@ def _recovery_identity(task_id: str, run_number: int, failure_number: int) -> tu
     return identity, failure
 
 
+def _managed_worktree_path(root: Path, name: str) -> Path:
+    existing = (root / name).resolve()
+    if os.name != "nt" or existing.exists():
+        return existing
+    # Git also uses the directory name under .git/worktrees, where long names
+    # can exceed Git for Windows' internal limit even with core.longpaths.
+    compact_name = hashlib.sha256(name.encode("utf-8")).hexdigest()[:20]
+    return (root / compact_name).resolve()
+
+
 def _require_project_tree(repo: Path, commit: str, relative_project: Path) -> None:
     if relative_project == Path("."):
         return
@@ -145,7 +157,7 @@ class WorkspaceManager:
         )
         relative_project = project.relative_to(repo)
         root = self._worktree_root or (repo.parent / ".worktrees" / repo.name)
-        worktree = (root / identity).resolve()
+        worktree = _managed_worktree_path(root, identity)
         task_branch = f"local/task/{identity}"
 
         add_or_reuse_worktree(
@@ -207,7 +219,7 @@ class WorkspaceManager:
             failure_number,
         )
         recovery_branch = f"local/recovery/{identity}-f{failure}"
-        recovery_path = (current.worktree_path.parent / f"{identity}-recovery-f{failure}").resolve()
+        recovery_path = _managed_worktree_path(current.worktree_path.parent, f"{identity}-recovery-f{failure}")
         add_or_reuse_worktree(
             repo,
             recovery_path,

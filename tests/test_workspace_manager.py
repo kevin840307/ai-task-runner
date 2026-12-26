@@ -126,6 +126,38 @@ def test_prepare_is_idempotent_for_same_task_run_identity(tmp_path: Path):
     assert paths.count(first.worktree_path.resolve()) == 1
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Git for Windows worktree path limit")
+def test_prepare_recovery_on_a_deep_windows_path(tmp_path: Path):
+    deep = tmp_path / ("nested-" + "x" * max(1, 150 - len(str(tmp_path))))
+    deep.mkdir()
+    repo = _repo(deep)
+    manager = WorkspaceManager()
+    task_id = "task-" + "a" * 32
+    args = {
+        "task_id": task_id,
+        "run_number": 1,
+        "requested_mode": "worktree",
+        "execution_settings": {"auto_workspace_policy": "always-worktree"},
+        "main_running": False,
+    }
+    source = manager.prepare(repo, **args)
+    (source.project_root / "app.txt").write_text("task intent\n", encoding="utf-8")
+    snapshot = manager.snapshot_result(source)
+    (repo / "app.txt").write_text("latest target\n", encoding="utf-8")
+    _git(repo, "add", "app.txt")
+    _git(repo, "commit", "-m", "advance target")
+    latest = _git(repo, "rev-parse", "HEAD")
+
+    recovery = manager.prepare_recovery(source, snapshot, failure_number=1)
+    assert recovery.task_base_sha == latest
+    assert recovery.task_branch == f"local/recovery/{task_id}-r1-f1"
+    assert recovery.worktree_path.parent == source.worktree_path.parent
+    assert len(recovery.worktree_path.name) < len(task_id)
+    assert (recovery.project_root / "app.txt").read_text(encoding="utf-8") == "latest target\n"
+    assert (source.project_root / "app.txt").read_text(encoding="utf-8") == "task intent\n"
+    assert manager.prepare_recovery(source, snapshot, failure_number=1) == recovery
+
+
 def test_prepare_maps_project_subdirectory_into_worktree(tmp_path: Path):
     repo = _repo(tmp_path)
     project = repo / "service"
