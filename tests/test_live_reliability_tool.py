@@ -3026,6 +3026,25 @@ def test_parallel_files_checks_every_delivered_file_on_merge(tmp_path, monkeypat
     assert len((tmp_path / "merge-checks.jsonl").read_text(encoding="utf-8").splitlines()) == 1
 
 
+def test_same_function_validates_both_changes_together(tmp_path, monkeypatch):
+    from tool import qwen_parallel_files_probe as probe
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(probe, "_git", lambda _project, *args: "commit")
+    source = tmp_path / "shared.py"
+    source.write_text('def format_values(values):\n    return ", ".join(value.strip() for value in values if value.strip())\n')
+    args = (str(tmp_path), str(tmp_path), "same-file-same-function")
+    probe._fixture_stage("check", "normalize", *args)
+
+    source.write_text('def format_values(values):\n    return ", ".join(value.strip() for value in sorted(values) if value.strip())\n')
+    with pytest.raises(ValueError, match="normalize before sorting"):
+        probe._fixture_stage("check", "sort", *args)
+
+    source.write_text('def format_values(values):\n    return ", ".join(sorted(value.strip() for value in values if value.strip()))\n')
+    probe._fixture_stage("check", "sort", *args)
+    assert probe._merge_checks(tmp_path)[-1]["checked"] == ["normalize", "sort"]
+
+
 def test_soak_frontloads_mixed_final_ai_coverage():
     assert live.soak_mixed_final_ai_enabled(8, 1) is True
     assert live.soak_mixed_final_ai_enabled(8, 2) is False
@@ -3072,6 +3091,7 @@ def test_soak_round_requires_conflicting_and_disjoint_deliveries(tmp_path, monke
 
     monkeypatch.setattr(live, "multi_project_multi_task_delivery_probe", conflict)
     monkeypatch.setattr(live, "parallel_files_delivery_probe", disjoint)
+    monkeypatch.setattr(live, "source_code_conflicts_probe", lambda _settings, _root, case: completed.append(case))
     monkeypatch.setattr(live, "create_project", lambda root, name: root / name)
     monkeypatch.setattr(live, "runner_command", lambda *args, **kwargs: [])
     monkeypatch.setattr(live, "console_log", lambda project, name: project / name)
@@ -3084,8 +3104,8 @@ def test_soak_round_requires_conflicting_and_disjoint_deliveries(tmp_path, monke
     expected = ["soak-multi-project-0001", "soak-parallel-files-0001"]
     if disjoint_passes:
         result = live.soak(cfg, tmp_path, 1 / 3600)
-        assert completed == [*expected, "workflow"]
-        assert result.completed == result.multi_project_runs == result.parallel_files_runs == 1
+        assert completed == [*expected, "soak-source-conflicts-0001", "workflow"]
+        assert result.completed == result.multi_project_runs == result.parallel_files_runs == result.source_conflict_runs == 1
     else:
         with pytest.raises(RuntimeError, match="disjoint validation failed"):
             live.soak(cfg, tmp_path, 1 / 3600)
@@ -3098,6 +3118,7 @@ def test_24h_gate_requires_repeated_and_late_multi_project_delivery():
     complete = live.SoakResult(
         completed=20,
         parallel_files_runs=6,
+        source_conflict_runs=6,
         multi_project_runs=6,
         multi_project_projects=12,
         multi_project_tasks=24,
@@ -3132,6 +3153,11 @@ def test_24h_gate_requires_repeated_and_late_multi_project_delivery():
     with pytest.raises(RuntimeError, match="parallel-files delivery cycles"):
         live.require_long_haul_multi_project_coverage(
             replace(complete, parallel_files_runs=5), hours=24, project_count=2,
+        )
+
+    with pytest.raises(RuntimeError, match="source-function conflict cycles"):
+        live.require_long_haul_multi_project_coverage(
+            replace(complete, source_conflict_runs=5), hours=24, project_count=2,
         )
 
     # Short confidence gates should not inherit the 24H minimum-count rule.

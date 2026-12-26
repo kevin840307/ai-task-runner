@@ -352,6 +352,7 @@ class SoakResult:
     yaml_runs: int = 0
     sandbox_runs: int = 0
     parallel_files_runs: int = 0
+    source_conflict_runs: int = 0
     multi_project_runs: int = 0
     multi_project_projects: int = 0
     multi_project_tasks: int = 0
@@ -5309,6 +5310,16 @@ def parallel_files_delivery_probe(settings: Settings, root: Path, case_name: str
     return run_probe(root / case_name, settings.agent_timeout, settings.command)
 
 
+def source_code_conflicts_probe(settings: Settings, root: Path, case_name: str) -> dict:
+    from tool.qwen_parallel_files_probe import CASES, run_probe
+
+    return {
+        variant: run_probe(root / case_name / variant, settings.agent_timeout, settings.command, variant=variant)
+        for variant, case in CASES.items()
+        if case.conflict_file
+    }
+
+
 def soak_multi_project_enabled(every: int, run_number: int) -> bool:
     """Front-load one multi-Project stress cycle, then repeat at the configured cadence."""
     return int(every) > 0 and (int(run_number) == 1 or every_nth(int(every), int(run_number)))
@@ -5373,7 +5384,12 @@ def soak(settings: Settings, root: Path, hours: float) -> SoakResult:
                 project_count=settings.multi_project_count,
             )
             parallel_files_delivery_probe(settings, root, f"soak-parallel-files-{run_number:04d}")
-            result = replace(result, parallel_files_runs=result.parallel_files_runs + 1)
+            source_code_conflicts_probe(settings, root, f"soak-source-conflicts-{run_number:04d}")
+            result = replace(
+                result,
+                parallel_files_runs=result.parallel_files_runs + 1,
+                source_conflict_runs=result.source_conflict_runs + 1,
+            )
             multi_elapsed = time.monotonic() - started
             first_multi_elapsed = result.multi_project_first_elapsed_seconds
             if result.multi_project_runs == 0:
@@ -5545,6 +5561,8 @@ def require_long_haul_multi_project_coverage(
     failures: list[str] = []
     if result.parallel_files_runs < minimum_runs:
         failures.append(f"parallel-files delivery cycles {result.parallel_files_runs} < {minimum_runs}")
+    if result.source_conflict_runs < minimum_runs:
+        failures.append(f"source-function conflict cycles {result.source_conflict_runs} < {minimum_runs}")
     if result.multi_project_runs < minimum_runs:
         failures.append(
             f"multi-project cycles {result.multi_project_runs} < {minimum_runs}"
@@ -7677,6 +7695,7 @@ def main() -> int:
     transient_observed = False
     soak_result = SoakResult()
     parallel_files_result: dict[str, object] = {}
+    source_conflicts_result: dict[str, object] = {}
     example_results: list[tuple[ExampleSmokeCase, Path]] = []
     bundled_dynamic_result: dict[str, object] = {}
     dynamic_role_matrix: list[dict[str, object]] = []
@@ -7940,7 +7959,8 @@ def main() -> int:
             args.hours and settings.soak_multi_project_every
         ):
             parallel_files_result = parallel_files_delivery_probe(settings, run_root, "parallel-files")
-            print_probe_pass("parallel-files-delivery", "concurrent sort and greeting were verified and merged")
+            source_conflicts_result = source_code_conflicts_probe(settings, run_root, "source-conflicts")
+            print_probe_pass("parallel-files-delivery", "disjoint files and both function conflicts were verified and merged")
         if probe_enabled("soak", start_probe):
             soak_result = soak(settings, run_root, args.hours) if args.hours else SoakResult()
             if args.hours and soak_result.elapsed_seconds < args.hours * 3600:
@@ -8014,6 +8034,8 @@ def main() -> int:
         "yaml_list_final_ai_quorum_probe": probe_enabled("yaml-list-resume", start_probe),
         "parallel_files_delivery_probe": parallel_files_result,
         "soak_parallel_files_runs": soak_result.parallel_files_runs,
+        "source_code_conflicts_probe": source_conflicts_result,
+        "soak_source_conflict_runs": soak_result.source_conflict_runs,
         "soak_runs_completed": soak_result.completed,
         "soak_elapsed_seconds": round(soak_result.elapsed_seconds, 3),
         "soak_final_ai_every": settings.soak_final_ai_every,

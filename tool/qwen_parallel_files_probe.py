@@ -1,4 +1,4 @@
-"""Exercise concurrent, non-conflicting deliveries through the live UI Task service."""
+"""Exercise concurrent source deliveries through the live UI Task service."""
 from __future__ import annotations
 
 import ast
@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -27,12 +29,20 @@ FILES = {
     "greeting": ("hello.py", 'The entire source should print exactly Hello, world! and a newline.'),
 }
 
+@dataclass(frozen=True)
+class DeliveryCase:
+    tasks: dict[str, tuple[str, str]]
+    check: Callable[[Path, str], None]
+    seed: dict[str, str] = field(default_factory=dict)
+    finalize: Callable[[Path], None] | None = None
+    conflict_file: str = ""
+
 
 def _git(project: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(project), *args], encoding="utf-8", **process_launch_options()).strip()
 
 
-def _check_file(project: Path, item: str) -> None:
+def _check_disjoint_file(project: Path, item: str) -> None:
     source = project / FILES[item][0]
     if item == "sorting":
         tree = ast.parse(source.read_text(encoding="utf-8"))
@@ -50,6 +60,64 @@ def _check_file(project: Path, item: str) -> None:
             raise ValueError(f"Unexpected greeting: {output!r}")
 
 
+def _check_added_function(project: Path, item: str) -> None:
+    path = project / "shared.py"
+    module = ast.parse(path.read_text(encoding="utf-8"))
+    if sum(isinstance(node, ast.FunctionDef) and node.name == item for node in module.body) != 1:
+        raise ValueError(f"Expected exactly one {item} function")
+    namespace = runpy.run_path(str(path))
+    expected = {"increment": (4, 0), "double": (6, -2)}[item]
+    if tuple(namespace[item](value) for value in (3, -1)) != expected or namespace["identity"](3) != 3:
+        raise ValueError(f"Incorrect {item} or changed identity")
+
+
+def _check_format_change(project: Path, item: str) -> None:
+    format_values = runpy.run_path(str(project / "shared.py"))["format_values"]
+    if item == "normalize":
+        actual = format_values([" b ", "", " c", "a "])
+        if sorted(actual.split(", ")) != ["a", "b", "c"] or format_values(["", " "]) != "":
+            raise ValueError("format_values must strip whitespace and omit blank entries")
+    elif format_values(["b", "a", "b"]) != "a, b, b":
+        raise ValueError("format_values must sort ascending and retain duplicates")
+
+
+def _check_combined_format(project: Path) -> None:
+    format_values = runpy.run_path(str(project / "shared.py"))["format_values"]
+    if format_values([" z ", " ", " a", " B ", "a "]) != "B, a, a, z":
+        raise ValueError("The integrated function must normalize before sorting")
+
+
+CASES = {
+    "disjoint": DeliveryCase(FILES, _check_disjoint_file),
+    "same-file-new-functions": DeliveryCase(
+        {
+            "increment": ("shared.py", "Append def increment(value) after identity. Return value + 1."),
+            "double": ("shared.py", "Append def double(value) after identity. Return value * 2."),
+        },
+        _check_added_function,
+        seed={"shared.py": "def identity(value):\n    return value\n"},
+        conflict_file="shared.py",
+    ),
+    "same-file-same-function": DeliveryCase(
+        {
+            "normalize": ("shared.py", "Replace the return expression of format_values to strip "
+                          "each string and omit empty or whitespace-only entries."),
+            "sort": ("shared.py", "Replace the return expression of format_values to sort strings "
+                     "ascending, case-sensitively, preserving duplicates and the existing separator."),
+        },
+        _check_format_change,
+        seed={"shared.py": 'def format_values(values):\n    return ", ".join(values)\n'},
+        finalize=_check_combined_format,
+        conflict_file="shared.py",
+    ),
+}
+
+
+def _merge_checks(evidence: Path) -> list[dict]:
+    log = evidence / "merge-checks.jsonl"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.is_file() else []
+
+
 def _wait_for(predicate, deadline: float, detail: str):
     while time.monotonic() < deadline:
         value = predicate()
@@ -59,7 +127,7 @@ def _wait_for(predicate, deadline: float, detail: str):
     raise TimeoutError(detail)
 
 
-def _fixture_stage(action: str, item: str, target: str, probe: str) -> None:
+def _fixture_stage(action: str, item: str, target: str, probe: str, variant: str = "disjoint") -> None:
     evidence = Path(probe)
     project = Path.cwd().resolve()
     if action == "ready":
@@ -69,11 +137,17 @@ def _fixture_stage(action: str, item: str, target: str, probe: str) -> None:
     merged = project == Path(target).resolve()
     if merged:
         _git(project, "rev-parse", "--verify", "MERGE_HEAD")
+    case = CASES[variant]
+    previous_tasks = {check["item"] for check in _merge_checks(evidence)} if merged else set()
     checked = []
-    for name, (filename, _) in FILES.items():
-        if name == item or (merged and (project / filename).is_file()):
-            _check_file(project, name)
+    for name, (filename, _) in case.tasks.items():
+        if name == item or name in previous_tasks or (
+            merged and not case.conflict_file and (project / filename).is_file()
+        ):
+            case.check(project, name)
             checked.append(name)
+    if case.finalize is not None and set(checked) == set(case.tasks):
+        case.finalize(project)
     print(f"PASS {', '.join(checked)}")
     if merged:
         with (evidence / "merge-checks.jsonl").open("a", encoding="utf-8") as log:
@@ -81,13 +155,11 @@ def _fixture_stage(action: str, item: str, target: str, probe: str) -> None:
                                   "candidate": _git(project, "rev-parse", "MERGE_HEAD")}) + "\n")
 
 
-def _workflow(assets: Path, item: str, project: Path, evidence: Path, timeout: float) -> Path:
-    filename, instruction = FILES[item]
-    instructions = f"Use write_file to create only {filename}. {instruction} Do not use Git. Reply DONE."
+def _workflow(assets: Path, item: str, project: Path, evidence: Path, timeout: float, variant: str) -> Path:
     prompt = assets / "parallel-files.md"
 
     def command(action: str) -> list[str]:
-        return ["{python}", str(Path(__file__).resolve()), "fixture", action, item, str(project), str(evidence)]
+        return ["{python}", str(Path(__file__).resolve()), "fixture", action, item, str(project), str(evidence), variant]
 
     path = assets / f"{item}.yaml"
     path.write_text(yaml.safe_dump({
@@ -95,7 +167,7 @@ def _workflow(assets: Path, item: str, project: Path, evidence: Path, timeout: f
             "ready": {"type": "command", "command": command("ready"), "timeout": 100},
             "implement": {"type": "base", "mode": "write", "actor": "executor", "track_changes": True,
                           "session_policy": "fresh", "timeout": timeout, "prompt": prompt.name,
-                          "instructions": instructions},
+                          "instructions": "Edit only the requested source file. Preserve existing work. Do not use Git."},
             "validate": {"type": "command", "result_kind": "validation", "command": command("check"),
                          "routes": {"fail": "implement"}},
         },
@@ -122,13 +194,14 @@ def _qwen_interval(workspace: Path, qwen_command: str) -> tuple[float, float]:
     raise RuntimeError(f"No successful Qwen CLI process recorded in {workspace}")
 
 
-def run_probe(root: Path, timeout: float, qwen_command: str) -> dict:
+def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "disjoint") -> dict:
+    case = CASES[variant]
     root.mkdir(parents=True, exist_ok=False)
     project, app = root / "project", root / "app"
     project.mkdir()
     assets = app / "runner" / "assets" / "workflows"
     assets.mkdir(parents=True)
-    (assets / "parallel-files.md").write_text("{{ instructions }}\n", encoding="utf-8")
+    (assets / "parallel-files.md").write_text("{{ goal }}\n\n{{ instructions }}\n", encoding="utf-8")
     (app / "ai_task_runner.py").write_text(
         f"import runpy, sys\nsys.path.insert(0, {str(ROOT)!r})\n"
         f"sys.argv.extend(['--command', {qwen_command!r}])\n"
@@ -139,7 +212,9 @@ def run_probe(root: Path, timeout: float, qwen_command: str) -> dict:
     _git(project, "config", "user.name", "Runner Reliability Fixture")
     _git(project, "config", "user.email", "runner-test@example.invalid")
     ensure_qwen_rules(project)
-    _git(project, "add", "QWEN.md")
+    for filename, contents in case.seed.items():
+        (project / filename).write_text(contents, encoding="utf-8")
+    _git(project, "add", "QWEN.md", *case.seed)
     _git(project, "commit", "-m", "Parallel delivery fixture")
     base_sha = _git(project, "rev-parse", "HEAD")
     ui = UIState(app)
@@ -148,23 +223,24 @@ def run_probe(root: Path, timeout: float, qwen_command: str) -> dict:
     ui.global_settings.update({"execution": {"workflow_repair_limit": 1, "auto_merge_worktree": True}})
 
     def start(item: str) -> dict:
-        asset = _workflow(assets, item, project, root, timeout)
+        asset = _workflow(assets, item, project, root, timeout, variant)
+        filename, instruction = case.tasks[item]
         task = ui.tasks.create(project, {
             "title": item,
-            "items": [{"title": item, "prompt": f"Implement {FILES[item][0]}",
+            "items": [{"title": item, "prompt": f"Edit only {filename}. {instruction}",
                        "project": str(project), "workspace": "worktree", "workflow": str(asset)}],
         }, request_id=f"create-{item}")
         return ui.task_runs.start(project, task["task_id"], request_id=f"start-{item}")
 
     deadline = time.monotonic() + max(180, timeout * 3)
     try:
-        with ThreadPoolExecutor(max_workers=len(FILES)) as pool:
-            started = list(pool.map(start, FILES))
+        with ThreadPoolExecutor(max_workers=len(case.tasks)) as pool:
+            started = list(pool.map(start, case.tasks))
         workspaces = [row["run"]["workspace"] for row in started]
-        if (len({ws["worktree_path"] for ws in workspaces}) != len(FILES)
+        if (len({ws["worktree_path"] for ws in workspaces}) != len(case.tasks)
                 or any(ws["task_base_sha"] != base_sha for ws in workspaces)):
             raise RuntimeError("Tasks did not start in distinct Worktrees from one base")
-        _wait_for(lambda: all((root / f"ready-{item}").is_file() for item in FILES),
+        _wait_for(lambda: all((root / f"ready-{item}").is_file() for item in case.tasks),
                   deadline, "Concurrent Tasks did not reach the shared start")
         (root / "start").touch()
 
@@ -172,28 +248,44 @@ def run_probe(root: Path, timeout: float, qwen_command: str) -> dict:
             task = ui.task_runs.get(project, task_id)
             return task if task["status"] in {"closed", "paused"} else None
 
+        recoveries = []
         for row in started:
             result = _wait_for(lambda: completed(row["task_id"]), deadline, "Task delivery timed out")
             run = result["run"]
+            workspace_result = run["workspace_result"]
             if (result["status"] != "closed" or run["phase"] != "merged"
-                    or result["merge_failure_count"] != 0
-                    or run["workspace_result"]["merge"]["verdict"] != "PASS"):
-                raise RuntimeError(f"Disjoint delivery failed for {row['title']}: {run['phase']} {run['error']}")
-        checks = [json.loads(line) for line in (root / "merge-checks.jsonl").read_text(encoding="utf-8").splitlines()]
-        if len(checks) != len(FILES) or set(checks[-1]["checked"]) != set(FILES):
+                    or workspace_result["merge"]["verdict"] != "PASS"):
+                raise RuntimeError(f"{variant} delivery failed for {row['title']}: {run['phase']} {run['error']}")
+            if result["merge_failure_count"]:
+                failure = workspace_result.get("last_merge_failure", {})
+                recovery = workspace_result.get("recovery", {})
+                recovery_base = recovery.get("workspace", {}).get("task_base_sha")
+                if (result["merge_failure_count"] != 1 or recovery.get("status") != "completed"
+                        or failure.get("status") != "conflict"
+                        or failure.get("conflict_files") != [case.conflict_file]
+                        or not recovery_base or recovery_base != failure.get("target_head_sha")):
+                    raise RuntimeError(f"Unexpected merge recovery for {row['title']}: {failure}")
+                recoveries.append({"task": row["title"], "file": case.conflict_file, "base": recovery_base})
+        checks = _merge_checks(root)
+        if len(checks) != len(case.tasks) or set(checks[-1]["checked"]) != set(case.tasks):
             raise RuntimeError("The final merge candidate did not validate every deliverable")
+        if len(recoveries) != bool(case.conflict_file):
+            raise RuntimeError(f"Unexpected conflict count for {variant}: {recoveries}")
+        if recoveries and recoveries[0]["base"] != _git(project, "rev-parse", "HEAD^1"):
+            raise RuntimeError("Recovered delivery was not merged on the latest target")
         files = sorted(_git(project, "diff", "--name-only", base_sha, "HEAD").splitlines())
         commits = _git(project, "rev-list", "--merges", f"{base_sha}..HEAD").splitlines()
-        if files != sorted(spec[0] for spec in FILES.values()) or len(commits) != len(FILES):
+        if files != sorted({spec[0] for spec in case.tasks.values()}) or len(commits) != len(case.tasks):
             raise RuntimeError(f"Unexpected delivery diff or merge history: {files}, {commits}")
         intervals = [_qwen_interval(Path(ws["project_root"]), qwen_command) for ws in workspaces]
         overlap = min(end for _, end in intervals) - max(begin for begin, _ in intervals)
         if overlap <= 0:
             raise RuntimeError("Qwen CLI processes did not overlap")
-        for item, row in zip(FILES, started, strict=True):
-            _check_file(project, item)
+        for item, row in zip(case.tasks, started, strict=True):
+            case.check(project, item)
             ui.task_runs.cleanup(project, row["task_id"], request_id=f"cleanup-{item}")
-        report = {"tasks": len(FILES), "files": files, "merge_commits": commits, "merge_checks": checks,
+        report = {"variant": variant, "tasks": len(case.tasks), "files": files, "merge_commits": commits,
+                  "merge_checks": checks, "recoveries": recoveries,
                   "overlap_seconds": round(overlap, 3)}
         (root / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         return report

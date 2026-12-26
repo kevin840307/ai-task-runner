@@ -84,7 +84,7 @@ tool\qwen_live_reliability_24h.bat --start-probe 29
 
 在 Windows 上，長測會保留啟動器的主視窗，子程序在背景執行。子程序輸出仍可從執行紀錄查看。
 
-執行 `python tool/qwen_live_reliability.py --list-probes` 可查詢 `parallel-files-delivery`。此測試會在同一專案並行啟動兩個 Worktree 任務，由 Qwen 分別寫入泡沫排序和 Hello World，並在合併前執行命令驗證。長測會和多專案衝突案例一起定期重跑此測試。
+執行 `python tool/qwen_live_reliability.py --list-probes` 可查詢 `parallel-files-delivery`。每組案例會在同一專案並行執行兩個 Worktree 任務，分別測試不同檔案的泡沫排序與 Hello World、在同一個 Python 檔案新增不同函式，以及修改同一個函式。同檔案案例必須實際發生 Git 衝突，並從最新目標版本修復。合併前會驗證整合後的行為，長測也會定期重跑這些案例。
 
 ## 24H 驗收
 

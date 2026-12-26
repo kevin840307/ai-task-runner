@@ -80,7 +80,7 @@ Set `QWEN_HOME` to a dedicated test profile containing the local model's `settin
 
 On Windows, the reliability runner keeps its launcher console visible and starts its child commands without consoles. Their output remains available in the run logs.
 
-Run `python tool/qwen_live_reliability.py --list-probes` to locate `parallel-files-delivery`. The probe starts two Worktree tasks in one Project, uses Qwen to implement bubble sort and Hello World in separate files, then checks both deliveries with command validation before merging. The soak repeats this probe alongside the periodic multi-project conflict probe.
+Run `python tool/qwen_live_reliability.py --list-probes` to locate `parallel-files-delivery`. It runs three pairs of Worktree tasks in a Project. The pairs create bubble sort and Hello World in separate files, append two different functions to the same Python file, or modify the same function in two ways. The same-file cases must produce a real Git conflict and recover on the latest target. The harness validates the integrated behavior before delivery and repeats these cases during the soak.
 
 ## 24H acceptance
 
