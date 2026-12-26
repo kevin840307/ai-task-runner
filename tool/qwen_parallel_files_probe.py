@@ -171,7 +171,8 @@ def _workflow(assets: Path, item: str, project: Path, evidence: Path, timeout: f
             "ready": {"type": "command", "command": command("ready"), "timeout": 100},
             "implement": {"type": "base", "mode": "write", "actor": "executor", "track_changes": True,
                           "session_policy": "fresh", "timeout": timeout, "prompt": prompt.name,
-                          "instructions": "Edit only the requested source file. Preserve existing work. Do not use Git."},
+                          "instructions": "Use project-relative paths when editing the requested source file. "
+                                          "Keep the target checkout untouched. Preserve existing work. Do not use Git."},
             "validate": {"type": "command", "result_kind": "validation", "command": command("check"),
                          "routes": {"fail": "implement"}},
         },
@@ -205,7 +206,10 @@ def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "
     project.mkdir()
     assets = app / "runner" / "assets" / "workflows"
     assets.mkdir(parents=True)
-    (assets / "parallel-files.md").write_text("{{ goal }}\n\n{{ instructions }}\n", encoding="utf-8")
+    (assets / "parallel-files.md").write_text(
+        "{{ rules }}\n\n{{ goal }}\n\n{{ instructions }}\n",
+        encoding="utf-8",
+    )
     (app / "ai_task_runner.py").write_text(
         f"import runpy, sys\nsys.path.insert(0, {str(ROOT)!r})\n"
         f"sys.argv.extend(['--command', {qwen_command!r}])\n"
@@ -251,7 +255,8 @@ def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "
         def completed(task_id):
             task = ui.task_runs.get(project, task_id)
             run = task["run"]
-            if task["status"] in {"closed", "paused"} or (run["workspace_result"] or {}).get("delivery_fallback"):
+            if (task["status"] in {"closed", "paused"} or run["phase"] == "waiting_target_clean"
+                    or (run["workspace_result"] or {}).get("delivery_fallback")):
                 return task
             return None
 
