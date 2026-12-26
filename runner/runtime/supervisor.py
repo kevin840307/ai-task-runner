@@ -10,6 +10,8 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from process_launch import process_launch_options
+
 from ..utils import io_path
 from typing import Any
 
@@ -117,6 +119,7 @@ def _supervise_workers(
         worker = subprocess.Popen(
             [sys.executable, str(Path(worker_script).resolve()), *worker_args],
             env=env,
+            **process_launch_options(),
         )
         try:
             _write_runtime_marker(runtime_marker, request, started_at, worker_pid=worker.pid)
@@ -452,6 +455,7 @@ def _windows_taskkill_tree(child_pid: int) -> None:
         stderr=subprocess.DEVNULL,
         check=False,
         timeout=TASKKILL_TIMEOUT_SECONDS,
+        **process_launch_options(),
     )
 
 

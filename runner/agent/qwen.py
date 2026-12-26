@@ -21,6 +21,8 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from process_launch import process_launch_options
+
 from chat_activity_schema import CHAT_ACTIVITY_STATUSES, CHAT_PLAN_LIMIT, CHAT_TOOL_LIMIT, public_chat_activity
 
 from ..config.defaults import DEFAULT_QWEN_COMMAND
@@ -563,10 +565,7 @@ def _qwen_daemon_process(
     }
     if environment is not None:
         options["env"] = environment
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
     try:
         process = subprocess.Popen(command, **options)
     except OSError as exc:

@@ -30,6 +30,7 @@ DEFAULT_EXAMPLE_SMOKE_PROJECT = ROOT / "examples" / "01_basic_command_validator"
 LIVE_CONCURRENT_CONFLICT_DEMO = ROOT / "examples" / "13_concurrent_worktree_conflict" / "live_qwen_demo.py"
 EXPECTED = "AI Task Runner live probe passed."
 
+from process_launch import HIDE_CHILD_CONSOLES_ENV, process_launch_options
 from runner.agent.qwen import qwen_user_settings_path
 from runner.config.defaults import DEFAULT_PER_SESSION_ATTEMPTS, DEFAULT_STAGE_RETRIES, MAX_TRANSITION_HISTORY
 from runner.runtime.process_runner import ACTIVE_PROCESS_FILE
@@ -541,6 +542,7 @@ def source_revision(root: Path = ROOT) -> tuple[str, bool | None]:
             text=True,
             timeout=10,
             check=False,
+            **process_launch_options(),
         )
         if head.returncode != 0:
             return "", None
@@ -551,6 +553,7 @@ def source_revision(root: Path = ROOT) -> tuple[str, bool | None]:
             text=True,
             timeout=10,
             check=False,
+            **process_launch_options(),
         )
         dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
         return revision, dirty
@@ -1085,10 +1088,7 @@ def run_command(
         "stderr": subprocess.STDOUT,
         "text": True,
     }
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
     process = subprocess.Popen(command, **options)
     started = time.monotonic()
     try:
@@ -1186,6 +1186,7 @@ def qwen_sandbox_preflight(settings: Settings, hours: float = 0) -> None:
             text=True,
             timeout=20,
             check=False,
+            **process_launch_options(),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(
@@ -1212,6 +1213,7 @@ def terminate(process: subprocess.Popen[str]) -> None:
             stderr=subprocess.DEVNULL,
             check=False,
             timeout=15,
+            **process_launch_options(),
         )
     else:
         import signal
@@ -1801,6 +1803,7 @@ def workflow_dryrun_preflight() -> list[dict[str, object]]:
             text=True,
             capture_output=True,
             timeout=120,
+            **process_launch_options(),
         )
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout)[-4000:]
@@ -1885,6 +1888,7 @@ def workflow_dryrun_negative_preflight() -> None:
         invalid_run = subprocess.run(
             [sys.executable, str(tool), str(invalid), "--matrix", "--json"],
             cwd=ROOT, text=True, capture_output=True, timeout=30,
+            **process_launch_options(),
         )
         if invalid_run.returncode != 2 or "DRYRUN_ERROR" not in invalid_run.stderr:
             raise RuntimeError("workflow dry-run failed to reject an invalid Stage option")
@@ -1912,6 +1916,7 @@ flow:
                 "--max-steps", "8", "--json",
             ],
             cwd=ROOT, text=True, capture_output=True, timeout=30,
+            **process_launch_options(),
         )
         if loop_run.returncode != 1:
             raise RuntimeError("workflow dry-run failed to reject a non-converging result-edge loop")
@@ -2317,10 +2322,7 @@ def _interrupt_resume_checkpoint(
         "stderr": subprocess.STDOUT,
         "text": True,
     }
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
     process = subprocess.Popen(command, **options)
     deadline = time.monotonic() + settings.run_timeout
     interrupted_session = ""
@@ -2487,10 +2489,7 @@ def stop_request_resume_probe(settings: Settings, root: Path) -> None:
         "stderr": subprocess.STDOUT,
         "text": True,
     }
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
     process = subprocess.Popen(runner_command(settings, project), **options)
     work = project / ".ai-task-runner"
     stop_request = work / "stop.request"
@@ -3326,10 +3325,7 @@ Do not modify validation.py; it already matches this Goal.
             "text": True,
             "env": probe_env,
         }
-        if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            options["start_new_session"] = True
+        options.update(process_launch_options(new_process_group=True))
         process = subprocess.Popen(
             runner_command(
                 settings,
@@ -3422,10 +3418,7 @@ Keep the work minimal and finish through final validation.
         "stderr": subprocess.STDOUT,
         "text": True,
     }
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
     process = subprocess.Popen(
         runner_command(
             settings,
@@ -4026,10 +4019,7 @@ def multi_todo_resume_probe(settings: Settings, root: Path) -> None:
         "stderr": subprocess.STDOUT,
         "text": True,
     }
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
     process = subprocess.Popen(runner_command(settings, project), **options)
     deadline = time.monotonic() + settings.run_timeout
     checkpoint_seen = False
@@ -4164,10 +4154,7 @@ def yaml_list_resume_probe(
         "stderr": subprocess.STDOUT,
         "text": True,
     }
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
     process = subprocess.Popen(
         runner_command(settings, batch, script=script),
         **options,
@@ -4698,10 +4685,7 @@ def api_recovery_probe(
             "text": True,
             "env": probe_env,
         }
-        if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            options["start_new_session"] = True
+        options.update(process_launch_options(new_process_group=True))
         process = subprocess.Popen(
             runner_command(
                 settings,
@@ -5226,6 +5210,7 @@ def multi_project_multi_task_delivery_probe(
             text=True,
             capture_output=True,
             timeout=settings.run_timeout,
+            **process_launch_options(),
         )
         if completed.returncode != 0:
             stderr = completed.stderr
@@ -5774,6 +5759,7 @@ raise SystemExit(3)
             capture_output=True,
             text=True,
             timeout=10,
+            **process_launch_options(),
         )
         if duplicate.returncode != 0:
             raise RuntimeError(
@@ -5801,7 +5787,7 @@ def windows_orphan_cleanup_preflight(root: Path) -> None:
     state.write_text("{}", encoding="utf-8")
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(300)"],
-        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        **process_launch_options(new_process_group=True),
     )
     marker = work / ACTIVE_PROCESS_FILE
     marker.write_text(f"{os.getpid()} {child.pid}", encoding="ascii")
@@ -5830,6 +5816,7 @@ def _delivery_git(repo: Path, *args: str, check: bool = True) -> subprocess.Comp
         text=True,
         check=False,
         timeout=30,
+        **process_launch_options(),
     )
     if check and result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
@@ -7593,6 +7580,7 @@ def runner_workspace_delivery_probe(
     return results
 
 def main() -> int:
+    os.environ[HIDE_CHILD_CONSOLES_ENV] = "1"
     args = arguments()
     if args.list_probes:
         print_probe_list()

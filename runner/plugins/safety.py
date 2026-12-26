@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from process_launch import process_launch_options
+
 from ..errors import RunnerError
 from ..utils import copy_ignore, copy_path, digest, io_path, remove_path
 from ..bootstrap import current_runtime
@@ -113,7 +115,7 @@ def _guard_main() -> int:
     if subcommand in BLOCKED_GIT_SUBCOMMANDS:
         print(f"AI Task Runner blocked 'git {subcommand}': human review is required.", file=sys.stderr)
         return 126
-    return subprocess.run([real_git, *args], check=False).returncode
+    return subprocess.run([real_git, *args], check=False, **process_launch_options()).returncode
 
 
 def runner_source_files() -> list[Path]:

@@ -78,6 +78,8 @@ Having the probe in the script is not the same as having passed it. Record the e
 
 Set `QWEN_HOME` to a dedicated test profile containing the local model's `settings.json` to isolate the live run from your regular Qwen profile. The harness temporarily rewrites and restores the endpoint in the selected profile.
 
+On Windows, the reliability runner keeps its launcher console visible and starts its child commands without consoles. Their output remains available in the run logs.
+
 Run `python tool/qwen_live_reliability.py --list-probes` to locate `parallel-files-delivery`. The probe starts two Worktree tasks in one Project, uses Qwen to implement bubble sort and Hello World in separate files, then checks both deliveries with command validation before merging. The soak repeats this probe alongside the periodic multi-project conflict probe.
 
 ## 24H acceptance

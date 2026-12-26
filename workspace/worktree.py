@@ -9,6 +9,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from process_launch import process_launch_options
+
 from .model import WorkspaceBlockedError, WorkspaceError, WorkspaceProjectGitSetupError
 
 LOCK_TIMEOUT_SECONDS = 8.0
@@ -38,6 +40,7 @@ def git(
             capture_output=True,
             input=input_text,
             timeout=30,
+            **process_launch_options(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise WorkspaceError(f"Git command failed: {' '.join(command)}: {exc}") from exc

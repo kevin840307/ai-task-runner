@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from process_launch import process_launch_options
 from runner.agent.qwen import ensure_qwen_rules
 from ui.server import UIState
 
@@ -28,7 +29,7 @@ FILES = {
 
 
 def _git(project: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(project), *args], encoding="utf-8").strip()
+    return subprocess.check_output(["git", "-C", str(project), *args], encoding="utf-8", **process_launch_options()).strip()
 
 
 def _check_file(project: Path, item: str) -> None:
@@ -44,7 +45,7 @@ def _check_file(project: Path, item: str) -> None:
             if bubble_sort(values) != sorted(original) or values != original:
                 raise ValueError(f"Bubble sort returned a wrong result or modified the input {original}")
     else:
-        output = subprocess.check_output([sys.executable, str(source)], encoding="utf-8", timeout=10)
+        output = subprocess.check_output([sys.executable, str(source)], encoding="utf-8", timeout=10, **process_launch_options())
         if output != "Hello, world!\n":
             raise ValueError(f"Unexpected greeting: {output!r}")
 

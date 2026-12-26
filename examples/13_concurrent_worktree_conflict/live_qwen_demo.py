@@ -22,6 +22,7 @@ LIVE_VALIDATOR = Path(__file__).with_name("validate_delivery.py")
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from process_launch import process_launch_options  # noqa: E402
 from runner.api import RunRequest, validate_only  # noqa: E402
 from ui.task_run_service import TaskRunService  # noqa: E402
 from ui.task_service import TaskService  # noqa: E402
@@ -35,6 +36,7 @@ def _git(cwd: Path, *args: str) -> str:
         cwd=cwd,
         text=True,
         capture_output=True,
+        **process_launch_options(),
     )
     if result.returncode != 0:
         raise RuntimeError(
@@ -224,6 +226,7 @@ def run_live_demo(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=max(timeout * 2, 600),
+            **process_launch_options(),
         )
         log_path.write_text(completed.stdout, encoding="utf-8", errors="replace")
         if completed.returncode != 0:

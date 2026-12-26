@@ -18,6 +18,32 @@ from runner.workflow.loader import load_workflow
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows console isolation")
+def test_reliability_children_keep_stdout_without_opening_a_console(tmp_path, monkeypatch):
+    monkeypatch.setenv(live.HIDE_CHILD_CONSOLES_ENV, "1")
+    log = tmp_path / "console.log"
+    probe = """
+import ctypes
+from pathlib import Path
+import sys
+from runner.runtime.process_runner import run_process
+
+print(f"harness child console={ctypes.windll.kernel32.GetConsoleCP()}")
+result = run_process(
+    [sys.executable, "-c", "import ctypes; print(ctypes.windll.kernel32.GetConsoleCP())"],
+    Path.cwd(),
+    timeout=15,
+)
+print(f"runner child console={result.output.strip()}")
+raise SystemExit(result.return_code)
+"""
+    assert live.run_command([sys.executable, "-c", probe], log, timeout=30) == 0
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "harness child console=0",
+        "runner child console=0",
+    ]
+
+
 def test_live_endpoint_uses_and_restores_the_qwen_home_profile(tmp_path, monkeypatch):
     profile = tmp_path / "profile"
     profile.mkdir()

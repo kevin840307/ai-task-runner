@@ -30,6 +30,7 @@ py-modules = [
     "ai_task_runner_validator",
     "chat_activity_schema",
     "filesystem_paths",
+    "process_launch",
     "product_settings",
 ]
 

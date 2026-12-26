@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from process_launch import process_launch_options
+
 from ..config.defaults import DEFAULT_WATCHDOG_INTERVAL, MAX_PROCESS_OUTPUT_CHARS
 from ..utils import atomic_write_text, bounded_text, io_path
 from .events import touch_heartbeat
@@ -71,10 +73,7 @@ def run_process(
         "stderr": subprocess.STDOUT,
         "env": environment,
     }
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options.update(process_launch_options(new_process_group=True))
 
     process = subprocess.Popen(command, **options)
     _write_stream("")
@@ -345,6 +344,7 @@ def terminate_process_tree(process: subprocess.Popen[str]) -> None:
                 stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=TASKKILL_TIMEOUT_SECONDS,
+                **process_launch_options(),
             )
         else:
             os.killpg(process.pid, signal.SIGKILL)

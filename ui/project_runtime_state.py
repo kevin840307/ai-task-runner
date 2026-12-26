@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
+from process_launch import process_launch_options
 from project_registry import path_key, project_file_lock
 from runtime_view import build_runtime_view
 
@@ -219,6 +220,7 @@ class ProjectRuntimeMixin:
                 capture_output=True,
                 text=True,
                 timeout=15,
+                **process_launch_options(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ValueError(f"Environment check failed: {exc}") from exc
@@ -253,6 +255,7 @@ class ProjectRuntimeMixin:
                 text=True,
                 timeout=20,
                 check=False,
+                **process_launch_options(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ValueError(f"Backend catalog unavailable: {exc}") from exc
@@ -289,6 +292,7 @@ class ProjectRuntimeMixin:
                 text=True,
                 timeout=15,
                 check=False,
+                **process_launch_options(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ValueError(f"Workflow catalog unavailable: {exc}") from exc
