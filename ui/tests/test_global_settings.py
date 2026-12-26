@@ -14,6 +14,7 @@ def test_global_settings_defaults_and_roundtrip(tmp_path: Path) -> None:
     initial = store.get()
     assert initial["version"] == 1
     assert initial["execution"]["merge_failure_limit"] == 3
+    assert initial["execution"]["workflow_repair_limit"] == -1
     assert initial["execution"]["allow_concurrent_main_tasks"] is False
     assert initial["execution"]["auto_merge_worktree"] is True
     assert initial["interface"] == {
@@ -28,6 +29,7 @@ def test_global_settings_defaults_and_roundtrip(tmp_path: Path) -> None:
     updated = store.update({
         "execution": {
             "merge_failure_limit": 5,
+            "workflow_repair_limit": 0,
             "allow_concurrent_main_tasks": True,
         },
         "interface": {"appearance": "dark", "theme": "violet"},
@@ -42,6 +44,7 @@ def test_global_settings_defaults_and_roundtrip(tmp_path: Path) -> None:
     })
     assert updated["execution"]["auto_workspace_policy"] == "busy-worktree"
     assert updated["execution"]["merge_failure_limit"] == 5
+    assert updated["execution"]["workflow_repair_limit"] == 0
     assert updated["interface"]["motion"] == "full"
     assert GlobalSettingsStore(path).get() == updated
 

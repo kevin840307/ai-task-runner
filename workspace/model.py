@@ -172,6 +172,9 @@ class MergeResult:
     conflict_files: tuple[str, ...] = ()
     merge_queue_seq: int = 0
     detail: str = ""
+    blocking_task_id: str = ""
+    blocking_run_number: int = 0
+    blocking_project_root: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         value = asdict(self)

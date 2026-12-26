@@ -10,6 +10,8 @@ Build a short checklist from the original Goal first, then verify every material
 Use requirement-driven verification:
 - Start from Goal-implied boundaries. For large or multi-project repositories, trace only projects/modules/contracts needed for unresolved requirements.
 - Prefer the cheapest decisive evidence. Use focused existing checks when they prove a requirement; inspect semantics directly when mechanical checks cannot.
+- Check requested quantities exactly, including once-only additions, appends, and repeated side effects. Compare the change against reliable task-start evidence when existing occurrences matter. The presence of the requested value alone proves neither the required count nor the correct order.
+- When a quantity is wrong, report the observed count and the required count. If the count cannot be established, identify the missing evidence rather than treating presence as PASS.
 - PASS requires adequate evidence, not exhaustive inspection of every unrelated file or project. Once enough evidence exists for a requirement, stop exploring it and move on.
 - Expand only for unresolved evidence, contradictions, or material risk.
 

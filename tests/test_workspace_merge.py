@@ -51,20 +51,33 @@ def _snapshot_with_file(repo: Path, suffix: str = "a"):
     return manager, prepared, snapshot
 
 
-def test_direct_merge_uses_no_ff_boundary_without_redundant_validation(tmp_path: Path):
+@pytest.mark.parametrize("with_validator", [False, True])
+def test_direct_merge_uses_no_ff_boundary_and_runs_configured_validation(
+    tmp_path: Path,
+    with_validator: bool,
+):
     repo = _repo(tmp_path)
     _, prepared, snapshot = _snapshot_with_file(repo)
+    before = _git(repo, "rev-parse", "HEAD")
     called = []
+
+    def validate(project: Path) -> str:
+        called.append(project)
+        assert _git(project, "rev-parse", "HEAD") == before
+        assert _git(project, "rev-parse", "MERGE_HEAD") == snapshot.task_snapshot_sha
+        assert (project / "task.txt").read_text(encoding="utf-8") == "task a\n"
+        return "PASS"
 
     result = MergeManager().merge(
         prepared,
         snapshot,
-        validate=lambda _project: called.append(True) or "PASS",
+        validate=validate if with_validator else None,
     )
 
     assert result.status == "merged"
-    assert result.validation_required is False
-    assert called == []
+    assert result.validation_required is with_validator
+    assert result.verdict == ("PASS" if with_validator else "")
+    assert called == ([repo.resolve()] if with_validator else [])
     assert (repo / "task.txt").read_text(encoding="utf-8") == "task a\n"
     parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()
     assert len(parents) == 3

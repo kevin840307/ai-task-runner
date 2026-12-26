@@ -7,7 +7,7 @@ import pytest
 
 import runner.workflow.flow_engine as flow_engine_module
 from runner.config.runtime import RuntimeConfig
-from runner.runtime.run_state import RunState
+from runner.runtime.run_state import RunState, set_stage
 from runner.workflow.flow_engine import FlowEngine
 from runner.workflow.stages import StageContext, StageResult
 
@@ -573,10 +573,11 @@ def test_max_cycles_exhaustion_is_terminal_semantic_stop(tmp_path):
     ]
     ctx = context(tmp_path, workflow)
     ctx.config.max_cycles = 1
+    ctx.set_stage = lambda stage, detail="": set_stage(ctx.state, stage, detail)
 
     def callback(stage, _ctx, previous):
         if stage.name == "review":
-            return StageResult("review", "fail", kind="review")
+            return StageResult("review", "fail", data={"reason": "Missing result"}, kind="validation")
         return StageResult(stage.name, "pass")
 
     code = FlowEngine(ctx).run(Executor(callback))
@@ -584,3 +585,5 @@ def test_max_cycles_exhaustion_is_terminal_semantic_stop(tmp_path):
     assert code == 1
     assert ctx.state.stage == "max_cycles_exhausted"
     assert ctx.state.completed is False
+    assert "Missing result" in ctx.state.last_error
+    assert ctx.state.last_validation_failure == {"stage": "review", "cycle": 1, "detail": "Missing result"}

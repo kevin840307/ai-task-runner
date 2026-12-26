@@ -163,6 +163,11 @@ PARSERS = {
 }
 
 
+def result_detail(result: StageResult) -> str:
+    reason = result.data.get("reason") if isinstance(result.data, dict) else ""
+    return bounded_text(str(result.output or reason or result.error or ""), MAX_VALIDATOR_OUTPUT_CHARS).strip()
+
+
 def reduce_result(ctx: StageContext, result: StageResult) -> StageResult:
     if result.kind == "tasks":
         return _reduce_tasks(ctx, result)
@@ -303,6 +308,7 @@ def finish_run(ctx: StageContext) -> None:
     state = ctx.state
     state.ai_session_id = ""
     state.transition_previous = {}
+    state.last_validation_failure = {}
     # These maps only support active/resumable execution. Once the run is
     # complete they are stale technical state, not history, so retaining them
     # only grows state.json and risks confusing later inspection.

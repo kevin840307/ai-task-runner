@@ -184,8 +184,6 @@ class WorkspaceManager:
     ) -> PreparedWorkspace:
         """Prepare one recovery worktree from the latest captured target branch HEAD."""
         current = self.restore_merge_source(source)
-        if current.effective_mode != "main":
-            raise WorkspaceError("Merge recovery is only valid for effective Main Tasks")
         if snapshot.no_changes:
             raise WorkspaceError("Cannot prepare merge recovery for a no-change source")
         repo = current.repository_root.resolve()
@@ -225,7 +223,7 @@ class WorkspaceManager:
             task_id=current.task_id,
             run_number=current.run_number,
             requested_mode=current.requested_mode,
-            effective_mode="main",
+            effective_mode=current.effective_mode,
             target_branch=current.target_branch,
             target_head_sha_at_start=latest_target,
             task_branch=recovery_branch,

@@ -12,19 +12,21 @@ from filesystem_paths import io_path
 from workspace import LocalWorkspace, MergeManager, MergeResult, PreparedWorkspace, PublishManager, WorkspaceBlockedError, WorkspaceError, WorkspaceManager, WorkspaceProjectGitSetupError, WorkspaceSnapshot, resolve_workspace_mode
 
 try:
-    from .task_service import COMPLETED_ITEM_PHASES, TaskService
+    from .task_service import TaskService
 except ImportError:
-    from task_service import COMPLETED_ITEM_PHASES, TaskService
+    from task_service import TaskService
 
 
 RuntimeReader = Callable[[Path], dict[str, Any]]
-RuntimeAction = Callable[[Path], Any]
+RuntimeAction = Callable[..., Any]
 RuntimeLaunch = Callable[..., None]
 WorkflowResolver = Callable[[Path, str], Path]
 PreferencesReader = Callable[[Path], dict[str, Any]]
 ExecutionSettingsReader = Callable[[], dict[str, Any]]
 BackendResolver = Callable[[Path], str]
-MergeValidation = Callable[..., str]
+MergeValidation = Callable[..., str | tuple[str, str]]
+MERGE_RETRY_INITIAL_SECONDS = 5.0
+MERGE_RETRY_MAX_SECONDS = 60.0
 
 
 class TaskRunService:
@@ -43,6 +45,7 @@ class TaskRunService:
         stop_runtime: RuntimeAction,
         resume_runtime: RuntimeAction,
         validate_merge: MergeValidation | None = None,
+        registered_projects: Callable[[], list[Path]] | None = None,
         workspace_manager: WorkspaceManager | None = None,
         merge_manager: MergeManager | None = None,
         publish_manager: PublishManager | None = None,
@@ -59,6 +62,7 @@ class TaskRunService:
         self._stop_runtime = stop_runtime
         self._resume_runtime = resume_runtime
         self._validate_merge = validate_merge
+        self._registered_projects = registered_projects
         self._workspaces = workspace_manager or WorkspaceManager()
         self._merges = merge_manager or MergeManager()
         self._publisher = publish_manager or PublishManager()
@@ -221,59 +225,51 @@ class TaskRunService:
             raise ValueError("request_id is required")
         if len(request) > 240:
             raise ValueError("request_id is too long")
-        existing = self.tasks.run_request(project, request)
-        if existing is not None:
-            if str(existing.get("task_id") or "") != str(task_id or "").strip():
-                raise ValueError("request_id belongs to another Task")
-            self._ensure_watcher(project, str(task_id))
-            return self.get(project, str(task_id))
-        task = self.tasks.get(project, task_id)
-        if task.get("queued") and request != f"queued:{task_id}":
-            return self.start(project, task_id, request_id=f"queued:{task_id}")
-        items = task.get("items") if isinstance(task.get("items"), list) else []
-        completed = int(task.get("completed_item_count", 0))
-        if completed >= len(items):
-            raise ValueError("Task has no remaining item to run")
-        item = items[completed]
-
-        run = task.get("run") if isinstance(task.get("run"), dict) else {}
-        if task.get("status") == "paused" and run.get("phase") == "launch_failed":
-            prepared = self._workspaces.restore(run.get("workspace") or {})
-            self.tasks.transition_run(
-                project,
-                task_id,
-                prepared.run_number,
-                phase="launching",
-                status="ongoing",
-                error="",
-            )
-            return self._launch_task(project, task_id, item, prepared)
-
         with self._start_lock:
-            run_number = int(task.get("run_count", 0)) + 1
-            settings = self._execution_settings()
-            main_running = self._main_running(project, task_id)
-            prepared = self._workspaces.prepare(
-                project,
-                task_id=task_id,
-                run_number=run_number,
-                requested_mode=str(item.get("workspace") or "auto"),
-                execution_settings=settings,
-                main_running=main_running,
-            )
-            if isinstance(prepared, LocalWorkspace) and (
-                self.tasks.has_local_runtime(project, task_id) or self._read_runtime(project).get("running")
-            ):
-                raise WorkspaceBlockedError("Another Task or runtime is active in this folder")
-            attached = self.tasks.begin_run(
-                project,
-                task_id,
-                request_id=request,
-                workspace=prepared.as_dict(),
-            )
-        if attached.get("duplicate"):
-            self._ensure_watcher(project, task_id)
-            return self.get(project, task_id)
+            task = self.tasks.get(project, task_id)
+            task_id = task["task_id"]
+            existing = self.tasks.run_request(project, request)
+            if existing is None and task.get("queued"):
+                request = f"queued:{task_id}"
+                existing = self.tasks.run_request(project, request)
+            if existing is not None:
+                if str(existing.get("task_id") or "") != task_id:
+                    raise ValueError("request_id belongs to another Task")
+                self._ensure_watcher(project, task_id)
+                return self.get(project, task_id)
+
+            items = task.get("items") if isinstance(task.get("items"), list) else []
+            completed = int(task.get("completed_item_count", 0))
+            if completed >= len(items):
+                raise ValueError("Task has no remaining item to run")
+            if task["status"] not in {"new", "paused"} and not self.tasks.ready_for_next_item(task):
+                raise ValueError("Task must be New, Paused, or between completed Task List items before starting")
+            item = items[completed]
+            run = task.get("run") or {}
+            if task.get("status") == "paused" and run.get("phase") == "launch_failed":
+                prepared = self._workspaces.restore(run.get("workspace") or {})
+                self.tasks.transition_run(
+                    project, task_id, prepared.run_number, phase="launching", status="ongoing", error="",
+                )
+            else:
+                prepared = self._workspaces.prepare(
+                    project,
+                    task_id=task_id,
+                    run_number=int(task.get("run_count", 0)) + 1,
+                    requested_mode=str(item.get("workspace") or "auto"),
+                    execution_settings=self._execution_settings(),
+                    main_running=self._main_running(project, task_id),
+                )
+                if isinstance(prepared, LocalWorkspace) and (
+                    self.tasks.has_local_runtime(project, task_id) or self._read_runtime(project).get("running")
+                ):
+                    raise WorkspaceBlockedError("Another Task or runtime is active in this folder")
+                attached = self.tasks.begin_run(
+                    project, task_id, request_id=request, workspace=prepared.as_dict(),
+                )
+                if attached.get("duplicate"):
+                    self._ensure_watcher(project, task_id)
+                    return self.get(project, task_id)
         return self._launch_task(project, task_id, item, prepared)
 
     def stop(self, project: Path, task_id: str) -> dict[str, Any]:
@@ -293,10 +289,16 @@ class TaskRunService:
         return self.get(project, task_id)
 
     def resume(self, project: Path, task_id: str) -> dict[str, Any]:
+        with self._start_lock:
+            return self._resume_locked(project, task_id)
+
+    def _resume_locked(self, project: Path, task_id: str) -> dict[str, Any]:
         project = Path(project).expanduser().resolve()
         task = self.tasks.get(project, task_id)
         if task.get("status") != "paused":
             raise ValueError("Task is not Paused")
+        if self._resume_legacy_worktree_merge(project, task):
+            return self.get(project, task_id)
         run = task.get("run") or {}
         prepared = self._runtime_workspace(task)
         if run.get("phase") == "launch_failed":
@@ -324,7 +326,7 @@ class TaskRunService:
                 error="",
             )
             return self._launch_merge_recovery(project, task_id, prepared, prompt)
-        self._runtime_call(self._resume_runtime, prepared)
+        options = self._resume_workspace(project, task, prepared)
         if self._is_recovery_workspace(task, prepared):
             value = self._workspace_result(task)
             recovery = dict(value.get("recovery") or {})
@@ -339,6 +341,7 @@ class TaskRunService:
                 status="ongoing",
                 error="",
                 workspace_result=value,
+                runtime_options=options,
             )
         else:
             self.tasks.transition_run(
@@ -348,9 +351,21 @@ class TaskRunService:
                 phase="running",
                 status="ongoing",
                 error="",
+                runtime_options=options,
             )
         self._ensure_watcher(project, task_id)
         return self.get(project, task_id)
+
+    def _resume_workspace(
+        self, project: Path, task: dict[str, Any], prepared: PreparedWorkspace | LocalWorkspace,
+    ) -> dict[str, str]:
+        run = task["run"]
+        options = run.get("runtime_options")
+        if not isinstance(options, dict):
+            item = task["items"][int(run.get("item_index") or 0)]
+            options = self._task_runtime_options(project, item, prepared, resume=True)
+        self._runtime_call(self._resume_runtime, prepared, runtime_options=options)
+        return options
 
     def reset(
         self,
@@ -435,7 +450,58 @@ class TaskRunService:
         if str(recovery.get("status") or "") in {"prepared", "running", "launch_failed", "stopped"}:
             raise ValueError("Task merge recovery is still in progress")
         prepared, snapshot = self._current_merge_source(task)
-        return self._apply_merge(project, task_id, prepared, snapshot)
+        result = self._apply_merge(project, task_id, prepared, snapshot, retry_now=True)
+        if result.get("status") == "ongoing":
+            self._ensure_watcher(project, task_id)
+        return result
+
+    def release_missing_merge_head(
+        self, project: Path, task_id: str, *, blocking_task_id: str, blocking_run_number: int,
+        projects: list[Path],
+    ) -> dict[str, Any]:
+        project = Path(project).expanduser().resolve()
+        with self._merge_lock_for(project):
+            task = self.tasks.get(project, task_id)
+            merge = self._workspace_result(task).get("merge") or {}
+            if (
+                task.get("status") != "ongoing"
+                or merge.get("status") != "pending_merge"
+                or not blocking_task_id
+                or blocking_task_id != merge.get("blocking_task_id")
+                or blocking_run_number <= 0
+                or blocking_run_number != merge.get("blocking_run_number")
+            ):
+                raise ValueError("The blocking merge queue entry changed. Refresh Task status.")
+            prepared, snapshot = self._current_merge_source(task)
+            if not self._release_missing_head(prepared, merge, projects):
+                raise ValueError("The blocking merge queue entry changed. Refresh Task status.")
+            result = self._apply_merge_unlocked(project, task_id, prepared, snapshot)
+        if result.get("status") == "ongoing":
+            self._ensure_watcher(project, task_id)
+        return result
+
+    def _release_missing_head(
+        self, prepared: PreparedWorkspace, merge: dict[str, Any], projects: list[Path],
+    ) -> bool:
+        task_id = merge["blocking_task_id"]
+        owner = merge.get("blocking_project_root")
+        known_projects = {Path(owner)} if owner else {prepared.source_project_root, *projects}
+        for project in known_projects:
+            if not project.is_dir():
+                raise ValueError("Cannot verify the Task store for an unavailable project.")
+            if any(row["task_id"] == task_id for row in self.tasks.list(project)["tasks"]):
+                raise ValueError("The preceding Task still exists. Open that Task to resolve its merge.")
+        return self._merges.release_idle_slot(prepared, task_id, merge["blocking_run_number"])
+
+    def _try_release_missing_head(self, prepared: PreparedWorkspace, result: MergeResult) -> bool:
+        if self._registered_projects is None or result.status != "pending_merge" or not result.blocking_task_id:
+            return False
+        try:
+            projects = [] if result.blocking_project_root else self._registered_projects()
+            return self._release_missing_head(prepared, result.as_dict(), projects)
+        except (ValueError, OSError, WorkspaceError):
+            # A live owner, unreadable store, or active Git transaction cannot be released.
+            return False
 
     def publish(
         self,
@@ -494,7 +560,39 @@ class TaskRunService:
         )
         return self.get(project, task_id)
 
-    def cleanup(
+    def delete(self, project: Path, task_id: str, *, request_id: str) -> dict[str, Any]:
+        """Delete a stopped Task and clean its retained workspaces in the same action."""
+        project = Path(project).expanduser().resolve()
+        request = str(request_id or "").strip()
+        if not request or len(request) > 240:
+            raise ValueError("A valid request_id is required")
+        with self._merge_lock_for(project), self._start_lock:
+            if self.tasks.deleted_task_for_request(project, request):
+                return self.tasks.delete(project, task_id, request_id=request)
+            task = self.tasks.get(project, task_id)
+            task_id = task["task_id"]
+            policy = task["edit_policy"]
+            if not policy["can_delete"]:
+                raise ValueError("Stop the Task before deleting it")
+            self._require_inactive_runtime(project, task)
+            if policy["can_cleanup"]:
+                cleanup_key = hashlib.sha256(request.encode("utf-8")).hexdigest()
+                self._cleanup_locked(project, task_id, request_id=f"delete-cleanup:{task_id}:{cleanup_key}")
+            return self.tasks.delete(project, task_id, request_id=request)
+
+    def _require_inactive_runtime(self, project: Path, task: dict[str, Any]) -> None:
+        runtime = self._project_runtime(project, task).get("runner_runtime") or {}
+        if runtime.get("running") or runtime.get("launching"):
+            raise ValueError("Stop the Task runtime before cleanup or deletion")
+
+    def cleanup(self, project: Path, task_id: str, *, request_id: str) -> dict[str, Any]:
+        project = Path(project).expanduser().resolve()
+        with self._merge_lock_for(project), self._start_lock:
+            if self.tasks.get(project, task_id).get("status") == "paused":
+                raise ValueError("Delete the paused Task to remove its worktrees")
+            return self._cleanup_locked(project, task_id, request_id=request_id)
+
+    def _cleanup_locked(
         self,
         project: Path,
         task_id: str,
@@ -518,14 +616,23 @@ class TaskRunService:
             return self.get(project, task_id)
 
         task = self.tasks.get(project, task_id)
-        if task.get("status") not in {"new", "closed"}:
-            raise ValueError("Task must be New or Closed before workspace cleanup")
+        self._require_inactive_runtime(project, task)
         policy = task.get("edit_policy") if isinstance(task.get("edit_policy"), dict) else {}
         if not bool(policy.get("can_cleanup")):
             raise ValueError("Task has no retained workspaces to clean up")
         retained = self._retained_workspaces(task)
         if not retained:
             raise ValueError("Task retained workspace metadata is missing")
+
+        value = self._workspace_result(task)
+        merge = value.get("merge") or {}
+        merge_source = (value.get("merge_source") or {}).get("workspace")
+        sequence = int(merge.get("merge_queue_seq") or 0)
+        if sequence > 0 and merge.get("status") not in {"merged", "no_changes"} and isinstance(merge_source, dict):
+            prepared = PreparedWorkspace.from_dict(merge_source)
+            if prepared.task_id != task_id:
+                raise ValueError("Retained merge source belongs to another Task")
+            self._merges.release_idle_slot(prepared, task_id, prepared.run_number, expected_seq=sequence)
 
         results: list[dict[str, Any]] = []
         for workspace in retained:
@@ -547,8 +654,10 @@ class TaskRunService:
 
         run = task.get("run") if isinstance(task.get("run"), dict) else {}
         phase = str(run.get("phase") or "")
-        if self._ready_for_next_item(task):
+        if self.tasks.ready_for_next_item(task):
             return self._start_next_item(project, task_id, task)
+        if phase == "worktree_ready":
+            return self._project_runtime(project, task)
         if phase in {
             "merging",
             "pending_merge",
@@ -566,6 +675,8 @@ class TaskRunService:
         runtime = self._runtime_call(self._read_runtime, prepared)
         in_recovery = self._is_recovery_workspace(task, prepared)
         if runtime.get("running") or runtime.get("launching"):
+            if phase == "stopping":
+                return self._project_runtime(project, task)
             next_phase = "conflict_recovery" if in_recovery else (
                 "running" if runtime.get("running") else "launching"
             )
@@ -657,7 +768,11 @@ class TaskRunService:
                 "branch": prepared.task_branch,
                 "path": str(prepared.worktree_path),
             }
-            if prepared.effective_mode == "worktree" and not self._should_auto_merge_worktree(task):
+            if (
+                prepared.effective_mode == "worktree"
+                and not self._should_auto_merge_worktree(task)
+                and not (len(task["items"]) > 1 and snapshot.no_changes)
+            ):
                 return self._complete_item(
                     project,
                     task_id,
@@ -677,6 +792,28 @@ class TaskRunService:
                 workspace_result=base_result,
             )
             return self._apply_merge(project, task_id, prepared, snapshot)
+
+        if runtime.get("stage") == "max_cycles_exhausted" and not in_recovery:
+            self.tasks.transition_run(
+                project, task_id, prepared.run_number, phase="max_cycles_exhausted", status="paused",
+                error=str(runtime.get("last_error") or "Workflow repair limit reached"),
+            )
+            return self.get(project, task_id)
+
+        if (
+            runtime.get("stale")
+            and runtime.get("resumable")
+            and not runtime.get("stop_requested")
+            and phase != "stopping"
+            and runtime.get("stage") != "max_cycles_exhausted"
+        ):
+            options = self._resume_workspace(project, task, prepared)
+            self.tasks.transition_run(
+                project, task_id, prepared.run_number,
+                phase="conflict_recovery" if in_recovery else "running", status="ongoing",
+                runtime_options=options, error="",
+            )
+            return self.get(project, task_id)
 
         if runtime.get("resumable") or (runtime.get("actions") or {}).get("resume"):
             if in_recovery:
@@ -724,12 +861,55 @@ class TaskRunService:
             for task in rows:
                 if task.get("queued") or (task.get("status") == "ongoing" and isinstance(task.get("run"), dict)):
                     self._ensure_watcher(project, str(task.get("task_id") or ""))
+                else:
+                    self._resume_legacy_worktree_merge(project, task)
+
+    def _resume_legacy_worktree_merge(self, project: Path, task: dict[str, Any]) -> bool:
+        run = task.get("run") or {}
+        if (
+            task.get("status") != "paused"
+            or run.get("phase") != "needs_attention"
+            or run.get("error") != "WorkspaceError: Merge recovery is only valid for effective Main Tasks"
+            or (run.get("workspace") or {}).get("effective_mode") != "worktree"
+            or not (self._workspace_result(task).get("merge") or {}).get("real_merge_failure")
+        ):
+            return False
+        task_id = str(task["task_id"])
+        self.tasks.transition_run(
+            project, task_id, int(run["run_number"]),
+            phase="merging", status="ongoing", error="",
+        )
+        self._ensure_watcher(project, task_id)
+        return True
 
     def _task_agent(self, project: Path, item: dict[str, Any], preferences: dict[str, Any]) -> tuple[str, str]:
         default = str(preferences.get("agent") or "").strip() or self._backend_default(project)
         backend = str(item.get("backend") or "").strip() or default
         model = str(preferences.get("model") or "") if backend == default else ""
         return backend, model
+
+    def _task_runtime_options(
+        self,
+        source_project: Path,
+        item: dict[str, Any],
+        prepared: PreparedWorkspace | LocalWorkspace,
+        *,
+        resume: bool = False,
+    ) -> dict[str, str]:
+        preferences = self._preferences(source_project)
+        backend, model = self._task_agent(source_project, item, preferences)
+        workflow = str(item.get("workflow") or "")
+        if not resume or not workflow:
+            workflow = str(self._resolve_workflow(source_project, workflow))
+        return {
+            "backend": backend,
+            "model": model,
+            "workflow": workflow,
+            "validator": self._runtime_input_path(
+                source_project, prepared.project_root, str(item.get("validator") or ""),
+            ),
+            "readonly_safety": "observe" if preferences.get("mode") == "read" else "restore",
+        }
 
     def _launch_task(
         self,
@@ -738,28 +918,22 @@ class TaskRunService:
         item: dict[str, Any],
         prepared: PreparedWorkspace | LocalWorkspace,
     ) -> dict[str, Any]:
-        preferences = self._preferences(source_project)
-        backend, model = self._task_agent(source_project, item, preferences)
-        workflow = self._resolve_workflow(source_project, str(item.get("workflow") or ""))
-        mode = str(preferences.get("mode") or "auto")
         try:
+            options = self._task_runtime_options(source_project, item, prepared)
+            self.tasks.transition_run(
+                source_project, task_id, prepared.run_number, phase="launching", runtime_options=options,
+            )
             self._launch(
                 prepared.project_root,
                 str(item.get("prompt") or "") or None,
                 mode="run",
-                backend=backend,
-                model=model,
-                validator=self._runtime_input_path(
-                    source_project, prepared.project_root, str(item.get("validator") or "")
-                ),
-                workflow=str(workflow),
+                **options,
                 goal_file=self._runtime_input_path(
                     source_project, prepared.project_root, str(item.get("goal_file") or "")
                 ),
                 ai_validator_prompt_file=self._ai_prompt_path(
                     source_project, prepared, item
                 ),
-                readonly_safety="observe" if mode == "read" else "restore",
                 **({"work_dir": prepared.work_dir} if isinstance(prepared, LocalWorkspace) else {}),
             )
         except Exception as exc:
@@ -807,9 +981,11 @@ class TaskRunService:
         task_id: str,
         prepared: PreparedWorkspace,
         snapshot: WorkspaceSnapshot,
+        *,
+        retry_now: bool = False,
     ) -> dict[str, Any]:
         with self._merge_lock_for(project):
-            return self._apply_merge_unlocked(project, task_id, prepared, snapshot)
+            return self._apply_merge_unlocked(project, task_id, prepared, snapshot, retry_now=retry_now)
 
     def _apply_merge_unlocked(
         self,
@@ -817,10 +993,18 @@ class TaskRunService:
         task_id: str,
         prepared: PreparedWorkspace,
         snapshot: WorkspaceSnapshot,
+        *,
+        retry_now: bool = False,
     ) -> dict[str, Any]:
         task = self.tasks.get(project, task_id)
-        current = (task.get("run") or {}).get("workspace_result")
+        run = task.get("run") or {}
+        if run.get("run_number") != prepared.run_number or run.get("phase") in {"stopping", "merged", "no_changes"}:
+            return self._project_runtime(project, task)
+        current = run.get("workspace_result")
         value = dict(current) if isinstance(current, dict) else {}
+        retry = value.pop("merge_retry", None) or {}
+        if run.get("phase") == "technical_error" and not retry_now and time.time() < retry.get("retry_at", 0):
+            return self._project_runtime(project, task)
         value.setdefault("snapshot", snapshot.as_dict())
         value.setdefault(
             "merge_source",
@@ -833,7 +1017,8 @@ class TaskRunService:
         })
 
         if (
-            int(task.get("merge_failure_count", 0)) > self._merge_failure_limit()
+            run.get("phase") in {"conflict", "source_fail"}
+            and int(task.get("merge_failure_count", 0)) > self._merge_failure_limit()
             and isinstance(value.get("last_merge_failure"), dict)
         ):
             return self._finalize_merge_fallback(
@@ -845,9 +1030,15 @@ class TaskRunService:
                 value,
             )
 
+        value.pop("delivery_fallback", None)
         validate = self._merge_validation_callback(project, task)
         result = self._merges.merge(prepared, snapshot, validate=validate)
+        if self._try_release_missing_head(prepared, result):
+            result = self._merges.merge(prepared, snapshot, validate=validate)
         value["merge"] = result.as_dict()
+        if result.status == "technical_error":
+            delay = min(MERGE_RETRY_MAX_SECONDS, retry.get("delay", 0) * 2 or MERGE_RETRY_INITIAL_SECONDS)
+            value["merge_retry"] = {"delay": delay, "retry_at": time.time() + delay}
         if result.status in {"merged", "no_changes"}:
             return self._complete_item(
                 project,
@@ -907,7 +1098,7 @@ class TaskRunService:
         self,
         source_project: Path,
         task: dict[str, Any],
-    ) -> Callable[[Path], str] | None:
+    ) -> Callable[[Path], str | tuple[str, str]] | None:
         if self._validate_merge is None:
             return None
         run = task.get("run") if isinstance(task.get("run"), dict) else {}
@@ -917,27 +1108,33 @@ class TaskRunService:
             raise ValueError("Task Run item_index is invalid")
         item = items[item_index]
         preferences = self._preferences(source_project)
-        backend, _ = self._task_agent(source_project, item, preferences)
-        workflow = self._resolve_workflow(
-            source_project,
-            str(item.get("workflow") or ""),
-        )
+        backend, model = self._task_agent(source_project, item, preferences)
+        workflow = str(item.get("workflow") or "")
+        if not Path(workflow).is_absolute():
+            workflow = str(self._resolve_workflow(source_project, workflow))
+        resource_project_root = Path(run["workspace"]["project_root"])
         goal = str(item.get("prompt") or task.get("title") or "Merge validation").strip()
 
-        def validate(target_project: Path) -> str:
+        def validate(target_project: Path) -> str | tuple[str, str]:
             validator = self._runtime_input_path(
                 source_project,
                 target_project,
                 str(item.get("validator") or ""),
             )
-            verdict = self._validate_merge(
+            validator_path = Path(validator)
+            if validator_path.is_absolute() and validator_path.is_relative_to(source_project):
+                relative = validator_path.relative_to(source_project)
+                if relative.parts and relative.parts[0] != ".ai-task-runner":
+                    validator = str(target_project / relative)
+            return self._validate_merge(
                 target_project,
                 goal,
                 backend=backend,
+                model=model,
                 validator=validator,
-                workflow=str(workflow),
+                workflow=workflow,
+                resource_project_root=resource_project_root,
             )
-            return str(verdict or "").strip().upper()
 
         return validate
 
@@ -1000,30 +1197,22 @@ class TaskRunService:
         run = task.get("run") if isinstance(task.get("run"), dict) else {}
         item_index = int(run.get("item_index") or 0)
         item = task["items"][item_index]
-        preferences = self._preferences(source_project)
-        backend, model = self._task_agent(source_project, item, preferences)
-        workflow = self._resolve_workflow(source_project, str(item.get("workflow") or ""))
-        mode = str(preferences.get("mode") or "auto")
         try:
+            options = self._task_runtime_options(source_project, item, recovery)
+            self.tasks.transition_run(
+                source_project, task_id, recovery.run_number, phase="conflict_recovery", runtime_options=options,
+            )
             self._launch(
                 recovery.project_root,
                 prompt,
                 mode="run",
-                backend=backend,
-                model=model,
-                validator=self._runtime_input_path(
-                    source_project,
-                    recovery.project_root,
-                    str(item.get("validator") or ""),
-                ),
-                workflow=str(workflow),
+                **options,
                 goal_file=None,
                 ai_validator_prompt_file=self._ai_prompt_path(
                     source_project,
                     recovery,
                     item,
                 ),
-                readonly_safety="observe" if mode == "read" else "restore",
             )
         except Exception as exc:
             task = self.tasks.get(source_project, task_id)
@@ -1100,6 +1289,8 @@ class TaskRunService:
             "Work incrementally in this latest-target-based workspace. Read the current contents of "
             "each affected file alongside its committed Task diff before editing. Preserve the latest "
             "target changes as you port the Task behavior and resolve the integration differences. "
+            "If the committed diff no longer applies cleanly, implement the remaining Task behavior "
+            "directly on this base and keep any equivalent changes already present. "
             "Do not replace the whole tree, re-clone, re-pull, or restart full feature development. "
             "Read and obey AGENTS.md, DevFollow.txt, and any project-local development rules visible here. "
             "Leave unrelated files unchanged. The normal Workflow review/validation remains authoritative."
@@ -1172,7 +1363,15 @@ class TaskRunService:
         completed = item_index + 1
         if completed <= 0 or completed > len(items):
             raise ValueError("Task Run item_index is invalid")
-        final = completed >= len(items)
+        retained_unvalidated = (workspace_result.get("merge") or {}).get("attempt_status") == "source_fail"
+        if phase == "worktree_ready" and (len(items) > 1 or retained_unvalidated):
+            self.tasks.transition_run(
+                project, task_id, run_number, phase=phase, status="ongoing",
+                workspace_result=workspace_result, error=error,
+            )
+            return self.get(project, task_id)
+
+        final = completed == len(items)
         updated = self.tasks.transition_run(
             project,
             task_id,
@@ -1194,25 +1393,11 @@ class TaskRunService:
         task: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         current = task or self.tasks.get(project, task_id)
-        if not self._ready_for_next_item(current):
+        if not self.tasks.ready_for_next_item(current):
             return self.get(project, task_id)
         next_run = int(current.get("run_count", 0)) + 1
         request_id = f"task-sequence:{task_id}:{next_run}"
         return self.start(project, task_id, request_id=request_id)
-
-    @staticmethod
-    def _ready_for_next_item(task: dict[str, Any]) -> bool:
-        if task.get("status") != "ongoing":
-            return False
-        items = task.get("items") if isinstance(task.get("items"), list) else []
-        completed = int(task.get("completed_item_count", 0))
-        if completed <= 0 or completed >= len(items):
-            return False
-        run = task.get("run") if isinstance(task.get("run"), dict) else {}
-        return (
-            str(run.get("phase") or "") in COMPLETED_ITEM_PHASES
-            and completed == int(run.get("item_index") or 0) + 1
-        )
 
     def _merge_failure_limit(self) -> int:
         settings = self._execution_settings()
@@ -1361,10 +1546,10 @@ class TaskRunService:
         return prepared
 
     @staticmethod
-    def _runtime_call(action, prepared: PreparedWorkspace | LocalWorkspace):
+    def _runtime_call(action, prepared: PreparedWorkspace | LocalWorkspace, **kwargs):
         if isinstance(prepared, LocalWorkspace):
-            return action(prepared.project_root, work_dir=prepared.work_dir)
-        return action(prepared.project_root)
+            return action(prepared.project_root, work_dir=prepared.work_dir, **kwargs)
+        return action(prepared.project_root, **kwargs)
 
     def _is_recovery_workspace(
         self,
@@ -1428,9 +1613,9 @@ class TaskRunService:
         for task in self.tasks.list(project)["tasks"]:
             if task.get("task_id") == current_task_id or task.get("status") != "ongoing":
                 continue
-            run = task.get("run")
-            workspace = run.get("workspace") if isinstance(run, dict) else None
-            if isinstance(workspace, dict) and workspace.get("effective_mode") == "main":
+            run = task.get("run") or {}
+            workspace = run.get("workspace")
+            if run.get("phase") != "worktree_ready" and isinstance(workspace, dict) and workspace.get("effective_mode") == "main":
                 return True
         return False
 
@@ -1529,9 +1714,9 @@ class TaskRunService:
                 phase = str(run.get("phase") or "")
                 if task.get("status") != "ongoing":
                     return
-                if phase in {"validation_required", "technical_error"}:
+                if phase == "validation_required":
                     return
-                if phase.startswith("waiting_target_"):
+                if phase == "worktree_ready" or phase.startswith("waiting_target_"):
                     time.sleep(max(5.0, self._poll_interval))
                 else:
                     time.sleep(self._poll_interval)

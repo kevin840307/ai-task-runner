@@ -1583,10 +1583,13 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     const workspace = workspaceValue === "worktree"
       ? "WORKTREE"
       : (workspaceValue === "main" ? "Main" : "Auto");
+    const runtime = taskRuntimeStatus(task);
     return {
       index,
       item,
-      status: String(itemPolicy?.state || "future").replace(/^./, (value) => value.toUpperCase()),
+      status: task.run?.item_index === index && runtime.action === "merge"
+        ? tr(runtime.labelKey, runtime.fallback)
+        : String(itemPolicy?.state || "future").replace(/^./, (value) => value.toUpperCase()),
       prompt,
       ai,
       workspace,
@@ -1650,6 +1653,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       && Array.isArray(task.items)
       && task.items.length === 1
       && task.edit_policy?.can_delete === true
+      && !task.edit_policy?.can_cleanup
     );
   }
 
@@ -1996,7 +2000,11 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       const current = items.length ? Math.min(completed, items.length - 1) + 1 : 0;
       listInfoRow(kv, tr("task.list_label", "List"), String(state.editDraft?.title || task.title || ""));
       listInfoRow(kv, tr("task.status_label", "Status"), statusLabel);
-      listInfoRow(kv, tr("task.runtime_label", "Runtime"), runtimeLabels[runtimeRaw] || runtimeRaw);
+      const runtimeStatus = taskRuntimeStatus(task);
+      const runtimeLabel = runtimeStatus.action === "merge"
+        ? tr(runtimeStatus.labelKey, runtimeStatus.fallback)
+        : runtimeLabels[runtimeRaw] || runtimeRaw;
+      listInfoRow(kv, tr("task.runtime_label", "Runtime"), runtimeLabel);
       listInfoRow(kv, tr("task.items_title", "Tasks"), String(items.length));
       listInfoRow(kv, tr("task.progress_label", "Progress"), String(completed) + " / " + String(items.length));
       listInfoRow(kv, tr("task.current_label", "Current"), items.length ? "Task " + String(current) : "—");
@@ -3072,6 +3080,14 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       run.textContent = tr("task.start_task", "Run Task");
       run.onclick = () => void runTaskLifecycleAction("run");
       status.appendChild(run);
+    } else if (canContinueTask(task)) {
+      const resume = document.createElement("button");
+      resume.id = "taskWorkspaceContinueTask";
+      resume.type = "button";
+      resume.className = "primary";
+      resume.textContent = tr("actions.continue", "Continue");
+      resume.onclick = () => void runTaskLifecycleAction("resume");
+      status.appendChild(resume);
     }
     overview.appendChild(status);
 
@@ -3232,6 +3248,16 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         resultCard.appendChild(detail);
       }
 
+      const retryAt = Number(workspaceResult?.merge_retry?.retry_at);
+      if (mergeResult?.status === "technical_error" && Number.isFinite(retryAt) && retryAt > 0) {
+        const retry = document.createElement("p");
+        retry.className = "task-workspace-result-detail";
+        retry.textContent = trf("task.merge_retry_at", {
+          time: new Date(retryAt * 1000).toLocaleTimeString(),
+        }, "Next automatic merge attempt at {time}");
+        resultCard.appendChild(retry);
+      }
+
       const resultActions = document.createElement("div");
       resultActions.className = "task-workspace-result-actions";
       const merge = document.createElement("button");
@@ -3243,7 +3269,9 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       const mergeBlocked = new Set(["conflict", "source_fail", "technical_error", "validation_required", "waiting_target_history"]);
       merge.disabled = !workspaceResult?.snapshot || cleanupComplete || mergeBlocked.has(mergeStatus) || mergeStatus === "merged" || mergeStatus === "no_changes";
       merge.title = merge.disabled && mergeBlocked.has(mergeStatus)
-        ? "Resolve this merge state before retrying direct Merge"
+        ? (mergeStatus === "technical_error" && retryAt > 0
+          ? tr("task.merge_retry_scheduled", "Automatic merge retry scheduled")
+          : "Resolve this merge state before retrying direct Merge")
         : "";
       merge.onclick = () => void mergeTaskResult();
       resultActions.appendChild(merge);
@@ -3280,7 +3308,7 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     actions.className = "task-workspace-info-actions";
     const restrictions = [];
 
-    if (policy.can_cleanup) {
+    if (policy.can_cleanup && task.status !== "paused") {
       const cleanup = document.createElement("button");
       cleanup.id = "taskWorkspaceCleanupWorktrees";
       cleanup.type = "button";
@@ -3299,14 +3327,8 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
       remove.onclick = () => void deleteTask();
     } else {
       remove.disabled = true;
-      remove.title = policy.can_cleanup
-        ? "Cleanup retained Task worktrees before deletion"
-        : "Task cannot be deleted in its current lifecycle state";
-      restrictions.push(
-        policy.can_cleanup
-          ? "Delete is unavailable until retained Task worktrees are explicitly cleaned up."
-          : "Delete is unavailable while this Task has active or resumable lifecycle state."
-      );
+      remove.title = tr("task.delete_stop_first", "Stop this Task before deleting it.");
+      restrictions.push(remove.title);
     }
     actions.appendChild(remove);
 
@@ -3694,17 +3716,28 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     }
   }
 
+  function canContinueTask(task) {
+    return task?.status === "paused" && !task.restart_required && !!task.runner_runtime?.actions?.resume;
+  }
+
   async function runTaskLifecycleAction(action) {
     const owner = state;
     const task = owner?.task;
     const status = String(task?.status || "");
-    const buttonId = { run: "taskWorkspaceStartTask", reset: "taskWorkspaceResetTask", rerun: "taskWorkspaceRerunTask" }[action];
+    const buttonId = {
+      run: "taskWorkspaceStartTask",
+      resume: "taskWorkspaceContinueTask",
+      reset: "taskWorkspaceResetTask",
+      rerun: "taskWorkspaceRerunTask",
+    }[action];
     if (!buttonId || !task) return;
     if (action === "run" && status !== "new") return;
+    if (action === "resume" && !canContinueTask(task)) return;
     if (action === "reset" && status !== "paused") return;
     if (action === "rerun" && !["paused", "closed"].includes(status)) return;
 
-    if (action !== "run") {
+    const startsExecution = action === "run" || action === "resume";
+    if (!startsExecution) {
       const completed = status === "closed";
       const options = action === "reset"
         ? {
@@ -3745,17 +3778,22 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
         owner.editOriginal = "";
         owner.saveRequestId = "";
         owner.error = "";
-        if (action === "run") owner.tab = "runtime";
+        if (startsExecution) owner.tab = "runtime";
         render();
         followTaskRun(owner);
       }
       await onTaskChanged?.();
     } catch (error) {
-      const title = { run: tr("task.start_failed", "Could not run task"), reset: "Reset Task failed", rerun: "Rerun Task failed" }[action];
+      const title = {
+        run: tr("task.start_failed", "Could not run task"),
+        resume: tr("task.resume_failed", "Could not continue task"),
+        reset: "Reset Task failed",
+        rerun: "Rerun Task failed",
+      }[action];
       showError?.(error.message, title);
       if (state === owner) {
         render();
-        if (action === "run") void refreshTaskProjection();
+        if (startsExecution) void refreshTaskProjection();
       }
     }
   }
@@ -3764,14 +3802,16 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
     const task = state?.task;
     if (!task || !taskEditPolicy(task).can_delete) return;
     const ok = await confirmDialog?.({
-      title: "Delete Task?",
-      message: "This deletes the durable Task record. It does not delete Project files.",
+      title: tr("task.delete_task_title", "Delete Task?"),
+      message: task.edit_policy?.can_cleanup
+        ? tr("task.delete_with_worktrees", "Delete the Task record, its retained worktrees, and their local branches. This also discards changes that exist only in those worktrees.")
+        : tr("task.delete_record", "Delete the Task record and its run history."),
       details: [
         { label: "Task ID:", value: String(task.task_id || "") },
         { label: "Name:", value: String(task.title || "") },
         { label: "Project:", value: String(task.project || "") },
       ],
-      confirmLabel: "Delete Task",
+      confirmLabel: tr("task.delete_task", "Delete Task"),
       danger: true,
     });
     if (!ok) return;

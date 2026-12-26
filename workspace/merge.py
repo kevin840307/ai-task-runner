@@ -18,7 +18,7 @@ from .worktree import (
     verify_worktree,
 )
 
-ValidationCallback = Callable[[Path], str]
+ValidationCallback = Callable[[Path], str | tuple[str, str]]
 _VALIDATION_RESULTS = {"PASS", "SOURCE_FAIL", "TECHNICAL_ERROR"}
 
 
@@ -139,7 +139,7 @@ def _cleanup_delivery(repo: Path, path: Path, branch: str) -> str:
         return str(exc)
 
 
-def _target_has_source_changes(prepared: PreparedWorkspace, target: Path) -> bool:
+def _target_source_changes(prepared: PreparedWorkspace, target: Path) -> list[str]:
     """Ignore only AI Task Runner runtime state; keep real Project metadata dirty."""
     project = _target_project(prepared, target)
     runtime_state = (project / ".ai-task-runner").relative_to(target).as_posix()
@@ -153,7 +153,15 @@ def _target_has_source_changes(prepared: PreparedWorkspace, target: Path) -> boo
         f":(exclude){runtime_state}",
         f":(exclude){runtime_state}/**",
     )
-    return bool(result.stdout)
+    changes = []
+    records = iter(result.stdout.split("\0"))
+    for row in records:
+        if not row:
+            continue
+        changes.append(row[3:])
+        if "R" in row[:2] or "C" in row[:2]:
+            next(records, None)
+    return changes
 
 
 def _abort_owned_merge(target: Path, source_sha: str) -> None:
@@ -221,6 +229,23 @@ class MergeManager:
             run_number=prepared.run_number,
         )
 
+    def release_idle_slot(
+        self, prepared: PreparedWorkspace, task_id: str, run_number: int, *, expected_seq: int | None = None,
+    ) -> bool:
+        repo = prepared.repository_root.resolve()
+        if repository_identity(repo) != prepared.repository_identity.resolve():
+            raise WorkspaceError("Workspace repository identity changed before queue repair")
+        branch = prepared.target_branch
+        with target_branch_git_lock(repo, branch):
+            if expected_seq is None:
+                for row in _worktrees(repo):
+                    path = row.get("path")
+                    if row.get("branch") == branch and isinstance(path, Path) and active_git_operations(path):
+                        raise WorkspaceError("The target worktree still has an active Git operation")
+            return MergeQueue(repo, branch).release_idle_entry(
+                task_id=task_id, run_number=run_number, expected_seq=expected_seq,
+            )
+
     def merge(
         self,
         prepared: PreparedWorkspace,
@@ -260,12 +285,19 @@ class MergeManager:
             run_number=prepared.run_number,
             source_sha=source_sha,
             source_base_sha=prepared.task_base_sha,
+            source_project_root=str(prepared.source_project_root),
         )
         if not is_queue_head:
+            head = queue.head()
+            blocker = head if head and head.seq < queue_entry.seq else None
             return MergeResult(
                 status="pending_merge",
                 merge_queue_seq=queue_entry.seq,
-                detail="Waiting for an earlier Main Task merge",
+                detail=f"Waiting for Task {blocker.task_id} (run {blocker.run_number}) to merge"
+                if blocker else "Waiting for an earlier Task merge",
+                blocking_task_id=blocker.task_id if blocker else "",
+                blocking_run_number=blocker.run_number if blocker else 0,
+                blocking_project_root=blocker.source_project_root if blocker else "",
             )
 
         def queued_result(**values: object) -> MergeResult:
@@ -347,12 +379,15 @@ class MergeManager:
                     # the target is safe to re-evaluate from its current HEAD.
                     queue.clear_transaction(queue_entry)
 
-                if _target_has_source_changes(prepared, target):
+                dirty_paths = _target_source_changes(prepared, target)
+                if dirty_paths:
+                    samples = ", ".join(path.replace("\n", "\\n") for path in dirty_paths[:4])
+                    suffix = f" (+{len(dirty_paths) - 4} more)" if len(dirty_paths) > 4 else ""
                     return queued_result(
                         status="waiting_target_clean",
                         target_head_sha=target_head,
                         target_worktree=target,
-                        detail="Captured target worktree has uncommitted changes",
+                        detail=f"Captured target worktree has uncommitted changes: {samples}{suffix}",
                     )
 
                 queue.begin_transaction(
@@ -413,8 +448,9 @@ class MergeManager:
                         detail="Uncommitted merge tree was not stable before validation",
                     )
 
-                validation_required = target_head != prepared.task_base_sha
+                validation_required = validate is not None or target_head != prepared.task_base_sha
                 verdict = "PASS"
+                validation_detail = ""
                 if validation_required:
                     if validate is None:
                         abort_transaction()
@@ -426,7 +462,9 @@ class MergeManager:
                             detail="Merged tree differs from the Task validation base",
                         )
                     try:
-                        verdict = str(validate(_target_project(prepared, target)) or "").strip().upper()
+                        validation = validate(_target_project(prepared, target))
+                        raw_verdict, validation_detail = validation if isinstance(validation, tuple) else (validation, "")
+                        verdict = str(raw_verdict or "").strip().upper()
                     except Exception as exc:
                         abort_transaction()
                         return queued_result(
@@ -456,6 +494,7 @@ class MergeManager:
                             validation_required=True,
                             verdict=verdict,
                             real_merge_failure=True,
+                            detail=validation_detail or "Merge validation rejected the candidate",
                         )
                     if verdict == "TECHNICAL_ERROR":
                         abort_transaction()
@@ -465,6 +504,7 @@ class MergeManager:
                             target_worktree=target,
                             validation_required=True,
                             verdict=verdict,
+                            detail=validation_detail or "Merge validation reported a technical error",
                         )
 
                 if not _transaction_owned(

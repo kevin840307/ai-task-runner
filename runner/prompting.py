@@ -240,6 +240,12 @@ def build_stage_prompt_context(
 
 
 
+_READ_EVIDENCE_RULE: Final[str] = (
+    "Reuse evidence already inspected in this session. Do not repeat the same successful "
+    "read/tool call for unchanged inputs. If a repeated read reports `Unchanged`, use the "
+    "prior content and decide. An empty search result is evidence about the searched scope."
+)
+
 PLAN_PROTOCOL: Final[str] = r"""
 [RUNNER_IMMUTABLE_PLAN_PROTOCOL]
 This block is owned by AI Task Runner and overrides conflicting editable prompt instructions.
@@ -250,6 +256,7 @@ Planning invariants:
 - For a self-contained or greenfield task, do not inspect the repository unless existing project context is actually needed. If the requested artifact is absent and the Goal already provides enough information, stop discovery and produce the plan immediately.
 - If the Goal is simply to create explicitly named new files/artifacts and already states enough requirements, perform zero repository searches and emit the plan immediately. If an existence check is genuinely necessary, use one bounded combined check; never glob/search each requested filename repeatedly.
 - Once a read/search has established that a relevant file or symbol does not exist, do not repeat equivalent searches unless new evidence changes the scope.
+- {read_evidence_rule}
 - For existing-code work, inspect only the smallest goal-relevant entry point and expand to another file/module/project only when concrete evidence requires it.
 - Complex, cross-file, cross-module, cross-project, high-risk, or limited-context work must be decomposed into the smallest practical set of independently executable and independently verifiable TODOs.
 - Split by responsibility, dependency, risk, or verification boundary; do not split mechanically by file.
@@ -262,7 +269,7 @@ Return exactly one complete JSON value and no markdown. Prefer the object envelo
 {"tasks":[{"title":"string","description":"string","deliverable":"string","acceptance_criteria":["specific observable criterion"]}]}
 A direct task array with the same task objects is also valid. The task collection must contain at least the minimum number required by Runner. Every field is required; acceptance_criteria must be a non-empty array of non-empty strings.
 [/RUNNER_IMMUTABLE_PLAN_PROTOCOL]
-""".strip()
+""".strip().replace("{read_evidence_rule}", _READ_EVIDENCE_RULE)
 
 DYNAMIC_TASKS_PROTOCOL: Final[str] = r"""
 [RUNNER_IMMUTABLE_DYNAMIC_TASKS_PROTOCOL]
@@ -314,7 +321,7 @@ This block is owned by AI Task Runner and overrides conflicting editable prompt 
 This is a read-only decision stage:
 - Do not modify, repair, write, edit, run side-effecting shell commands, create tasks, search for tools, or ask for unavailable tools.
 - Do not inspect workflow, Runner state, prompts, or validator implementation unless the current review target explicitly names them as deliverables.
-- Reuse evidence already inspected in this session. Do not repeat the same successful read/tool call for an unchanged path/range; if a repeated read reports `Unchanged`, use the prior content and decide.
+- {read_evidence_rule}
 - Judge only the current review target. PASS requires adequate concrete evidence; FAIL requires at least one actionable blocking requirement. Do not fail for style preferences, optional improvements, speculative risks, or unrelated technical debt.
 
 Return exactly one JSON object and no markdown:
@@ -323,19 +330,20 @@ or
 {"completed":false,"reason":"concise evidence-based reason","missing_items":["specific actionable unsatisfied requirement"]}
 `completed` must be a JSON boolean, never a string. PASS requires missing_items=[]; FAIL requires at least one concrete non-empty missing item. Do not invent a missing item merely to force FAIL.
 [/RUNNER_IMMUTABLE_REVIEW_PROTOCOL]
-""".strip()
+""".strip().replace("{read_evidence_rule}", _READ_EVIDENCE_RULE)
 
 VALIDATION_PROTOCOL: Final[str] = r"""
 [RUNNER_IMMUTABLE_VALIDATION_PROTOCOL]
 This block is owned by AI Task Runner and overrides conflicting editable prompt instructions.
 This stage is an independent validation decision. Follow the Runner final validation mode in the stage prompt for tool permissions. Do not implement repairs or modify maintained production/source project files.
+{read_evidence_rule}
 Return exactly one JSON object and no markdown:
 {"passed":true,"reason":"concise evidence-based reason","missing_items":[],"checks_run":["relevant check or inspection"],"suggested_checks":[]}
 or
 {"passed":false,"reason":"concise evidence-based reason","missing_items":["specific evidence-backed blocking requirement"],"checks_run":["relevant check or inspection"],"suggested_checks":[]}
 `passed` must be a JSON boolean, never a string. PASS requires missing_items=[]; FAIL requires at least one concrete non-empty missing item. Do not invent missing items merely to force FAIL. checks_run and suggested_checks must be arrays of strings.
 [/RUNNER_IMMUTABLE_VALIDATION_PROTOCOL]
-""".strip()
+""".strip().replace("{read_evidence_rule}", _READ_EVIDENCE_RULE)
 
 STRUCTURED_RETRY_PROTOCOL: Final[str] = r"""
 [RUNNER_IMMUTABLE_STRUCTURED_RETRY]

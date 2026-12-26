@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 from runner.workflow.registry import STAGE_REGISTRY
@@ -8,6 +9,28 @@ from runner.workflow.registry import STAGE_REGISTRY
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ROOT / "runner" / "workflow" / "stages"
 EXECUTION = ROOT / "runner" / "workflow" / "execution"
+
+
+def test_runner_and_git_workspace_have_no_reverse_import_into_delivery_or_ui():
+    boundaries = {
+        "runner": {"workspace", "task_backend", "ui"},
+        "workspace": {"runner", "task_backend", "ui"},
+    }
+    violations = []
+    for package, forbidden in boundaries.items():
+        for path in (ROOT / package).rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imports = [name.name for name in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                    imports = [node.module]
+                else:
+                    continue
+                for module in imports:
+                    if module.partition(".")[0] in forbidden:
+                        violations.append(f"{path.relative_to(ROOT)}:{node.lineno} imports {module}")
+    assert not violations, "\n".join(violations)
 
 
 def test_builtin_stage_modules_stay_one_concrete_stage_per_file():

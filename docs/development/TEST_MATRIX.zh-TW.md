@@ -82,6 +82,8 @@ tool\qwen_live_reliability_24h.bat --start-probe 29
 
 將 `QWEN_HOME` 指向含本機模型 `settings.json` 的專用測試設定目錄，即可隔離 live run 與日常 Qwen 設定。測試工具會暫時改寫所選設定的端點，結束後再還原。
 
+執行 `python tool/qwen_live_reliability.py --list-probes` 可查詢 `parallel-files-delivery`。此測試會在同一專案並行啟動兩個 Worktree 任務，由 Qwen 分別寫入泡沫排序和 Hello World，並在合併前執行命令驗證。長測會和多專案衝突案例一起定期重跑此測試。
+
 ## 24H 驗收
 
 短 live gate PASS 後再跑：

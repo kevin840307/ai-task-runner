@@ -77,6 +77,7 @@ class RunState:
     dynamic_task_groups: dict[str, list[str]] = field(default_factory=dict)
     expansion_counter: int = 0
     workflow_fingerprint: str = ""
+    last_validation_failure: dict[str, Any] = field(default_factory=dict)
     transition_previous: dict[str, Any] = field(default_factory=dict)
     transition_history: list[dict[str, Any]] = field(default_factory=list)
     stage_sessions: dict[str, str] = field(default_factory=dict)
@@ -107,6 +108,8 @@ class RunState:
             value = getattr(self, name)
             if not is_number(value) or value < 0:
                 raise ValueError(f"state.{name} must be a non-negative number")
+        if not isinstance(self.last_validation_failure, dict):
+            raise ValueError("state.last_validation_failure must be an object")
         if not isinstance(self.transition_previous, dict):
             raise ValueError("state.transition_previous must be an object")
         if not isinstance(self.transition_history, list) or any(

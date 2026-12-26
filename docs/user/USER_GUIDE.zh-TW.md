@@ -44,6 +44,8 @@ flow: [planning, validate_ai]
 
 ## Validation
 
+內建 Ralphy Workflow 在驗證失敗後會沿用原本的執行工作階段，最終驗證仍會使用獨立的新工作階段。對於只附加一次等有數量要求的操作，執行階段會檢查本輪已完成的變更，驗證階段會核對要求的次數。需要嚴格保證次數時，可用確定性的驗證器檢查。
+
 File validation 通常是 `command` + `result_kind: validation`。AI validation 使用 `type: ai_validator`、`validator: ai`。
 
 Validator 是普通 Stage，可以放在靜態或動態產生的工作之前或之後。
@@ -109,6 +111,12 @@ HTTP 429/502/503 等 classified transient backend error 會 delay/backoff，不�
 `--script tasks.yaml` 會依序執行多筆 item。每個 child 都有自己的 durable state，仍使用同一套 WorkflowRunner/FlowEngine/StageExecutor/StateStore。
 
 每筆可覆寫 Workflow、backend/agent/validator args、project root、timeout、retry、max_cycles/skip_on_max_cycles、Final AI quorum。Resume/work-dir 等 batch ownership 設定屬於外層。
+
+## Workflow 修正次數上限
+
+在全域設定的執行區調整 Workflow 修正次數上限。預設 `-1` 可無限修正。設為 `0` 時會執行一次 Workflow，正整數則允許首次執行後再進行指定次數的向後循環。達上限時，執行維持未完成，Runtime 會顯示最近一次驗證失敗原因。提高上限後按「繼續」，會使用原任務項目與凍結的 Workflow 從已保存的進度接續。
+
+Runner 會在建立合併提交前，用整合後的檔案重新執行已設定的驗證 Stage。AI 驗證會使用新的工作階段。驗證失敗時會回復暫時的合併並顯示驗證原因。合併修復額度用完仍未通過時，成果會保留在 Worktree，任務維持未完成。
 
 ## max_cycles
 

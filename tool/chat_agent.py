@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -15,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 from runner.agent.structured import json_candidates
 from runner.config.defaults import DEFAULT_AGENT_TIMEOUT
+from runner.runtime.process_runner import terminate_process_tree
 
 from runner.agent import (
     BackendError,
@@ -32,6 +35,19 @@ from runner.agent import (
 
 
 DEFAULT_CHAT_AGENT_TIMEOUT = DEFAULT_AGENT_TIMEOUT
+
+
+def signal_chat_process(process: subprocess.Popen[str]) -> None:
+    """Ask the Chat subprocess to unwind, with process-tree cleanup as a fallback."""
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT"):
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            process.terminate()
+    except OSError:
+        terminate_process_tree(process)
 
 
 def chat_ask_envelope(text: str) -> dict | None:

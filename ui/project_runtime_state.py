@@ -113,17 +113,27 @@ class ProjectRuntimeMixin:
             if changed:
                 self._write_projects_unlocked(migrated)
 
+    def _read_project_registry(self) -> list[dict]:
+        try:
+            rows = json.loads(self.projects_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError("Project registry is unavailable") from exc
+        if not isinstance(rows, list):
+            raise ValueError("Project registry is invalid")
+        return rows
+
+    def registered_project_paths(self) -> list[Path]:
+        with self._projects_lock, project_file_lock(self.projects_file):
+            rows = self._read_project_registry()
+            if any(not isinstance(row, dict) or not str(row.get("path") or "").strip() for row in rows):
+                raise ValueError("Project registry contains an invalid path")
+            return [Path(self._project_display_path(row["path"])) for row in rows]
+
     def project_identity(self, project: Path) -> dict[str, str]:
         """Resolve one registered Project without consulting runtime state."""
         key = self._project_path_key(project)
         with self._projects_lock, project_file_lock(self.projects_file):
-            try:
-                rows = json.loads(self.projects_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise ValueError("Project registry is unavailable") from exc
-            if not isinstance(rows, list):
-                raise ValueError("Project registry is invalid")
-            for raw in rows:
+            for raw in self._read_project_registry():
                 if not isinstance(raw, dict):
                     continue
                 path = str(raw.get("path") or "").strip()
@@ -790,9 +800,13 @@ class ProjectRuntimeMixin:
         else:
             launch = self._active_launch_reservation(project, work_dir=work_dir)
         launching = bool(launch)
-        running = supervisor_running or launching
-        stale = bool(marker and not supervisor_running and not launching)
-        pid = marker.get("supervisor_pid") if supervisor_running else (launch.get("child_pid") or launch.get("owner_pid") or marker.get("supervisor_pid"))
+        worker_pid = self._marker_pid(marker.get("worker_pid"))
+        orphan_worker_running = bool(not supervisor_running and not launching and worker_pid and self._pid_alive(worker_pid))
+        running = supervisor_running or launching or orphan_worker_running
+        stale = bool(marker and not running)
+        pid = supervisor_pid if supervisor_running else worker_pid if orphan_worker_running else (
+            launch.get("child_pid") or launch.get("owner_pid") or supervisor_pid
+        )
         tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
         console, console_snapshot_exists = self._console_view(display_runtime, state)
         script_mode = script_view.get("mode") == "script"
@@ -825,6 +839,7 @@ class ProjectRuntimeMixin:
             "stale": stale,
             "pid": pid,
             "worker_pid": marker.get("worker_pid"),
+            "stop_requested": (runtime / "stop.request").is_file(),
             "stage": state.get("stage") or "",
             "cycle": int(state.get("cycle") or 1),
             "workflow_position": int(state.get("workflow_position") or 0),
@@ -850,6 +865,7 @@ class ProjectRuntimeMixin:
             "script_total": script_total,
             "script_status": str(script_view.get("script_status") or "") if script_mode else "",
             "input_prompt": str(state.get("goal") or script_view.get("prompt_preview") or ""),
+            "last_validation_failure": state.get("last_validation_failure") or {},
             "last_error": state.get("last_error") or "",
             "stream": stream,
             "activity_summary": self._activity_summary(raw_stream),
@@ -1091,13 +1107,17 @@ class ProjectRuntimeMixin:
                 raise
             self.append_message(project, "user", message)
 
-    def resume(self, project: Path, *, work_dir: str = "") -> None:
+    def resume(
+        self, project: Path, *, work_dir: str = "", runtime_options: dict[str, str] | None = None,
+    ) -> None:
         """Resume only a durable stopped run; launch() remains the process owner."""
         with self._runtime_lock:
             runtime = self.read_runtime(project, work_dir=work_dir) if work_dir else self.read_runtime(project)
             if not runtime.get("actions", {}).get("resume"):
                 raise ValueError("This project does not have a stopped run to Continue")
-            request = {} if work_dir else self._latest_run_request(project)
+            request = runtime_options if runtime_options is not None else (
+                {} if work_dir else self._latest_run_request(project)
+            )
             self.launch(
                 project,
                 None,
@@ -1164,6 +1184,9 @@ class ProjectRuntimeMixin:
             if runtime["running"]:
                 raise ValueError("This project already has an active runtime")
             command = [sys.executable, str(self.repo_root / "ai_task_runner.py"), "--project-root", str(project)]
+            repair_limit = self.global_settings.get()["execution"]["workflow_repair_limit"]
+            if repair_limit >= 0:
+                command += ["--max-cycles", str(repair_limit + 1)]
             if work_dir:
                 command += ["--work-dir", work_dir, "--no-ui-project-register"]
             if mode == "resume":

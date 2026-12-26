@@ -184,7 +184,10 @@ function runtimeSummaryRows(task, tr) {
 
 function appendRuntimeError(root, task, tr) {
   const { runtime, run } = runtimeProjection(task);
-  const message = runtime.last_error || run?.error;
+  const failure = runtime.last_validation_failure;
+  const reason = failure?.detail && [failure.stage, failure.detail].filter(Boolean).join(" · ");
+  const lastError = runtime.last_error || run?.error || "";
+  const message = [lastError, reason && !lastError.includes(failure.detail) ? reason : ""].filter(Boolean).join(" · ");
   if (!message) return;
   const error = document.createElement("p");
   error.className = "task-runtime-error";

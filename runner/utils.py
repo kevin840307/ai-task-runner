@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 from filesystem_paths import io_path, windows_extended_path
@@ -89,6 +90,19 @@ def copy_ignore(excluded: set[str]):
         ]
 
     return ignore
+
+
+def replace_with_sharing_retry(source: Path, target: Path) -> None:
+    """Keep an atomic rename when readers briefly deny delete sharing."""
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {None, 5, 32, 33} or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
 
 
 def atomic_write_text(path: Path, text: str) -> None:

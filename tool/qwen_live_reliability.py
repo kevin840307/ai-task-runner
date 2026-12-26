@@ -32,6 +32,7 @@ EXPECTED = "AI Task Runner live probe passed."
 
 from runner.agent.qwen import qwen_user_settings_path
 from runner.config.defaults import DEFAULT_PER_SESSION_ATTEMPTS, DEFAULT_STAGE_RETRIES, MAX_TRANSITION_HISTORY
+from runner.runtime.process_runner import ACTIVE_PROCESS_FILE
 from runner.workflow.loader import WORKFLOWS as RUNNER_WORKFLOWS
 
 WORKFLOWS = {
@@ -96,6 +97,7 @@ PROBE_ORDER = (
     "dynamic-handoff-final-recovery",
     "dynamic-handoff-api-recovery",
     "dynamic-handoff-stop-resume",
+    "parallel-files-delivery",
     "soak",
 )
 
@@ -348,6 +350,7 @@ class SoakResult:
     timeout_probes: int = 0
     yaml_runs: int = 0
     sandbox_runs: int = 0
+    parallel_files_runs: int = 0
     multi_project_runs: int = 0
     multi_project_projects: int = 0
     multi_project_tasks: int = 0
@@ -1421,15 +1424,16 @@ def observed_session(project: Path, session_id: str, mode: str) -> bool:
 def final_validation_sessions(
     project: Path, work_dir: str = ".ai-task-runner"
 ) -> set[str]:
+    """Return distinct successful sessions from the latest Final AI attempt."""
     sessions: set[str] = set()
     validating = False
     for event in runner_events(project, work_dir):
-        if (
-            event.get("type") == "runner.stage"
-            and event.get("action") == "start"
-            and event.get("stage") == "validate_ai"
-        ):
-            validating = True
+        if event.get("type") == "runner.stage" and event.get("stage") == "validate_ai":
+            if event.get("action") == "start":
+                validating = True
+                sessions.clear()
+            elif event.get("action") == "finish":
+                validating = False
         elif (
             validating
             and event.get("type") == "model.result"
@@ -4970,6 +4974,15 @@ def run_endpoint(settings: Settings, sandbox: bool):
     return qwen_test_endpoint(sandbox, settings.api_port)
 
 
+def _windows_current_process_handle(kernel32):
+    from ctypes import wintypes
+
+    current_process = kernel32.GetCurrentProcess
+    current_process.argtypes = ()
+    current_process.restype = wintypes.HANDLE
+    return current_process()
+
+
 def _rss_bytes() -> int:
     if os.name == "nt":
         try:
@@ -4992,10 +5005,13 @@ def _rss_bytes() -> int:
 
             counters = PROCESS_MEMORY_COUNTERS()
             counters.cb = ctypes.sizeof(counters)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(
-                handle, ctypes.byref(counters), counters.cb
-            ):
+            handle = _windows_current_process_handle(ctypes.windll.kernel32)
+            memory_info = ctypes.windll.psapi.GetProcessMemoryInfo
+            memory_info.argtypes = (
+                wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD,
+            )
+            memory_info.restype = wintypes.BOOL
+            if memory_info(handle, ctypes.byref(counters), counters.cb):
                 return int(counters.WorkingSetSize)
         except (AttributeError, OSError, ValueError):
             return 0
@@ -5025,8 +5041,12 @@ def _handle_count() -> int:
         from ctypes import wintypes
 
         count = wintypes.DWORD()
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.kernel32.GetProcessHandleCount(handle, ctypes.byref(count)):
+        kernel32 = ctypes.windll.kernel32
+        handle = _windows_current_process_handle(kernel32)
+        handle_count = kernel32.GetProcessHandleCount
+        handle_count.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        handle_count.restype = wintypes.BOOL
+        if handle_count(handle, ctypes.byref(count)):
             return int(count.value)
     except (AttributeError, OSError, ValueError):
         pass
@@ -5050,7 +5070,7 @@ def _tree_bytes(root: Path) -> int:
 
 def _active_process_marker_count(root: Path) -> int:
     return sum(
-        1 for path in root.rglob("active-process.txt") if path.is_file()
+        1 for path in root.rglob(ACTIVE_PROCESS_FILE) if path.is_file()
     )
 
 
@@ -5278,7 +5298,7 @@ def multi_project_multi_task_delivery_probe(
     if len(set(project_paths)) != count:
         raise RuntimeError("multi-project probe did not use independent Project repositories")
 
-    return {
+    summary = {
         "projects": count,
         "tasks": count * 2,
         "recoveries": count,
@@ -5286,6 +5306,22 @@ def multi_project_multi_task_delivery_probe(
         "merge_commits": sum(int(row.get("merge_count") or 0) for row in projects),
         "project_paths": project_paths,
     }
+    evidence_keys = (
+        "project", "final_entries", "conflict_files", "recovery_base_sha", "delivery_head_sha",
+        "merge_count", "cleanup_result_count", "remaining_worktrees",
+    )
+    evidence = {
+        **summary,
+        "project_results": [{key: row[key] for key in evidence_keys if key in row} for row in projects],
+    }
+    _atomic_write(parent / "result.json", json.dumps(evidence, indent=2).encode("utf-8"))
+    return summary
+
+
+def parallel_files_delivery_probe(settings: Settings, root: Path, case_name: str) -> dict:
+    from tool.qwen_parallel_files_probe import run_probe
+
+    return run_probe(root / case_name, settings.agent_timeout, settings.command)
 
 
 def soak_multi_project_enabled(every: int, run_number: int) -> bool:
@@ -5351,6 +5387,8 @@ def soak(settings: Settings, root: Path, hours: float) -> SoakResult:
                 f"soak-multi-project-{run_number:04d}",
                 project_count=settings.multi_project_count,
             )
+            parallel_files_delivery_probe(settings, root, f"soak-parallel-files-{run_number:04d}")
+            result = replace(result, parallel_files_runs=result.parallel_files_runs + 1)
             multi_elapsed = time.monotonic() - started
             first_multi_elapsed = result.multi_project_first_elapsed_seconds
             if result.multi_project_runs == 0:
@@ -5520,6 +5558,8 @@ def require_long_haul_multi_project_coverage(
     late_boundary = float(hours) * 3600 * 0.75
 
     failures: list[str] = []
+    if result.parallel_files_runs < minimum_runs:
+        failures.append(f"parallel-files delivery cycles {result.parallel_files_runs} < {minimum_runs}")
     if result.multi_project_runs < minimum_runs:
         failures.append(
             f"multi-project cycles {result.multi_project_runs} < {minimum_runs}"
@@ -5753,7 +5793,6 @@ def windows_orphan_cleanup_preflight(root: Path) -> None:
     """On Windows, exercise real taskkill-based descendant cleanup with the bounded path."""
     if os.name != "nt":
         return
-    from runner.runtime.process_runner import ACTIVE_PROCESS_FILE
     from runner.runtime.supervisor import cleanup_orphans
 
     work = root / "windows-orphan-preflight"
@@ -7649,6 +7688,7 @@ def main() -> int:
     multi_project_task_delivery: dict[str, object] = {}
     transient_observed = False
     soak_result = SoakResult()
+    parallel_files_result: dict[str, object] = {}
     example_results: list[tuple[ExampleSmokeCase, Path]] = []
     bundled_dynamic_result: dict[str, object] = {}
     dynamic_role_matrix: list[dict[str, object]] = []
@@ -7908,6 +7948,11 @@ def main() -> int:
                 "dynamic-handoff-stop-resume",
                 "Dynamic Handoff in-role stop.request -> resume",
             )
+        if probe_enabled("parallel-files-delivery", start_probe) and not (
+            args.hours and settings.soak_multi_project_every
+        ):
+            parallel_files_result = parallel_files_delivery_probe(settings, run_root, "parallel-files")
+            print_probe_pass("parallel-files-delivery", "concurrent sort and greeting were verified and merged")
         if probe_enabled("soak", start_probe):
             soak_result = soak(settings, run_root, args.hours) if args.hours else SoakResult()
             if args.hours and soak_result.elapsed_seconds < args.hours * 3600:
@@ -7979,6 +8024,8 @@ def main() -> int:
         "yaml_list_resume_probe": probe_enabled("yaml-list-resume", start_probe),
         "yaml_list_item_runtime_options_probe": probe_enabled("yaml-list-resume", start_probe),
         "yaml_list_final_ai_quorum_probe": probe_enabled("yaml-list-resume", start_probe),
+        "parallel_files_delivery_probe": parallel_files_result,
+        "soak_parallel_files_runs": soak_result.parallel_files_runs,
         "soak_runs_completed": soak_result.completed,
         "soak_elapsed_seconds": round(soak_result.elapsed_seconds, 3),
         "soak_final_ai_every": settings.soak_final_ai_every,

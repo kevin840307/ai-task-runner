@@ -22,6 +22,7 @@ LIVE_VALIDATOR = Path(__file__).with_name("validate_delivery.py")
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from runner.api import RunRequest, validate_only  # noqa: E402
 from ui.task_run_service import TaskRunService  # noqa: E402
 from ui.task_service import TaskService  # noqa: E402
 from validate_delivery import enabled_tasks  # noqa: E402
@@ -271,6 +272,22 @@ def run_live_demo(
                 )
             )
 
+    def validate_candidate(target: Path, goal: str, **_options: Any) -> tuple[str, str]:
+        expected = ["BASE", "TASK_A"]
+        if goal == _task_goal("TASK_B"):
+            expected.append("TASK_B")
+        result = validate_only(RunRequest(
+            goal=goal,
+            project_root=str(target),
+            workflow_file=str(LIVE_WORKFLOW),
+            validator=str(LIVE_VALIDATOR),
+            validator_args=expected,
+            validator_timeout=timeout,
+            auto_register_ui_project=False,
+            human_output=False,
+        ))
+        return result.verdict, result.detail
+
     service = TaskRunService(
         tasks,
         execution_settings=lambda: {
@@ -291,7 +308,7 @@ def run_live_demo(
         read_runtime=read_runtime,
         stop_runtime=lambda _project: None,
         resume_runtime=lambda _project: None,
-        validate_merge=lambda _project, _goal, **_kwargs: "PASS",
+        validate_merge=validate_candidate,
         workspace_manager=WorkspaceManager(worktree_root=base / "worktrees"),
         auto_watch=False,
     )
@@ -353,6 +370,7 @@ def run_live_demo(
     if verbose:
         print("[6/8] Task A merged. Reconciling Task B; a real Git conflict is expected...")
 
+    target_before_recovery = _git(project, "rev-parse", "HEAD")
     recovering_b = service.reconcile(project, task_b["task_id"])
     if recovering_b["status"] != "ongoing" or recovering_b["run"]["phase"] != "conflict_recovery":
         raise RuntimeError(
@@ -366,7 +384,11 @@ def run_live_demo(
         raise RuntimeError(f"Expected shared.txt conflict, got: {conflict_files}")
 
     recovery = result.get("recovery") or {}
-    recovery_root = Path((recovery.get("workspace") or {}).get("project_root") or "")
+    recovery_workspace = recovery.get("workspace") or {}
+    recovery_root = Path(recovery_workspace.get("project_root") or "")
+    recovery_base = recovery_workspace.get("task_base_sha")
+    if recovery_base != target_before_recovery:
+        raise RuntimeError("Conflict recovery did not start from the latest target commit")
     if not recovery_root.is_dir():
         raise RuntimeError("Automatic recovery worktree was not created")
     recovery_values = set(enabled_tasks(recovery_root / "shared.txt"))
@@ -387,6 +409,13 @@ def run_live_demo(
             + json.dumps(closed_b, ensure_ascii=False)
         )
 
+    for delivered in (closed_a, closed_b):
+        if delivered["run"]["workspace_result"]["merge"]["verdict"] != "PASS":
+            raise RuntimeError("Merge candidate was not verified by the delivery validator")
+
+    delivery_head = _git(project, "rev-parse", "HEAD")
+    if _git(project, "rev-parse", "HEAD^1") != target_before_recovery:
+        raise RuntimeError("Recovery delivery was not merged on top of the captured target")
     final_values = set(enabled_tasks(project / "shared.txt"))
     if final_values != {"BASE", "TASK_A", "TASK_B"}:
         raise RuntimeError(f"Final Main content is wrong: {sorted(final_values)}")
@@ -464,6 +493,8 @@ def run_live_demo(
         "recovery_worktree": str(recovery_root),
         "conflict_files": list(conflict_files),
         "final_entries": sorted(final_values),
+        "recovery_base_sha": recovery_base,
+        "delivery_head_sha": delivery_head,
         "merge_count": merge_count,
         "history": history,
         "logs": str(logs),

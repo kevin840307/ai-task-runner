@@ -13,6 +13,7 @@ const statuses = {
   merged: ["success", "runtime.merged", "Merged"],
   no_changes: ["neutral", "runtime.no_changes", "No changes to merge"],
   validation_failed: ["error", "runtime.validation_failed", "Validation failed"],
+  repair_limit: ["error", "runtime.repair_limit", "Workflow repair limit reached"],
   attention: ["error", "tasks.runtime_attention", "Needs attention"],
   retained: ["warning", "tasks.runtime_unmerged", "Worktree retained"],
   stopped: ["neutral", "tasks.runtime_stopped", "Stopped"],
@@ -41,9 +42,8 @@ export function lifecycleStatus(value) {
 
 export function validationStage(task) {
   const last = task?.runner_runtime?.last_transition;
-  return last?.kind === "validation" && String(last.status).toLowerCase() === "fail"
-    ? String(last.stage || "").trim()
-    : "";
+  const current = last?.kind === "validation" && String(last.status).toLowerCase() === "fail" ? last.stage : "";
+  return String(current || task?.runner_runtime?.last_validation_failure?.stage || "").trim();
 }
 
 export function taskRuntimeStatus(task) {
@@ -53,8 +53,12 @@ export function taskRuntimeStatus(task) {
   const runtime = task?.runner_runtime || {};
   const merge = run.workspace_result?.merge || {};
   const phase = String(run.phase || "");
+  if (phase === "worktree_ready" && task?.status === "ongoing") {
+    return runtimeStatus(merge.attempt_status === "source_fail" ? "validation_failed" : "waiting_merge", "merge");
+  }
   if (run.workspace_result?.delivery_fallback?.reason === "merge_failure_limit_exceeded") return runtimeStatus("retained", "merge");
   if (task?.status === "closed") return runtimeStatus("completed");
+  if (phase === "max_cycles_exhausted" || runtime.stage === "max_cycles_exhausted") return runtimeStatus("repair_limit", "validation");
   if (phase === "conflict_recovery") return runtimeStatus("recovering", "merge");
   if (phase === "conflict" || merge.status === "conflict") return runtimeStatus("merge_conflict", "merge");
   if (phase === "merging") return runtimeStatus("merging", "merge");
@@ -74,6 +78,7 @@ export function taskRuntimeStatus(task) {
 export function mergeRuntimeStatus(task) {
   const run = task?.run || {};
   const key = run.workspace_result?.merge?.status || run.phase;
+  if (key === "worktree_ready" && task?.status === "ongoing") return taskRuntimeStatus(task);
   if (["worktree_ready", "merged", "no_changes"].includes(key)) return runtimeStatus(key);
   return taskRuntimeStatus(task);
 }

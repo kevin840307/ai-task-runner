@@ -283,6 +283,7 @@ function renderGlobalSettingsForm() {
   const execution = value.execution || {}, defaults = value.defaults || {};
   if ($("globalDefaultChatAsk")) $("globalDefaultChatAsk").checked = defaults.chat_ask_enabled !== false;
   if ($("globalAutoWorkspacePolicy")) $("globalAutoWorkspacePolicy").value = execution.auto_workspace_policy || "busy-worktree";
+  if ($("globalWorkflowRepairLimit")) $("globalWorkflowRepairLimit").value = String(execution.workflow_repair_limit ?? -1);
   if ($("globalMergeFailureLimit")) $("globalMergeFailureLimit").value = String(execution.merge_failure_limit ?? 3);
   if ($("globalAllowConcurrentMain")) $("globalAllowConcurrentMain").checked = !!execution.allow_concurrent_main_tasks;
   if ($("globalAutoMergeWorktree")) $("globalAutoMergeWorktree").checked = execution.auto_merge_worktree !== false;
@@ -758,7 +759,7 @@ function createProjectRow(project) {
     path.textContent = project.exists === false ? t("project.missing", "Missing") : "Ready";
     path.title = project.path;
   }
-  copy.append(nameLine, path); button.append(mark, copy); button.disabled = removing; button.onclick = () => project.exists === false ? null : selectProject(project);
+  copy.append(nameLine, path); button.append(mark, copy); button.disabled = removing; button.onclick = () => project.exists === false ? null : selectProject(project, { filterTasks: true });
 
   const menuButton = document.createElement("button"); menuButton.className = "project-menu-button"; menuButton.type = "button"; menuButton.title = t("project.actions", "Project actions"); menuButton.setAttribute("aria-label", `${t("project.actions", "Project actions")} · ${project.name}`); menuButton.innerHTML = "<span aria-hidden=\"true\"></span>"; menuButton.disabled = removing;
   const menu = document.createElement("div"); menu.className = "project-action-menu"; menu.hidden = true;
@@ -846,7 +847,7 @@ function showEmpty() {
   $("projectName").textContent = "Select a project"; $("projectPath").textContent = "Open a local project folder to begin."; if ($("runtimeHeadline")) $("runtimeHeadline").hidden = true;
   $("summary").hidden = true; $("messages").hidden = true; $("composePanel").hidden = true; $("emptyState").hidden = false; syncProjectSwitcherPath();
 }
-async function selectProject(project, { updateUrl = true } = {}) {
+async function selectProject(project, { updateUrl = true, filterTasks = false } = {}) {
   if (!project || state.projectSwitching) return;
   state.lastRuntimeSignature = "";
   const changingProject = !sameProjectPath(state.project?.path, project.path);
@@ -871,6 +872,7 @@ async function selectProject(project, { updateUrl = true } = {}) {
     state.aiValidatorPromptWorkflowPath = "";
   }
   state.project = project; state.projectPreferences = null; state.runtime = null; state.lastStream = ""; state.runtimeStartedAt = 0; state.runtimeStoppedAt = 0; state.historyPinnedToBottom = true; state.validatorWorkflowPath = ""; $("clearHistoryButton").disabled = true;
+  if (filterTasks) tasksBoard.selectOnlyProject(project);
   await switchView("project-chat", { updateUrl });
   if (!state.preferences) state.preferences = loadUiPreferences(); state.preferences.lastProject = project.path; saveUiPreferences();
   if ($("workflowSelect")) $("workflowSelect").innerHTML = ""; renderProjects();
@@ -2607,9 +2609,13 @@ async function confirmProjectModal() {
       setProjectListLoading(true, "Refreshing projects…");
       await loadProjects();
       const picked = state.projects.find((p) => sameProjectPath(p.path, added.path));
-      if (picked && !sameProjectPath(state.project?.path, picked.path)) {
-        setProjectListLoading(true, "Opening project…");
-        await selectProject(picked);
+      if (picked) {
+        if (sameProjectPath(state.project?.path, picked.path)) {
+          tasksBoard.selectOnlyProject(picked);
+        } else {
+          setProjectListLoading(true, "Opening project…");
+          await selectProject(picked, { filterTasks: true });
+        }
       }
       showToast("Project added");
     }
@@ -2747,6 +2753,11 @@ document.querySelectorAll("[data-settings-tab]").forEach((button) => {
   });
 });
 $("globalAutoWorkspacePolicy")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { auto_workspace_policy: event.currentTarget.value } }).catch((error) => showActionError(error.message, "Settings update failed")));
+$("globalWorkflowRepairLimit")?.addEventListener("change", (event) => {
+  const value = event.currentTarget.valueAsNumber;
+  if (!event.currentTarget.reportValidity() || !Number.isSafeInteger(value)) return;
+  void updateGlobalSettings({ execution: { workflow_repair_limit: value } }).catch((error) => showActionError(error.message, "Settings update failed"));
+});
 $("globalMergeFailureLimit")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { merge_failure_limit: Number(event.currentTarget.value) } }).catch((error) => showActionError(error.message, "Settings update failed")));
 $("globalAllowConcurrentMain")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { allow_concurrent_main_tasks: !!event.currentTarget.checked } }).catch((error) => showActionError(error.message, "Settings update failed")));
 $("globalAutoMergeWorktree")?.addEventListener("change", (event) => void updateGlobalSettings({ execution: { auto_merge_worktree: !!event.currentTarget.checked } }).catch((error) => showActionError(error.message, "Settings update failed")));

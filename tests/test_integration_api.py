@@ -188,6 +188,25 @@ def test_validation_only_maps_deterministic_pass_and_source_fail(tmp_path):
     assert failed.verdict == "SOURCE_FAIL"
 
 
+def test_validation_only_runs_configured_ai_stage_in_fresh_sessions(tmp_path):
+    workflow = tmp_path / "validation.yaml"
+    workflow.write_text(
+        "stages:\n  validate_ai:\n    type: ai_validator\n    validator: ai\n"
+        "    runs: 2\n    required_passes: 2\nflow: [validate_ai]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "done.txt").write_text("result to validate", encoding="utf-8")
+    result = validate_only(RunRequest(
+        goal="validate the integrated candidate",
+        project_root=str(tmp_path),
+        workflow_file=str(workflow),
+        backend="qwen",
+        command=_fake_command(),
+    ))
+    assert result.verdict == "PASS"
+    assert json.loads(result.detail)["passes"] == 2
+
+
 def test_validation_only_restores_source_mutation_and_returns_technical_error(tmp_path):
     workflow = _validation_only_workflow(tmp_path / "validation.yaml")
     validator = _validation_only_script(tmp_path / "mutating.py", mutate=True)

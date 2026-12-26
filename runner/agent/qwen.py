@@ -25,7 +25,7 @@ from chat_activity_schema import CHAT_ACTIVITY_STATUSES, CHAT_PLAN_LIMIT, CHAT_T
 
 from ..config.defaults import DEFAULT_QWEN_COMMAND
 from ..runtime.process_runner import run_process, terminate_process_tree
-from ..utils import io_path
+from ..utils import io_path, replace_with_sharing_retry
 from ..workspace import ensure_instruction_file, update_goal_reference
 from .backend import BackendError, BackendMode, BackendResult, BaseBackend, CapabilitySpec, ChatFeatureSpec, InteractionMode, InteractionModeSpec, ReasoningOptionSpec
 
@@ -659,12 +659,16 @@ def _qwen_chat_bridge_write(
 ) -> None:
     path = _qwen_chat_bridge_path(root, session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(value, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        replace_with_sharing_retry(temporary, path)
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
 
 
 def _qwen_chat_bridge_read(
@@ -1275,8 +1279,8 @@ class QwenBackend(BaseBackend):
                 "activity": {},
                 "details": details,
             }
-            _qwen_chat_bridge_write(self.root, session_id, bridge)
             try:
+                _qwen_chat_bridge_write(self.root, session_id, bridge)
                 admitted = _qwen_http_json(
                     base_url,
                     f"/session/{encoded_session}/prompt",

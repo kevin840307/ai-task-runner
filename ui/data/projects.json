@@ -1,6 +1,34 @@
 [
   {
-    "project_id": "project-7cb5574b335f42da8741b0df43f66d4c",
+    "name": "task-696a021a761e4a969c9471cfad203fca-r1",
+    "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\runner-qwen-parallel-probe-f1b7xn2w\\runs\\20261225-234606\\parallel-files\\.worktrees\\project\\task-696a021a761e4a969c9471cfad203fca-r1"
+  },
+  {
+    "name": "task-1b90258b31064ccba6d4433c207b4258-r1",
+    "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\runner-qwen-parallel-probe-f1b7xn2w\\runs\\20261225-234606\\parallel-files\\.worktrees\\project\\task-1b90258b31064ccba6d4433c207b4258-r1"
+  },
+  {
+    "name": "test_cli_json_events_are_machi0",
+    "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\pytest-of-Kevin\\pytest-217\\test_cli_json_events_are_machi0"
+  },
+  {
+    "name": "test_cli_json_events_are_machi0",
+    "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\pytest-of-Kevin\\pytest-214\\test_cli_json_events_are_machi0"
+  },
+  {
+    "name": "task-8309777fb41648d69609ef7cad71ab15-r1-recovery-f1",
+    "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\.worktrees\\test2\\task-8309777fb41648d69609ef7cad71ab15-r1-recovery-f1"
+  },
+  {
+    "name": "task-8309777fb41648d69609ef7cad71ab15-r1",
+    "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\.worktrees\\test2\\task-8309777fb41648d69609ef7cad71ab15-r1"
+  },
+  {
+    "name": "task-cdbc2b61112d4007ab5bd2fa592d6769-r1",
+    "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\.worktrees\\test2\\task-cdbc2b61112d4007ab5bd2fa592d6769-r1"
+  },
+  {
+    "project_id": "project-e882bad450d84c6bb19c666417a93c4b",
     "name": "test2",
     "path": "C:\\Users\\kevin\\AppData\\Local\\Temp\\test2"
   },

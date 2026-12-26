@@ -44,7 +44,9 @@ class AIValidatorStage(BaseStage):
             "Runner final validation mode: YOLO verification is enabled. "
             "You may write small temporary verification scripts, run command-based checks, "
             "execute build/code/test commands, and run coverage validation when they materially improve evidence. "
-            "Keep all scripts and generated artifacts in temporary locations or Runner work/debug/cache outputs, never in maintained project source. "
+            "Keep all scripts and generated artifacts in the operating system's temporary directory "
+            "outside the project or in Runner work/debug/cache outputs. "
+            "Do not create scratch files beside project files, even if you plan to delete them. "
             "Do not modify production/source files, repair code, create tasks, search for tools, or ask for unavailable tools."
             if self._yolo_enabled(ctx)
             else

@@ -895,6 +895,32 @@ class UIStateTests(unittest.TestCase):
             self.assertIn("--force-new", rerun)
             self.assertIn("again", rerun)
 
+    def test_task_resume_passes_saved_options_with_the_updated_cycle_limit(self) -> None:
+        self.state.global_settings.update({"execution": {"workflow_repair_limit": 2}})
+        options = {
+            "workflow": str(self.project / "original.yaml"),
+            "validator": str(self.project / "validate.py"),
+            "backend": "qwen",
+            "model": "qwen-test-model",
+            "readonly_safety": "observe",
+        }
+        runtime = {"running": False, "actions": {"resume": True}}
+        with patch.object(self.state, "read_runtime", return_value=runtime), patch("ui.server.subprocess.Popen") as popen:
+            self.state.resume(self.project, work_dir=".ai-task-runner/test-run", runtime_options=options)
+        command = popen.call_args.args[0]
+        self.assertIn("--resume", command)
+        self.assertNotIn("--force-new", command)
+        for flag, value in {
+            "--workflow": options["workflow"],
+            "--validator": options["validator"],
+            "--backend": options["backend"],
+            "--readonly-safety": "observe",
+            "--work-dir": ".ai-task-runner/test-run",
+            "--max-cycles": "3",
+        }.items():
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertIn("--agent-arg=qwen-test-model", command)
+
     def test_launch_reservation_blocks_duplicate_before_runner_marker_exists(self) -> None:
         process = type("Process", (), {"pid": 24680})()
         with patch("ui.server.subprocess.Popen", return_value=process) as popen, patch.object(

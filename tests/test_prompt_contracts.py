@@ -71,7 +71,7 @@ def test_review_prompt_and_protocol_split_role_from_shared_control():
     assert "Do not modify, repair, write, edit" in REVIEW_PROTOCOL
     assert "Do not inspect workflow, Runner state, prompts, or validator implementation" in REVIEW_PROTOCOL
     assert "Do not repeat the same successful read/tool call" in REVIEW_PROTOCOL
-    assert "if a repeated read reports `Unchanged`" in REVIEW_PROTOCOL
+    assert "If a repeated read reports `Unchanged`" in REVIEW_PROTOCOL
     assert "Do not fail for style preferences" in REVIEW_PROTOCOL
 
 
@@ -83,10 +83,13 @@ def test_immutable_protocols_own_structured_contracts():
     assert "RUNNER_IMMUTABLE_PLAN_PROTOCOL" in PLAN_PROTOCOL
     assert '"tasks"' in PLAN_PROTOCOL
     assert "Complex, cross-file, cross-module, cross-project" in PLAN_PROTOCOL
+    assert "If a repeated read reports `Unchanged`" in PLAN_PROTOCOL
+    assert "An empty search result is evidence about the searched scope" in PLAN_PROTOCOL
     assert "RUNNER_IMMUTABLE_REVIEW_PROTOCOL" in REVIEW_PROTOCOL
     assert '"completed"' in REVIEW_PROTOCOL
     assert "RUNNER_IMMUTABLE_VALIDATION_PROTOCOL" in VALIDATION_PROTOCOL
     assert '"passed"' in VALIDATION_PROTOCOL
+    assert "If a repeated read reports `Unchanged`" in VALIDATION_PROTOCOL
     assert "RUNNER_IMMUTABLE_STRUCTURED_RETRY" in STRUCTURED_RETRY_PROTOCOL
     assert "never invent a missing item" in STRUCTURED_RETRY_PROTOCOL.lower()
 
@@ -135,7 +138,7 @@ def test_ai_validator_stage_injects_yolo_validation_mode():
     assert "write small temporary verification scripts" in rendered
     assert "execute build/code/test commands" in rendered
     assert "coverage validation" in rendered
-    assert "never in maintained project source" in rendered
+    assert "Do not create scratch files beside project files" in rendered
 
 
 def test_shared_stage_control_has_only_continue_retry_recover_modes():
@@ -179,6 +182,7 @@ def test_shared_stage_control_has_only_continue_retry_recover_modes():
     recovered = stage._shared_control_prompt(ctx, None, SimpleNamespace(session_id=""))
     assert "mode: recover" in recovered
     assert "same_session: false" in recovered
+    assert "if the Stage needs evidence that is missing" in recovered
 
 
 def test_prompt_contract_memory_is_bounded_per_static_prompt_identity():

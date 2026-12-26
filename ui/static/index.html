@@ -48,12 +48,12 @@
   <main class="workspace">
     <section id="projectChatView" class="project-chat-view">
       <header class="header workspace-page-header">
-        <div class="title-block">
+        <div class="title-block project-chat-header-title">
           <div class="title-line"><h1 id="projectChatName">Select a project</h1></div>
           <p id="projectChatPath">Open a local project folder to begin.</p>
         </div>
         <div class="project-chat-header-actions workspace-header-actions">
-          <button id="projectChatRunningTasksBadge" class="project-chat-running-badge" type="button" hidden aria-live="polite"></button>
+          <button id="projectChatRunningTasksBadge" class="project-chat-running-badge" type="button" hidden aria-expanded="false" aria-controls="projectChatTaskDrawer"></button>
           <select id="projectChatSessionSelect" class="project-chat-session-select" aria-label="Chat session" data-i18n-aria="chat.session"></select>
           <details id="projectChatSessionActions" class="project-chat-session-actions">
             <summary id="projectChatSessionActionsToggle" aria-label="Chat actions" data-i18n-aria="chat.session_actions">⋯</summary>
@@ -62,7 +62,7 @@
               <button id="deleteProjectChatButton" class="danger" type="button" data-i18n="chat.delete">Delete</button>
             </div>
           </details>
-          <button id="newProjectChatButton" class="primary action-button" type="button" data-i18n="chat.new_chat">+ New Chat</button>
+          <button id="newProjectChatButton" class="primary action-button" type="button" aria-label="New Chat" data-i18n-aria="chat.new_chat"><span aria-hidden="true">+</span><span class="project-chat-new-session-label" data-i18n="chat.new_chat_label">New Chat</span></button>
         </div>
       </header>
       <div class="project-chat-body">
@@ -139,6 +139,13 @@
             </div>
           </div>
         </section>
+        <aside id="projectChatTaskDrawer" class="project-chat-task-drawer" aria-labelledby="projectChatTaskDrawerTitle" hidden>
+          <div class="project-chat-task-drawer-head">
+            <h2 id="projectChatTaskDrawerTitle" data-i18n="nav.tasks">Tasks</h2>
+            <button id="projectChatTaskDrawerClose" type="button" aria-label="Close" data-i18n-aria="common.close">×</button>
+          </div>
+          <div id="projectChatTaskDrawerList" class="project-chat-task-drawer-list"></div>
+        </aside>
       </div>
     </section>
 
@@ -177,7 +184,11 @@
       </div>
       <div class="tasks-board-content" role="region" tabindex="0" aria-labelledby="tasksBoardTitle">
         <div id="tasksBoardColumns" class="tasks-board-columns">
-          <section class="tasks-board-column" data-status="new"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_todo">To Do</strong><span id="tasksBoardNewCount">0</span><button id="tasksNewColumnButton" class="tasks-column-add" type="button" aria-label="New Task">+</button></div><div id="tasksBoardNew" class="tasks-board-dropzone"></div></section>
+          <section class="tasks-board-column" data-status="new">
+            <div class="tasks-board-column-head"><strong data-i18n="tasks.column_todo">To Do</strong><span id="tasksBoardNewCount">0</span><button id="tasksNewColumnButton" class="tasks-column-add" type="button" data-tasks-column-create aria-label="New Task" data-i18n-aria="chat.new_task">+</button></div>
+            <button id="tasksNewEmptyButton" class="tasks-column-empty-add" type="button" data-tasks-column-create hidden><span aria-hidden="true">+</span> <span data-i18n="chat.new_task">New Task</span></button>
+            <div id="tasksBoardNew" class="tasks-board-dropzone"></div>
+          </section>
           <section class="tasks-board-column" data-status="ongoing"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_doing">In Progress</strong><span id="tasksBoardOngoingCount">0</span></div><div id="tasksBoardOngoing" class="tasks-board-dropzone"></div></section>
           <section class="tasks-board-column" data-status="paused"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_paused">Paused</strong><span id="tasksBoardPausedCount">0</span></div><div id="tasksBoardPaused" class="tasks-board-dropzone"></div></section>
           <section class="tasks-board-column" data-status="closed"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_done">Done</strong><span id="tasksBoardClosedCount">0</span></div><div id="tasksBoardClosed" class="tasks-board-dropzone"></div></section>
@@ -487,6 +498,7 @@
         <section id="settingsPanelExecution" class="settings-panel" data-settings-panel="execution" role="tabpanel">
           <div class="settings-panel-head"><span>EXECUTION</span><h3>Workspace behavior</h3><p>Controls how Task-level Auto resolves. Explicit Main / Worktree overrides are unchanged.</p></div>
           <label class="settings-field"><span><strong>Auto workspace policy</strong><small>Choose how Auto resolves when a Project is idle or busy.</small></span><select id="globalAutoWorkspacePolicy"><option value="busy-worktree">Busy project → Worktree</option><option value="always-main">Always Main</option><option value="always-worktree">Always Worktree</option></select></label>
+          <label class="settings-field"><span><strong data-i18n="settings.workflow_repair_limit">Workflow repair limit</strong><small data-i18n="settings.workflow_repair_limit_help">-1 unlimited. 0 runs the initial check without a repair cycle.</small></span><input id="globalWorkflowRepairLimit" type="number" min="-1" max="9007199254740991" step="1" /></label>
           <label class="settings-field"><span><strong>Merge failure limit</strong><small>Automatic merge/recovery budget before falling back to an isolated Worktree.</small></span><input id="globalMergeFailureLimit" type="number" min="0" max="99" step="1" /></label>
           <label class="settings-field"><span><strong>Allow concurrent Main tasks</strong><small>Allow multiple Main Tasks to execute in isolated worktrees and merge later.</small></span><span class="settings-check-control"><input id="globalAllowConcurrentMain" type="checkbox" /><span>Allow</span></span></label>
           <label class="settings-field"><span><strong data-i18n="settings.auto_merge_worktree">Auto-merge worktree</strong><small data-i18n="settings.auto_merge_worktree_help">Automatically merge completed worktree tasks back into the target branch.</small></span><span class="settings-check-control"><input id="globalAutoMergeWorktree" type="checkbox" checked /><span data-i18n="settings.auto_merge_enable">Enable</span></span></label>

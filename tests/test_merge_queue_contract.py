@@ -74,6 +74,11 @@ def test_merge_queue_fifo_transaction_complete_and_release_contract(tmp_path):
         "source_sha": "source-a",
     }
 
+    assert queue.release_idle_entry(task_id="task-b", run_number=2) is False
+    with pytest.raises(WorkspaceError, match="active transaction"):
+        queue.release_idle_entry(task_id="task-a", run_number=1)
+    assert queue.head() == first
+
     assert queue.clear_transaction(first) is True
     assert queue.clear_transaction(first) is False
 

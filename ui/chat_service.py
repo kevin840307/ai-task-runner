@@ -321,6 +321,13 @@ class ChatService:
             state = self._load(project)
             session = self._require_session(state, session_id)
             existing = session.get("ask")
+            if (
+                source == "native"
+                and isinstance(existing, dict)
+                and existing.get("turn_id") == turn
+                and existing.get("status") == "cancelled"
+            ):
+                return {"session_id": session["session_id"], "ask": self._public_ask(existing), "deferred": True}
             if isinstance(existing, dict) and existing.get("status") in {"waiting", "resolving"}:
                 if existing.get("request_id") == request:
                     return {

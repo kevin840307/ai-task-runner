@@ -22,6 +22,8 @@ RUNNER_PROCESS_FILE = "runner-process.json"
 RUN_LOCK_FILE = "run.lock"
 STOP_REQUEST_FILE = "stop.request"
 WORKER_HEARTBEAT_FILE = "worker-heartbeat"
+# Windows taskkill /F can also exit with 1. Translate only worker-reported failures.
+WORKER_FAILURE_EXIT_CODE = 20
 WORKER_HANG_EXIT_CODE = 124
 CONTROL_POLL_INTERVAL = 0.2
 RUN_LOCK_STALE_GRACE_SECONDS = 5.0
@@ -45,7 +47,8 @@ def supervise_cli(
     worker_parent = os.environ.get(WORKER_ENV)
     if worker_parent:
         if worker_parent == str(os.getppid()):
-            return worker_entry(argv)
+            code = worker_entry(argv)
+            return WORKER_FAILURE_EXIT_CODE if code == 1 else code
         print("ERROR: nested AI Task Runner launch blocked", file=sys.stderr)
         return 2
 
@@ -66,7 +69,14 @@ def supervise_cli(
     started_at = time.time()
     stop_request = runtime_marker.with_name(STOP_REQUEST_FILE)
     heartbeat_path = runtime_marker.with_name(WORKER_HEARTBEAT_FILE)
+    previous_worker = _previous_worker_pid(runtime_marker, request)
+    if previous_worker and _owner_pid_alive(previous_worker):
+        _release_run_lock(run_lock, lock_token)
+        print("ERROR: a previous Runner worker still owns this project/work_dir", file=sys.stderr)
+        return 2
     try:
+        if previous_worker:
+            cleanup_orphans(states, previous_worker)
         _clear_stop_request(stop_request, strict=True)
         touch_heartbeat_path(heartbeat_path)
         _write_runtime_marker(runtime_marker, request, started_at, worker_pid=None)
@@ -135,7 +145,9 @@ def _supervise_workers(
             _terminate_worker(worker)
             cleanup_orphans(states, worker.pid)
             return 130
-        if code in (0, 1, 130):
+        if code == WORKER_FAILURE_EXIT_CODE:
+            return 1
+        if code in (0, 130):
             return code
         cleanup_orphans(states, worker.pid)
         if not any(path.is_file() for path in states):
@@ -365,6 +377,19 @@ def _clear_stop_request(path: Path, *, strict: bool = False) -> None:
             if strict:
                 raise
             return
+
+def _previous_worker_pid(path: Path, request: Any) -> int:
+    try:
+        marker = json.loads(io_path(path).read_text(encoding="utf-8"))
+        if (
+            marker.get("project_root") == str(Path(request.project_root).resolve())
+            and marker.get("work_dir") == str(request.work_dir)
+        ):
+            return max(0, int(marker.get("worker_pid") or 0))
+    except (OSError, AttributeError, ValueError, TypeError):
+        pass
+    return 0
+
 
 def _write_runtime_marker(
     path: Path,

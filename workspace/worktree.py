@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .model import WorkspaceError, WorkspaceProjectGitSetupError
+from .model import WorkspaceBlockedError, WorkspaceError, WorkspaceProjectGitSetupError
 
 LOCK_TIMEOUT_SECONDS = 8.0
 LOCK_POLL_SECONDS = 0.05
@@ -150,7 +150,7 @@ def _git_file_lock(repo: Path, filename: str, *, heartbeat: bool = False):
             except OSError:
                 pass
             if time.monotonic() >= deadline:
-                raise WorkspaceError(f"Timed out waiting for Git lock: {lock}")
+                raise WorkspaceBlockedError(f"Timed out waiting for Git lock: {lock}")
             time.sleep(LOCK_POLL_SECONDS)
     stop = threading.Event()
     pulse: threading.Thread | None = None

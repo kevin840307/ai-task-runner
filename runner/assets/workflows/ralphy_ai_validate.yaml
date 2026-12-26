@@ -4,7 +4,7 @@ stages:
     profile: execute
     status: Ralphy 正在執行任務
     prompt: ralphy/ralphy.md
-    session_policy: fresh
+    session_policy: role
 
   validate_ai:
     type: ai_validator

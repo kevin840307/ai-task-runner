@@ -805,8 +805,9 @@ html[data-appearance] .task-workspace-list-row.selected{
   transition:transform .18s ease,width .16s ease
 }
 .task-workspace-overlay.open .task-workspace-shell{transform:translateX(0)}
+html[data-motion="reduced"] .task-workspace-shell{transition:none}
 @media(prefers-reduced-motion:reduce){
-  .task-workspace-shell{transition:none}
+  html[data-motion="system"] .task-workspace-shell{transition:none}
 }
 
 /* Final feature Task List row actions: durable Tasks use one shared ⋯ / right-click menu. */

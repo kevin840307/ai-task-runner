@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from .agent.client import create_ai_client
 from .bootstrap import execute, runtime_scope
 from .config.defaults import (
     DEFAULT_AGENT_IDLE_AFTER_CHANGE_TIMEOUT,
@@ -39,7 +40,8 @@ from .utils import append_bounded_log
 from .version import __version__
 from .workflow.loader import load_default_workflow, load_workflow
 from .workflow.execution import StageExecutor
-from .workflow.registry import create_stage
+from .workflow.registry import create_stage, stage_result_kind
+from .workflow.results import result_detail
 from .workflow.stages import StageContext
 from .resources import load_run_resource, load_snapshot
 
@@ -143,6 +145,8 @@ class RunRequest:
     def normalized_config(
         self,
         on_event: EventHandler | None = None,
+        *,
+        resource_project_root: Path | None = None,
     ) -> RuntimeConfig:
         self._validate_source()
         if self.ai_validator_prompt and self.ai_validator_prompt_file:
@@ -151,14 +155,15 @@ class RunRequest:
             )
 
         discover_plugins()
-        frozen_run = self.resume and not self.script and not self.force_new
+        frozen_run = (self.resume or resource_project_root is not None) and not self.script and not self.force_new
+        resource_root = resource_project_root or self.project_root
         frozen_goal = (
-            load_run_resource(self.project_root, self.work_dir, "goal")
+            load_run_resource(resource_root, self.work_dir, "goal")
             if frozen_run
             else None
         )
         frozen_ai = (
-            load_run_resource(self.project_root, self.work_dir, "ai_validator_prompt")
+            load_run_resource(resource_root, self.work_dir, "ai_validator_prompt")
             if frozen_run
             else None
         )
@@ -168,7 +173,7 @@ class RunRequest:
         ai_prompt = frozen_ai[1] if frozen_ai else self._effective_ai_validator_prompt()
         ai_prompt_file = frozen_ai[0] if frozen_ai else self.ai_validator_prompt_file
         frozen_workflow = (
-            load_snapshot(self.project_root, self.work_dir)
+            load_snapshot(resource_root, self.work_dir)
             if frozen_run
             else None
         )
@@ -285,21 +290,19 @@ class RunResult:
 
 def validate_only(
     request: RunRequest | Mapping[str, Any],
+    *,
+    resource_project_root: Path | None = None,
 ) -> ValidationResult:
-    """Run configured deterministic validation Stages without allowing source edits."""
+    """Run configured validation Stages against the candidate without editing source."""
     if not isinstance(request, RunRequest):
         request = RunRequest.from_mapping(request)
 
-    config = request.normalized_config()
-    validation_stages = [
-        dict(definition)
-        for definition in config.workflow
-        if definition.get("type") == "command"
-        and definition.get("result_kind") == "validation"
-    ]
+    config = request.normalized_config(resource_project_root=resource_project_root)
+    validation_stages = [definition for definition in config.workflow if stage_result_kind(definition) == "validation"]
     if not validation_stages:
-        return ValidationResult("PASS", "No deterministic validation Stage configured")
+        return ValidationResult("PASS", "No validation Stage configured")
 
+    has_ai_validation = any(definition.get("type") == "ai_validator" for definition in validation_stages)
     config = replace(
         config,
         work_dir=str(Path(config.work_dir) / "validation-only"),
@@ -311,6 +314,11 @@ def validate_only(
         json_events=False,
         auto_register_ui_project=False,
         readonly_safety="restore",
+        ai_validator_prompt=(
+            config.ai_validator_prompt + "\n"
+            "Validate the current integrated project files. Do not modify source, the Git index, refs, or history."
+            if has_ai_validation else config.ai_validator_prompt
+        ),
     )
     config.validate()
 
@@ -338,12 +346,15 @@ def validate_only(
         set_stage(state, stage, detail)
         save_state()
 
+    ai_client = SimpleNamespace(session_id="")
+    if any(definition.get("type") not in {"command", "ai_validator"} for definition in validation_stages):
+        ai_client = create_ai_client(config, root, work / "debug")
     context = StageContext(
         config=config,
         root=root,
         work=work,
         state=state,
-        ai_client=SimpleNamespace(session_id=""),
+        ai_client=ai_client,
         state_file=state_file,
         validator_path=validator_path,
         validator_is_ai=validator_is_ai,
@@ -355,22 +366,20 @@ def validate_only(
     with runtime_scope(config):
         executor = StageExecutor()
         for definition in validation_stages:
-            # Merge validation is verdict-only. Reuse the normal Stage and
-            # StageExecutor safety boundary, but force source restoration if a
-            # validator attempts to mutate maintained project files.
-            definition["mode"] = "readonly"
-            definition["tolerate_restored_changes"] = False
-            stage = create_stage(definition)
+            candidate = {**definition, "mode": "readonly", "tolerate_restored_changes": False}
+            if "readonly_safety" in candidate:
+                candidate["readonly_safety"] = "restore"
+            if candidate.get("type") == "ai_validator":
+                candidate["session_policy"] = "fresh"
+            stage = create_stage(candidate)
             result = executor.run(stage, context, retry_limit=0)
-            if result.output:
-                outputs.append(result.output)
+            detail = result_detail(result)
+            if detail:
+                outputs.append(detail)
             if result.status == "error":
-                return ValidationResult(
-                    "TECHNICAL_ERROR",
-                    result.output or str(result.error or "Validation Stage failed"),
-                )
+                return ValidationResult("TECHNICAL_ERROR", f"{result.stage} · {detail or 'Validation Stage failed'}")
             if result.status == "fail":
-                return ValidationResult("SOURCE_FAIL", result.output)
+                return ValidationResult("SOURCE_FAIL", f"{result.stage} · {detail or 'Validation failed without output'}")
 
     return ValidationResult("PASS", "\n".join(outputs))
 

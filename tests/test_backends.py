@@ -1470,6 +1470,31 @@ def test_agent_native_ask_capability_is_backend_owned(monkeypatch, tmp_path):
 
 
 
+def test_qwen_chat_bridge_retries_windows_replace_contention(tmp_path, monkeypatch):
+    from runner.agent import qwen
+
+    target = tmp_path / "bridge.json"
+    target.write_text('{"old":true}', encoding="utf-8")
+    monkeypatch.setattr(qwen, "_qwen_chat_bridge_path", lambda *_: target)
+    replace = qwen.os.replace
+    attempts = []
+
+    def conflicting_replace(source, destination):
+        attempts.append(source)
+        if len(attempts) < 3:
+            assert target.read_text(encoding="utf-8") == '{"old":true}'
+            error = PermissionError("simulated Windows file sharing")
+            error.winerror = 5
+            raise error
+        return replace(source, destination)
+
+    monkeypatch.setattr(qwen.os, "replace", conflicting_replace)
+    qwen._qwen_chat_bridge_write(tmp_path, "session", {"pending": None})
+    assert len(attempts) == 3
+    assert target.read_text(encoding="utf-8") == '{"pending":null}'
+    assert list(tmp_path.iterdir()) == [target]
+
+
 def test_qwen_native_ask_bridge_reads_and_resolves_same_live_session(
     tmp_path: Path,
     monkeypatch,

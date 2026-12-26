@@ -107,6 +107,41 @@ def test_task_draft_tool_uses_shared_timeout_and_bounded_errors(
     assert detail.endswith("TAIL")
 
 
+def test_task_draft_agent_repairs_invalid_output_in_same_session(tmp_path: Path, monkeypatch, capsys):
+    import io
+
+    from runner.agent.backend import BackendResult
+    from tool import task_draft_agent
+
+    calls = []
+    responses = iter([
+        "Ordinary prose, with no JSON",
+        '{"title":"Wrong shape","items":[]}',
+        'Draft follows: {"title":"Ready","items":[{"title":"One","prompt":"Do one"}]}',
+    ])
+
+    class FakeBackend:
+        def configure_interaction(self, _mode):
+            pass
+
+        def configure_reasoning(self, _reasoning):
+            pass
+
+        def ask(self, prompt, session):
+            calls.append((prompt, session))
+            return BackendResult(next(responses), "draft-session")
+
+    monkeypatch.setattr(task_draft_agent, "create_backend", lambda *args, **kwargs: FakeBackend())
+    monkeypatch.setattr(task_draft_agent.sys, "stdin", io.StringIO("Author a distinctive draft."))
+    assert task_draft_agent.main([
+        "--project-root", str(tmp_path), "--backend", "qwen", "--draft-mode", "single",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["draft"]["title"] == "Ready"
+    assert [session for _, session in calls] == ["", "draft-session", "draft-session"]
+    assert "Author a distinctive draft." in calls[0][0]
+    assert all("Author a distinctive draft." not in prompt for prompt, _ in calls[1:])
+
+
 def test_task_draft_tool_timeout_is_fail_closed(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
@@ -1201,7 +1236,7 @@ def test_task_service_update_rejects_stale_or_non_new_task(tmp_path: Path) -> No
         )
 
 
-def test_task_service_delete_is_idempotent_and_blocks_non_new(tmp_path: Path) -> None:
+def test_task_service_delete_is_idempotent_and_blocks_active(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
     service = TaskService()
@@ -1223,7 +1258,7 @@ def test_task_service_delete_is_idempotent_and_blocks_non_new(tmp_path: Path) ->
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw["tasks"][0]["status"] = "ongoing"
     path.write_text(json.dumps(raw), encoding="utf-8")
-    with pytest.raises(ValueError, match="explicitly cleaned up before deletion"):
+    with pytest.raises(ValueError, match="Stop the Task before deleting it"):
         service.delete(project, blocked["task_id"], request_id="delete-blocked")
     assert service.get(project, blocked["task_id"])["status"] == "ongoing"
 

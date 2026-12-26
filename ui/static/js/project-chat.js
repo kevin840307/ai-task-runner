@@ -1,5 +1,5 @@
 import { renderChatAnswer } from "./chat-message-format.js";
-import { renderRuntimeStatus, taskRuntimeStatus } from "./runtime-status.js";
+import { mergeRuntimeStatus, renderRuntimeStatus, taskRuntimeStatus } from "./runtime-status.js";
 
 const CHAT_DRAFT_PREFIX = "ai-task-runner.chat-draft.v1:";
 
@@ -13,6 +13,8 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   let sessions = [];
   let activeSessionId = "";
   let composerRevision = 0;
+  let historyOffset = null;
+  const drawerActions = new Set();
   let eventCursor = 0;
   let lastChatSync = 0;
   let preferences = {};
@@ -116,6 +118,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     queueExpanded = false;
     messageRows = [];
     setComposerValue(readComposerDraft(composerDraftKey()));
+    renderTurnState();
   }
 
   async function refreshAgentCapabilities({ refresh = false } = {}) {
@@ -656,9 +659,10 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const ask = byId("projectChatStartAsk");
     const skills = byId("projectChatStartSkills");
     const startTask = byId("projectChatStartTask");
-    if (ask) ask.disabled = !project;
-    if (skills) skills.disabled = !project || (!!input?.value.trim() && !suggestionQuery());
-    if (startTask) startTask.disabled = !project;
+    const disabled = !project || input?.disabled;
+    if (ask) ask.disabled = disabled;
+    if (skills) skills.disabled = disabled || (!!input?.value.trim() && !suggestionQuery());
+    if (startTask) startTask.disabled = disabled;
   }
 
   function renderQueueControls() {
@@ -683,17 +687,17 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const cancelPending = stoppingDraft
       ? !!activeTaskDraftRequests.get(owner)?.cancelPending
       : turnCancelPending;
-    const label = waiting ? tr("chat.answer", "Answer") : stopping
-      ? tr("actions.stop", "Stop")
+    const label = stopping ? tr("actions.stop", "Stop")
+      : waiting ? tr("chat.answer", "Answer")
       : queueBusy ? tr("chat.queue", "Queue") : tr("chat.send", "Send");
     for (const button of [byId("projectChatSendButton"), byId("projectChatExpandedSend")]) {
       if (!button) continue;
-      button.disabled = !project || !activeSessionId || (!!taskOp && !stoppingDraft) || (waiting && (!hasText || answering)) || (stopping && cancelPending);
+      button.disabled = !project || !activeSessionId || (!!taskOp && !stoppingDraft) || (!stopping && waiting && (!hasText || answering)) || (stopping && cancelPending);
       button.setAttribute("aria-busy", String(answering || (stopping && cancelPending)));
       button.classList.toggle("danger", stopping);
       button.classList.toggle("primary", !stopping);
       button.textContent = label;
-      button.title = waiting || stopping ? label
+      button.title = stopping || waiting ? label
         : queueBusy ? tr("chat.queue_hint", "Queue for next turn (Ctrl+Q)") : tr("chat.send_hint", "Send message");
     }
   }
@@ -1194,35 +1198,183 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     root.insertBefore(card, before);
   }
 
+  function setTaskDrawerOpen(open) {
+    const drawer = byId("projectChatTaskDrawer");
+    const badge = byId("projectChatRunningTasksBadge");
+    const restoreFocus = !open && !drawer.hidden && drawer.contains(document.activeElement);
+    drawer.hidden = !open;
+    badge.setAttribute("aria-expanded", String(open));
+    if (open) {
+      renderTaskDrawer();
+      byId("projectChatTaskDrawerClose").focus();
+      void refreshTaskReceipts({ force: true }).catch(() => {});
+    } else if (restoreFocus) badge.focus();
+  }
+
+  function drawerStatus(task) {
+    const primary = taskRuntimeStatus(task);
+    return task.status === "closed" && task.run?.workspace_result?.merge ? mergeRuntimeStatus(task) : primary;
+  }
+
+  function missingMergeHead(task) {
+    const merge = task.run?.workspace_result?.merge;
+    return task.run?.phase === "pending_merge" && merge?.blocking_task_id
+      && !lastTasksSummary.some((row) => row.task_id === merge.blocking_task_id) ? merge : null;
+  }
+
+  function drawerShortcut(task, status) {
+    const phase = task.run?.phase || "";
+    if (task.status === "ongoing" && phase !== "stopping" && ["running", "recovering", "retrying"].includes(status.key)) {
+      return ["stop", tr("actions.stop", "Stop")];
+    }
+    if (missingMergeHead(task)) return ["merge/release-missing-head", tr("chat.release_missing_merge", "Release missing queue entry")];
+    if (task.status === "ongoing" && phase === "worktree_ready") {
+      return ["merge", tr("task.merge", "Merge")];
+    }
+    if (phase.startsWith("waiting_target_") || phase === "pending_merge") {
+      return ["merge", tr("chat.retry_merge", "Retry merge")];
+    }
+    if (task.status === "new" && task.queue_error) return ["run", tr("chat.retry", "Retry")];
+    if (task.status === "paused") {
+      const resumable = task.runner_runtime?.resumable || ["launch_failed", "recovery_launch_failed"].includes(phase);
+      return [resumable ? "resume" : "rerun", tr("chat.retry", "Retry")];
+    }
+    return null;
+  }
+
+  async function runDrawerShortcut(task, action) {
+    if (drawerActions.has(task.task_id)) return;
+    if (action === "rerun" && !await confirmDialog?.({
+      title: tr("chat.retry_task_title", "Rerun from the beginning?"),
+      message: task.title,
+      confirmLabel: tr("chat.retry", "Retry"),
+      danger: true,
+    })) return;
+    const path = projectPath();
+    const blocker = action === "merge/release-missing-head" ? missingMergeHead(task) : null;
+    if (action === "merge/release-missing-head" && (!blocker || !await confirmDialog?.({
+      title: tr("chat.release_missing_merge_title", "Release an entry for a missing Task?"),
+      message: trf("chat.release_missing_merge_detail", { task: blocker.blocking_task_id },
+        "Runner will check whether {task} still exists in a registered project. The worktree and branch are retained."),
+      confirmLabel: tr("chat.release_missing_merge", "Release missing queue entry"),
+    }))) return;
+    if (projectPath() !== path || drawerActions.has(task.task_id)) return;
+    drawerActions.add(task.task_id);
+    renderTaskDrawer();
+    try {
+      const updated = await api("/api/tasks/" + action, {
+        method: "POST",
+        body: JSON.stringify({
+          project: task.project || path, task_id: task.task_id, request_id: requestId(),
+          ...(blocker ? { blocking_task_id: blocker.blocking_task_id, blocking_run_number: blocker.blocking_run_number } : {}),
+        }),
+      });
+      if (projectPath() === path && updated.task_id === task.task_id) {
+        renderRunningTasksBadge(lastTasksSummary.map((row) => row.task_id === updated.task_id ? updated : row));
+      }
+    } catch (error) {
+      showError?.(error.message, tr("chat.task_action_failed", "Task action failed"));
+    } finally {
+      drawerActions.delete(task.task_id);
+      if (projectPath() === path) {
+        renderTaskDrawer();
+        void refreshTaskReceipts({ force: true }).catch(() => {});
+      }
+    }
+  }
+
+  function renderTaskDrawer() {
+    if (byId("projectChatTaskDrawer").hidden) return;
+    const list = byId("projectChatTaskDrawerList");
+    const rows = [...lastTasksSummary].sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    const active = rows.filter((task) => task.queued || task.queue_error || ["ongoing", "paused"].includes(task.status));
+    const completed = rows.filter((task) => task.status === "closed").slice(0, 6);
+    const groups = [
+      [tr("chat.drawer_active", "Active tasks"), active],
+      [tr("chat.drawer_completed", "Recently completed"), completed],
+    ];
+    const snapshot = JSON.stringify(groups.map(([title, tasks]) => [title, tasks.map((task) => [
+      task.task_id, task.title, drawerStatus(task).key, task.run?.phase, task.run?.error, task.queue_error,
+      drawerShortcut(task, drawerStatus(task))?.[0], drawerActions.has(task.task_id),
+    ])]));
+    if (list.dataset.snapshot === snapshot) return;
+    list.dataset.snapshot = snapshot;
+    const focusedTask = document.activeElement?.closest("[data-task-id]");
+    const focusedAction = document.activeElement?.dataset.action;
+    list.replaceChildren();
+    for (const [label, tasks] of groups) {
+      const heading = document.createElement("h3");
+      heading.textContent = label;
+      list.append(heading);
+      if (!tasks.length) {
+        const empty = document.createElement("p");
+        empty.textContent = tr("chat.drawer_empty", "No tasks");
+        list.append(empty);
+      }
+      for (const task of tasks) {
+        const card = document.createElement("article");
+        card.dataset.taskId = task.task_id;
+        const title = document.createElement("strong");
+        title.textContent = task.title || task.task_id;
+        const status = drawerStatus(task);
+        const badge = document.createElement("span");
+        renderRuntimeStatus(badge, status, tr);
+        card.append(title, badge);
+        const detail = task.run?.error || task.queue_error;
+        if (detail) {
+          const note = document.createElement("small");
+          note.textContent = detail;
+          card.append(note);
+        }
+        const actions = document.createElement("div");
+        const view = document.createElement("button");
+        view.type = "button";
+        view.dataset.action = "view";
+        view.textContent = tr("chat.view_task", "View task");
+        view.onclick = () => {
+          const latest = lastTasksSummary.find((row) => row.task_id === task.task_id) || task;
+          openTask?.(latest, { returnFocus: view, workflows: settingsCatalog.workflows, focus: drawerStatus(latest).action });
+        };
+        actions.append(view);
+        const shortcut = drawerShortcut(task, status);
+        if (shortcut) {
+          const [action, text] = shortcut;
+          const button = document.createElement("button");
+          button.type = "button";
+          button.dataset.action = action;
+          button.textContent = text;
+          button.disabled = drawerActions.has(task.task_id);
+          button.onclick = () => void runDrawerShortcut(task, action);
+          actions.append(button);
+        }
+        card.append(actions);
+        list.append(card);
+      }
+    }
+    if (focusedTask && focusedAction) {
+      const row = list.querySelector('[data-task-id="' + CSS.escape(focusedTask.dataset.taskId) + '"]');
+      (row?.querySelector('[data-action="' + CSS.escape(focusedAction) + '"]') || row?.querySelector("button"))?.focus({ preventScroll: true });
+    }
+  }
+
   function renderRunningTasksBadge(tasks = lastTasksSummary) {
     lastTasksSummary = Array.isArray(tasks) ? tasks : [];
     const badge = byId("projectChatRunningTasksBadge");
-    if (!badge) return;
-    if (!project) {
-      badge.hidden = true;
-      badge.textContent = "";
-      delete badge.dataset.state;
-      return;
-    }
-    const runningCount = lastTasksSummary.filter((task) =>
-      ["running", "merging", "recovering", "retrying"].includes(taskRuntimeStatus(task).key)).length;
-    const queuedCount = lastTasksSummary.filter((task) =>
-      taskRuntimeStatus(task).key === "queued").length;
-    if (runningCount > 0) {
-      badge.hidden = false;
-      badge.dataset.state = "running";
-      badge.textContent = trf("chat.tasks_running", { count: runningCount }, "{count} running");
-      badge.title = tr("nav.tasks", "Tasks");
-    } else if (queuedCount > 0) {
-      badge.hidden = false;
-      badge.dataset.state = "queued";
-      badge.textContent = trf("chat.tasks_queued", { count: queuedCount }, "{count} queued");
-      badge.title = tr("nav.tasks", "Tasks");
-    } else {
-      badge.hidden = true;
-      badge.textContent = "";
-      delete badge.dataset.state;
-    }
+    badge.hidden = !project;
+    const states = lastTasksSummary.map((task) => taskRuntimeStatus(task));
+    const warning = states.filter((status, index) => status.tone === "error"
+      || status.key === "waiting_validation" || missingMergeHead(lastTasksSummary[index])
+      || String(lastTasksSummary[index].run?.phase || "").startsWith("waiting_target_")).length;
+    const running = states.filter((status) => ["running", "merging", "recovering", "retrying"].includes(status.key)).length;
+    const queued = states.filter((status) => ["queued", "waiting_merge"].includes(status.key)).length;
+    badge.dataset.state = warning ? "warning" : running ? "running" : queued ? "queued" : "idle";
+    const label = warning ? trf("chat.tasks_attention", { count: warning }, "{count} need attention")
+      : running ? trf("chat.tasks_running", { count: running }, "{count} running")
+      : queued ? trf("chat.tasks_queued", { count: queued }, "{count} queued")
+      : tr("nav.tasks", "Tasks");
+    if (badge.textContent !== label) badge.textContent = label;
+    badge.title = label;
+    renderTaskDrawer();
   }
 
   function renderTaskActivity() {
@@ -1242,6 +1394,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   async function refreshTaskReceipts({ force = false } = {}) {
     const path = projectPath();
     if (!path) {
+      setTaskDrawerOpen(false);
       renderRunningTasksBadge([]);
       return;
     }
@@ -2145,6 +2298,8 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     queueBusy = false;
     activeActivity = null;
     activityExpansion.clear();
+    setTaskDrawerOpen(false);
+    renderRunningTasksBadge([]);
     renderedMessageScope = "";
     messageRows = [];
     activeAsk = null;
@@ -2305,10 +2460,18 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     input.focus();
   });
   byId("projectChatRunningTasksBadge")?.addEventListener("click", () => {
-    byId("chatNav")?.click();
+    setTaskDrawerOpen(byId("projectChatTaskDrawer").hidden);
+  });
+  byId("projectChatTaskDrawerClose")?.addEventListener("click", () => setTaskDrawerOpen(false));
+  byId("projectChatTaskDrawer")?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setTaskDrawerOpen(false);
+    }
   });
   byId("projectChatInput")?.addEventListener("input", (event) => {
     composerRevision += 1;
+    historyOffset = null;
     saveComposerDraft(composerDraftKey(), event.currentTarget.value);
     if (!byId("projectChatExpandedEditor")?.open) {
       autosizeTextarea?.(event.currentTarget, { minHeight: 44, maxHeight: 180 });
@@ -2324,6 +2487,20 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         event.preventDefault();
         void sendMessage();
       }
+      return;
+    }
+    const input = event.currentTarget;
+    const historyKey = event.key === "ArrowUp" || event.key === "ArrowDown";
+    if (!activeAsk && historyKey && !event.isComposing && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+      && (historyOffset !== null || (event.key === "ArrowUp" && !input.value.trim()))) {
+      const history = messageRows.filter((message) => message.role === "user" && message.content?.trim());
+      if (!history.length) return;
+      const offset = Math.min(history.length - 1, (historyOffset ?? -1) + (event.key === "ArrowUp" ? 1 : -1));
+      event.preventDefault();
+      setComposerValue(offset < 0 ? "" : history.at(-offset - 1).content);
+      historyOffset = offset < 0 ? null : offset;
+      input.setSelectionRange(input.value.length, input.value.length);
+      panelHideSuggestions();
       return;
     }
     const panel = byId("projectChatSuggest");
@@ -2349,17 +2526,6 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         panelHideSuggestions();
         return;
       }
-    }
-    if (event.key === "ArrowUp" && !event.isComposing && !event.shiftKey && !event.ctrlKey
-      && !event.metaKey && !event.altKey && !event.currentTarget.value.trim()) {
-      const previous = messageRows.findLast((message) => message.role === "user" && message.content?.trim());
-      if (previous) {
-        event.preventDefault();
-        setComposerValue(previous.content);
-        const end = event.currentTarget.value.length;
-        event.currentTarget.setSelectionRange(end, end);
-      }
-      return;
     }
     if (
       queueBusy &&

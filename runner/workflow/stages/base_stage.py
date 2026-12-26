@@ -433,8 +433,8 @@ class BaseStage:
             )
         else:
             lines.append(
-                "Recover this same Stage in the fresh/current session. Inspect current "
-                "durable project state first and preserve valid existing work."
+                "Recover this same Stage in the fresh/current session. Preserve valid existing "
+                "work. Inspect current project state if the Stage needs evidence that is missing."
             )
 
         error = str(ctx.execution.previous_error or "").strip()

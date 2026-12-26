@@ -147,6 +147,7 @@ class UIState(ProjectRuntimeMixin, WorkflowStudioMixin, WorkflowBuilderMixin):
             stop_runtime=self.stop,
             resume_runtime=self.resume,
             validate_merge=task_backend.validate_merge,
+            registered_projects=self.registered_project_paths,
         )
         self.task_runs.recover([
             Path(row["path"]).resolve()
@@ -539,7 +540,7 @@ class Handler(SimpleHTTPRequestHandler):
                 ))
             if parsed.path == "/api/tasks/delete":
                 project = self._project(body)
-                return self._json(self.state.tasks.delete(
+                return self._json(self.state.task_runs.delete(
                     project,
                     str(body.get("task_id", "")),
                     request_id=str(body.get("request_id", "")),
@@ -585,6 +586,15 @@ class Handler(SimpleHTTPRequestHandler):
                     project,
                     str(body.get("task_id", "")),
                     request_id=str(body.get("request_id", "")),
+                ))
+            if parsed.path == "/api/tasks/merge/release-missing-head":
+                project = self._project(body)
+                return self._json(self.state.task_runs.release_missing_merge_head(
+                    project,
+                    str(body.get("task_id", "")),
+                    blocking_task_id=str(body.get("blocking_task_id", "")),
+                    blocking_run_number=int(body.get("blocking_run_number") or 0),
+                    projects=self.state.registered_project_paths(),
                 ))
             if parsed.path == "/api/tasks/merge":
                 project = self._project(body)

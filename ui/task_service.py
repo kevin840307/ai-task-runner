@@ -27,7 +27,7 @@ DELETE_REQUEST_LIMIT = 512
 RUN_REQUEST_LIMIT = 512
 LIFECYCLE_REQUEST_LIMIT = 512
 TASK_YAML_LIMIT = 256 * 1024
-COMPLETED_ITEM_PHASES = frozenset({"merged", "no_changes", "worktree_ready", "local_completed"})
+COMPLETED_ITEM_PHASES = frozenset({"merged", "no_changes", "local_completed"})
 _EDITABLE_ITEM_FIELDS = (
     "title",
     "prompt",
@@ -67,6 +67,17 @@ class TaskService:
         self._lock = threading.RLock()
         self._workflow_requirements = workflow_requirements
         self._uploads = uploads
+
+    @staticmethod
+    def ready_for_next_item(task: dict[str, Any]) -> bool:
+        run = task.get("run") or {}
+        completed = int(task.get("completed_item_count", 0))
+        return (
+            task.get("status") == "ongoing"
+            and 0 < completed < len(task["items"])
+            and run.get("phase") in COMPLETED_ITEM_PHASES
+            and completed == int(run.get("item_index") or 0) + 1
+        )
 
     @staticmethod
     def edit_policy(task: dict[str, Any]) -> dict[str, Any]:
@@ -137,10 +148,7 @@ class TaskService:
             isinstance(cleanup, dict)
             and str(cleanup.get("status") or "") == "cleaned"
         )
-        can_delete = (
-            status in {"new", "closed"}
-            and (not retained_runtime or cleanup_complete)
-        )
+        can_delete = status in {"new", "paused", "closed"} and not task.get("queued")
         return {
             "editable": editable,
             "reason": reason,
@@ -151,7 +159,7 @@ class TaskService:
             "can_edit_yaml": status == "new" or (status == "paused" and completed == 0),
             "can_delete": can_delete,
             "can_cleanup": (
-                status in {"new", "closed"}
+                can_delete
                 and retained_runtime
                 and not cleanup_complete
             ),
@@ -471,7 +479,8 @@ class TaskService:
                 raise ValueError("Only standalone New Tasks can be moved")
             if int(source.get("completed_item_count", 0)) != 0:
                 raise ValueError("Source Task has completed work and cannot be moved")
-            if not self.edit_policy(source)["can_delete"]:
+            policy = self.edit_policy(source)
+            if not policy["can_delete"] or policy["can_cleanup"]:
                 raise ValueError("Source Task has retained runtime/workspace state and cannot be moved")
 
             target_items = target.get("items") if isinstance(target.get("items"), list) else []
@@ -515,6 +524,10 @@ class TaskService:
                 "duplicate": False,
             }
 
+    def deleted_task_for_request(self, project: Path, request_id: str) -> str:
+        with self._lock:
+            return str(self._load(project)["delete_requests"].get(request_id) or "")
+
     def delete(
         self,
         project: Path,
@@ -540,10 +553,11 @@ class TaskService:
             if index < 0:
                 raise ValueError("Task does not exist")
             task = state["tasks"][index]
-            if not self.edit_policy(task)["can_delete"]:
-                raise ValueError(
-                    "Task runtime/workspaces must be explicitly cleaned up before deletion"
-                )
+            policy = self.edit_policy(task)
+            if not policy["can_delete"]:
+                raise ValueError("Stop the Task before deleting it")
+            if policy["can_cleanup"]:
+                raise ValueError("Task runtime/workspaces must be explicitly cleaned up before deletion")
             state["tasks"].pop(index)
             state["delete_requests"][request] = task_key
             while len(state["delete_requests"]) > DELETE_REQUEST_LIMIT:
@@ -649,8 +663,8 @@ class TaskService:
                 ):
                     raise ValueError("request_id belongs to another Task lifecycle action")
                 return {**self._project_task(current), "duplicate": True}
-            if str(current.get("status") or "") not in {"new", "closed"}:
-                raise ValueError("Task must be New or Closed before workspace cleanup")
+            if not self.edit_policy(current)["can_delete"]:
+                raise ValueError("Stop the Task before workspace cleanup")
             current["workspace_cleanup"] = {
                 "status": "cleaned",
                 "cleaned_at": time.time(),
@@ -757,12 +771,7 @@ class TaskService:
             items = task.get("items") if isinstance(task.get("items"), list) else []
             completed = int(task.get("completed_item_count", 0))
             previous = task.get("run")
-            sequence_ready = (
-                status == "ongoing"
-                and isinstance(previous, dict)
-                and str(previous.get("phase") or "") in COMPLETED_ITEM_PHASES
-                and completed == int(previous.get("item_index") or 0) + 1
-            )
+            sequence_ready = self.ready_for_next_item(task)
             if status not in {"new", "paused"} and not sequence_ready:
                 raise ValueError("Task must be New, Paused, or between completed Task List items before starting")
             if completed >= len(items):
@@ -775,7 +784,11 @@ class TaskService:
                 history = task.get("history")
                 if not isinstance(history, list):
                     history = []
-                history.append(deepcopy(previous))
+                archived = deepcopy(previous)
+                if sequence_ready:
+                    archived["merge_failure_count"] = int(task.get("merge_failure_count", 0))
+                    task["merge_failure_count"] = 0
+                history.append(archived)
                 task["history"] = history[-100:]
 
             now = time.time()
@@ -815,6 +828,7 @@ class TaskService:
         status: str | None = None,
         error: str | None = None,
         workspace_result: dict[str, Any] | None = None,
+        runtime_options: dict[str, str] | None = None,
         completed_item_count: int | None = None,
         increment_merge_failure: bool = False,
     ) -> dict[str, Any]:
@@ -846,6 +860,8 @@ class TaskService:
                 if not isinstance(workspace_result, dict):
                     raise ValueError("workspace_result must be an object")
                 run["workspace_result"] = deepcopy(workspace_result)
+            if runtime_options is not None:
+                run["runtime_options"] = dict(runtime_options)
             if completed_item_count is not None:
                 try:
                     completed = int(completed_item_count)
@@ -927,6 +943,18 @@ class TaskService:
                 "completed_item_count": completed,
                 "restart_required": restart_required,
             }
+            run = row.get("run")
+            if (
+                len(items) > 1
+                and row["status"] in {"ongoing", "closed"}
+                and (row.get("workspace_cleanup") or {}).get("status") != "cleaned"
+                and isinstance(run, dict)
+                and run.get("phase") == "worktree_ready"
+                and completed == int(run.get("item_index") or 0) + 1
+            ):
+                # Older builds counted a retained result from the current item as delivered.
+                row["status"] = "ongoing"
+                row["completed_item_count"] = completed - 1
             normalized.append(row)
         return {
             "version": STATE_VERSION,

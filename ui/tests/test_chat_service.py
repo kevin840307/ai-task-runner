@@ -1553,7 +1553,7 @@ def test_next_native_ask_waits_for_previous_resolution(tmp_path: Path) -> None:
     assert second["status"] == "waiting"
 
 
-def test_native_ask_cancel_rejects_and_unblocks_same_turn(tmp_path: Path, monkeypatch) -> None:
+def test_native_ask_cancel_ends_turn_without_using_backend_continuation(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
     project.mkdir(parents=True)
@@ -1621,6 +1621,11 @@ def test_native_ask_cancel_rejects_and_unblocks_same_turn(tmp_path: Path, monkey
             break
         __import__("time").sleep(0.05)
     assert ask is not None
+    follow_up = {**payload, "id": "native-question-again"}
+    monkeypatch.setattr(
+        "ui.chat_agent_service.pending_native_ask",
+        lambda *args, **kwargs: follow_up if rejected.is_set() else payload,
+    )
     completed = service.complete_ask(
         project,
         chat,
@@ -1633,6 +1638,19 @@ def test_native_ask_cancel_rejects_and_unblocks_same_turn(tmp_path: Path, monkey
     worker.join(timeout=5)
     assert not worker.is_alive()
     assert native_cancel == [True]
+    assert chat.ask(project, session_id)["ask"]["ask_id"] == ask["ask_id"]
+    assert chat.queue(project, session_id)["items"] == []
+    assert [row["content"] for row in chat.messages(project, session_id)["messages"]] == [
+        "Ask then cancel",
+        "Agent turn cancelled.",
+    ]
+    late = chat.create_ask(
+        project, session_id, request_id="late-ask", turn_id=ask["turn_id"],
+        questions=[{"id": "late", "header": "Again", "question": "Continue?", "kind": "text"}],
+        source="native",
+    )
+    assert late["deferred"] is True
+    assert late["ask"]["status"] == "cancelled"
 
 
 def test_failed_native_ask_turn_is_cancelled_immediately_and_queue_unblocks(

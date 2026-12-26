@@ -25,7 +25,6 @@ try:
         DRAFT_MODES,
         bounded_text,
         canonical_project_path,
-        canonical_project_path,
         validate_generated_draft,
         validate_task_draft_for_create,
     )
@@ -287,6 +286,8 @@ class TaskDraftService:
     ) -> dict[str, Any]:
         command = [
             sys.executable,
+            "-X",
+            "utf8",
             str(self.repo_root / "tool" / "task_draft_agent.py"),
             "--project-root",
             str(project),
@@ -360,6 +361,4 @@ class TaskDraftService:
             detail = str(payload.get("error") or stderr or f"exit {process.returncode}").strip()
             detail = detail[-TASK_DRAFT_ERROR_CHARS:] if detail else "TaskDraft generation failed"
             raise ValueError(detail)
-        if not isinstance(payload, dict):
-            raise ValueError("TaskDraft generator returned invalid payload")
         return payload

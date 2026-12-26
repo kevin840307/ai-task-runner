@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from runner.utils import io_path
+from ui import task_run_service
 from ui.task_run_service import TaskRunService
 from ui.task_service import TaskService
 from workspace import WorkspaceBlockedError, PublishResult, WorkspaceError, WorkspaceManager
@@ -187,6 +188,44 @@ def test_publish_is_explicit_closed_result_action_and_idempotent_by_request(tmp_
     assert len(publisher.calls) == 1
 
 
+@pytest.mark.parametrize("completed", [False, True])
+def test_delete_inactive_task_removes_its_worktree_in_one_action(tmp_path: Path, completed: bool, monkeypatch):
+    repo = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    task = _task(tasks, repo, workspace="worktree")
+    runtime = {"running": True}
+    service = _service(tasks, repo, runtime=runtime, launches=[], stops=[], resumes=[])
+    started = service.start(repo, task["task_id"], request_id="run-for-delete")
+    workspace = started["run"]["workspace"]
+    worktree = Path(workspace["worktree_path"])
+    with pytest.raises(ValueError, match="Stop the Task"):
+        service.delete(repo, task["task_id"], request_id="delete-active")
+    runtime.update(running=False, completed=completed, resumable=not completed)
+    inactive = service.reconcile(repo, task["task_id"])
+    assert inactive["status"] == ("closed" if completed else "paused")
+    target_head = _git(repo, "rev-parse", "HEAD").strip()
+    if not completed:
+        def cleanup_unavailable(_workspace):
+            raise WorkspaceError("Workspace is busy")
+
+        with monkeypatch.context() as patches:
+            patches.setattr(service._workspaces, "cleanup", cleanup_unavailable)
+            with pytest.raises(WorkspaceError, match="Workspace is busy"):
+                service.delete(repo, task["task_id"], request_id="delete-once")
+        assert tasks.get(repo, task["task_id"])["status"] == "paused"
+        assert worktree.is_dir()
+
+    assert service.delete(repo, task["task_id"], request_id="delete-once")["deleted"]
+    assert service.delete(repo, task["task_id"], request_id="delete-once")["duplicate"]
+    assert not worktree.exists()
+    assert subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", "refs/heads/" + workspace["task_branch"]],
+        cwd=repo, check=False,
+    ).returncode != 0
+    assert _git(repo, "rev-parse", "HEAD").strip() == target_head
+    assert tasks.list(repo)["tasks"] == []
+
+
 def test_explicit_workspace_cleanup_preserves_history_and_enables_delete(tmp_path: Path):
     repo = _repo(tmp_path)
     tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
@@ -203,7 +242,7 @@ def test_explicit_workspace_cleanup_preserves_history_and_enables_delete(tmp_pat
     closed = service.reconcile(repo, created["task_id"])
     assert closed["status"] == "closed"
     assert closed["edit_policy"]["can_cleanup"] is True
-    assert closed["edit_policy"]["can_delete"] is False
+    assert closed["edit_policy"]["can_delete"] is True
 
     cleaned = service.cleanup(repo, created["task_id"], request_id="cleanup-1")
     assert cleaned["status"] == "closed"
@@ -415,6 +454,96 @@ def test_watcher_merges_after_dirty_target_is_clean(tmp_path: Path):
     assert (project / "result.txt").read_text(encoding="utf-8") == "done\n"
 
 
+def test_missing_merge_head_can_be_released_without_removing_worktree(tmp_path: Path):
+    project = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    first = _task(tasks, project, workspace="worktree", request_id="orphan")
+    second = _task(tasks, project, workspace="worktree", request_id="successor")
+    runtime = {"running": True}
+    service = _service(tasks, project, runtime=runtime, launches=[], stops=[], resumes=[])
+    head = service.start(project, first["task_id"], request_id="orphan-run")
+    service.start(project, second["task_id"], request_id="successor-run")
+    blocked_file = project / "result.txt"
+    blocked_file.write_text("local version", encoding="utf-8")
+    runtime.update(running=False, completed=True)
+    assert service.reconcile(project, first["task_id"])["run"]["phase"] == "waiting_target_clean"
+    waiting = service.reconcile(project, second["task_id"])
+    merge = waiting["run"]["workspace_result"]["merge"]
+    assert merge["status"] == "pending_merge"
+    assert merge["blocking_task_id"] == first["task_id"]
+    release = {
+        "blocking_task_id": first["task_id"],
+        "blocking_run_number": 1,
+        "projects": [project],
+    }
+    with pytest.raises(ValueError, match="preceding Task still exists"):
+        service.release_missing_merge_head(project, second["task_id"], **release)
+
+    # Reproduce a restored/cleared Task store with the old Git queue still present.
+    store = tasks._load(project)
+    store["tasks"] = [row for row in store["tasks"] if row["task_id"] != first["task_id"]]
+    tasks._write(project, store)
+    updated = service.release_missing_merge_head(project, second["task_id"], **release)
+    assert updated["run"]["phase"] == "waiting_target_clean"
+    assert blocked_file.read_text(encoding="utf-8") == "local version"
+    assert Path(head["run"]["workspace"]["project_root"]).is_dir()
+    with pytest.raises(ValueError, match="entry changed"):
+        service.release_missing_merge_head(project, second["task_id"], **release)
+
+    blocked_file.unlink()
+    assert service.reconcile(project, second["task_id"])["run"]["phase"] == "merged"
+    assert blocked_file.read_text(encoding="utf-8") == "done\n"
+
+
+@pytest.mark.parametrize("legacy_head", [False, True])
+def test_restart_releases_only_a_verified_idle_missing_merge_head(tmp_path: Path, legacy_head: bool):
+    repo = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    first = _task(tasks, repo, workspace="worktree", request_id="queue-owner")
+    second = _task(tasks, repo, workspace="worktree", request_id="waiting-task")
+    runtime = {"running": True}
+    service = _service(tasks, repo, runtime=runtime, launches=[], stops=[], resumes=[])
+    first_run = service.start(repo, first["task_id"], request_id="owner-run")
+    service.start(repo, second["task_id"], request_id="waiting-run")
+    local_file = repo / "result.txt"
+    local_file.write_text("user edit", encoding="utf-8")
+    runtime.update(running=False, completed=True)
+    assert service.reconcile(repo, first["task_id"])["run"]["phase"] == "waiting_target_clean"
+    assert service.reconcile(repo, second["task_id"])["run"]["phase"] == "pending_merge"
+    pending = service.tasks.get(repo, second["task_id"])["run"]["workspace_result"]["merge"]
+    assert bool(pending["blocking_project_root"])
+
+    if legacy_head:
+        from workspace.merge_queue import MergeQueue
+        queue = MergeQueue(repo, "main")
+        state = json.loads(queue.path.read_text(encoding="utf-8"))
+        state["entries"][0].pop("source_project_root")
+        queue.path.write_text(json.dumps(state), encoding="utf-8")
+
+    restarted_tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    restarted = _service(restarted_tasks, repo, runtime=runtime, launches=[], stops=[], resumes=[])
+    restarted._registered_projects = lambda: [repo]
+    assert restarted.reconcile(repo, second["task_id"])["run"]["phase"] == "pending_merge"
+
+    # Losing the Task store entry leaves the original Git Worktree intact.
+    store = restarted_tasks._load(repo)
+    store["tasks"] = [row for row in store["tasks"] if row["task_id"] != first["task_id"]]
+    restarted_tasks._write(repo, store)
+    local_file.unlink()
+    merge_head = repo / ".git" / "MERGE_HEAD"
+    merge_head.write_text(_git(repo, "rev-parse", "HEAD") + "\n", encoding="utf-8")
+    assert restarted.reconcile(repo, second["task_id"])["run"]["phase"] == "pending_merge"
+    assert merge_head.is_file() and not local_file.exists()
+    merge_head.unlink()
+
+    restarted._auto_watch = True
+    restarted.recover([repo])
+    result = _wait_for_task(restarted, repo, second["task_id"], lambda row: row["status"] == "closed")
+    assert result["run"]["phase"] == "merged"
+    assert local_file.read_text(encoding="utf-8") == "done\n"
+    assert Path(first_run["run"]["workspace"]["project_root"]).is_dir()
+
+
 def test_http_runs_real_command_workflow_in_plain_project(tmp_path: Path):
     import threading
     import time
@@ -501,59 +630,141 @@ def test_http_runs_real_command_workflow_in_plain_project(tmp_path: Path):
         thread.join(timeout=5)
 
 
-def test_task_list_runs_children_in_order_with_distinct_run_workspaces(tmp_path: Path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_task_list_waits_for_each_worktree_merge(tmp_path: Path, legacy: bool):
     repo = _repo(tmp_path)
-    tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
+    requirements = lambda _p, _w: {"exists": True}
+    tasks = TaskService(workflow_requirements=requirements)
     created = _task_list(tasks, repo)
-    runtime = {"running": True, "launching": False, "completed": False, "resumable": False, "actions": {}}
+    task_id = created["task_id"]
+    runtime = {"running": True}
     launches = []
-    service = _service(
-        tasks,
-        repo,
-        runtime=runtime,
-        launches=launches,
-        stops=[],
-        resumes=[],
-        settings={
-            "auto_workspace_policy": "busy-worktree",
-            "merge_failure_limit": 3,
-            "allow_concurrent_main_tasks": False,
-            "auto_merge_worktree": False,
-        },
-    )
-    first_workspace = dict(first["run"]["workspace"])
-    assert first["run"]["run_number"] == 1
-    assert first["run"]["item_index"] == 0
-    assert first["completed_item_count"] == 0
-    assert launches[0][1] == "Implement item 1"
+    settings = {
+        "auto_workspace_policy": "busy-worktree",
+        "merge_failure_limit": 3,
+        "auto_merge_worktree": False,
+    }
+    service = _service(tasks, repo, runtime=runtime, launches=launches, stops=[], resumes=[], settings=settings)
+    first = service.start(repo, task_id, request_id="run-list")
+    first_root = Path(first["run"]["workspace"]["project_root"])
+    (first_root / "result.txt").rename(first_root / "first.txt")
 
-    runtime.update({"running": False, "completed": True})
-    second = service.reconcile(repo, created["task_id"])
-    second_workspace = dict(second["run"]["workspace"])
+    runtime.update(running=False, completed=True)
+    waiting = service.reconcile(repo, task_id)
+    assert waiting["status"] == "ongoing"
+    assert waiting["run"]["phase"] == "worktree_ready"
+    assert waiting["completed_item_count"] == 0
+    assert [entry[1] for entry in launches] == ["Implement item 1"]
+    assert not (repo / "first.txt").exists()
+
+    if legacy:
+        state = tasks._load(repo)
+        state["tasks"][0]["completed_item_count"] = 1
+        tasks._write(repo, state)
+
+    reopened = TaskService(workflow_requirements=requirements)
+    service = _service(reopened, repo, runtime=runtime, launches=launches, stops=[], resumes=[], settings=settings)
+    waiting = service.reconcile(repo, task_id)
+    assert waiting["run"]["run_number"] == 1
+    assert waiting["completed_item_count"] == 0
+    with pytest.raises(ValueError, match="between completed Task List items"):
+        service.start(repo, task_id, request_id="skip-merge")
+    assert len(launches) == 1
+
+    runtime.update(running=True, completed=False)
+    second = service.merge(repo, task_id)
+    second_root = Path(second["run"]["workspace"]["project_root"])
     assert second["status"] == "ongoing"
     assert second["run"]["run_number"] == 2
     assert second["run"]["item_index"] == 1
     assert second["completed_item_count"] == 1
-    assert first_workspace["project_root"] != second_workspace["project_root"]
-    assert first_workspace["task_branch"] != second_workspace["task_branch"]
-    assert launches[1][1] == "Implement item 2"
-    assert len(second["history"]) == 1
-    assert second["history"][0]["phase"] == "worktree_ready"
-
-    duplicate_first_request = service.start(
-        repo,
-        created["task_id"],
-        request_id="run-list",
-    )
-    assert duplicate_first_request["run"]["run_number"] == 2
+    assert second_root != first_root
+    assert (second_root / "first.txt").read_text(encoding="utf-8") == "done\n"
+    assert second["history"][0]["phase"] == "merged"
+    assert [entry[1] for entry in launches] == ["Implement item 1", "Implement item 2"]
+    assert service.start(repo, task_id, request_id="run-list")["run"]["run_number"] == 2
     assert len(launches) == 2
 
-    closed = service.reconcile(repo, created["task_id"])
+    runtime.update(running=False, completed=True)
+    waiting = service.reconcile(repo, task_id)
+    assert waiting["status"] == "ongoing"
+    assert waiting["run"]["phase"] == "worktree_ready"
+    assert waiting["completed_item_count"] == 1
+    if legacy:
+        state = reopened._load(repo)
+        state["tasks"][0].update(status="closed", completed_item_count=2)
+        reopened._write(repo, state)
+        waiting = service.get(repo, task_id)
+        assert waiting["completed_item_count"] == 1
+        assert waiting["status"] == "ongoing"
+
+    closed = service.merge(repo, task_id)
     assert closed["status"] == "closed"
     assert closed["completed_item_count"] == 2
     assert closed["run"]["run_number"] == 2
-    assert closed["run"]["item_index"] == 1
-    assert closed["run"]["phase"] == "worktree_ready"
+    assert closed["run"]["phase"] == "merged"
+    assert (repo / "result.txt").read_text(encoding="utf-8") == "done\n"
+
+
+def test_task_list_without_changes_advances_when_automatic_merge_is_off(tmp_path: Path):
+    repo = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    task_id = _task_list(tasks, repo)["task_id"]
+    launches = []
+    runtime = {"running": True}
+    service = _service(
+        tasks, repo, runtime=runtime, launches=launches, stops=[], resumes=[],
+        settings={"auto_workspace_policy": "busy-worktree", "auto_merge_worktree": False},
+    )
+    first = service.start(repo, task_id, request_id="no-change-run")
+    (Path(first["run"]["workspace"]["project_root"]) / "result.txt").unlink()
+    runtime.update(running=False, completed=True)
+    second = service.reconcile(repo, task_id)
+    assert second["run"]["item_index"] == 1
+    assert second["completed_item_count"] == 1
+    assert second["history"][0]["phase"] == "no_changes"
+    assert len(launches) == 2
+
+
+def test_task_list_conflict_fallback_waits_and_can_merge_after_target_changes(tmp_path: Path):
+    repo = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    task_id = _task_list(tasks, repo)["task_id"]
+    launches = []
+    runtime = {"running": True}
+    service = _service(
+        tasks, repo, runtime=runtime, launches=launches, stops=[], resumes=[],
+        settings={"auto_workspace_policy": "busy-worktree", "merge_failure_limit": 0},
+        merge_validator=lambda *_args, **_kwargs: "PASS",
+    )
+    first = service.start(repo, task_id, request_id="fallback-list")
+    first_root = Path(first["run"]["workspace"]["project_root"])
+    (first_root / "app.txt").write_text("first change", encoding="utf-8")
+    (repo / "app.txt").write_text("conflicting change", encoding="utf-8")
+    _git(repo, "add", "app.txt")
+    _git(repo, "commit", "-m", "Conflicting target")
+    runtime.update(running=False, completed=True)
+
+    waiting = service.reconcile(repo, task_id)
+    assert waiting["run"]["phase"] == "worktree_ready"
+    assert waiting["run"]["workspace_result"]["delivery_fallback"]["reason"] == "merge_failure_limit_exceeded"
+    assert waiting["completed_item_count"] == 0
+    assert service.reconcile(repo, task_id)["run"]["run_number"] == 1
+    assert len(launches) == 1
+
+    # Once the target conflict is resolved, a direct merge can deliver the retained run.
+    (repo / "app.txt").write_text("first change", encoding="utf-8")
+    _git(repo, "add", "app.txt")
+    _git(repo, "commit", "-m", "Resolve conflicting target")
+    runtime.update(running=True, completed=False)
+    second = service.merge(repo, task_id)
+    assert second["run"]["item_index"] == 1
+    assert second["completed_item_count"] == 1
+    assert second["merge_failure_count"] == 0
+    assert second["history"][0]["merge_failure_count"] == 1
+    assert second["history"][0]["phase"] == "merged"
+    assert "delivery_fallback" not in second["history"][0]["workspace_result"]
+    assert len(launches) == 2
 
 
 def test_task_list_restart_between_children_starts_only_next_child(tmp_path: Path):
@@ -570,9 +781,9 @@ def test_task_list_restart_between_children_starts_only_next_child(tmp_path: Pat
         repo,
         created["task_id"],
         1,
-        phase="worktree_ready",
+        phase="merged",
         status="ongoing",
-        workspace_result={"merge": {"status": "worktree_ready"}},
+        workspace_result={"merge": {"status": "merged"}},
         completed_item_count=1,
     )
 
@@ -1059,6 +1270,18 @@ def test_task_run_worktree_closes_as_worktree_ready_without_touching_project(tmp
     assert closed["run"]["workspace_result"]["merge"]["status"] == "worktree_ready"
     assert not (repo / "result.txt").exists()
 
+    blocked = repo / "result.txt"
+    blocked.write_text("untracked user version", encoding="utf-8")
+    service._auto_watch = True
+    waiting = service.merge(repo, created["task_id"])
+    assert waiting["run"]["phase"] == "waiting_target_clean"
+    assert "result.txt" in waiting["run"]["error"]
+    assert blocked.read_text(encoding="utf-8") == "untracked user version"
+    blocked.unlink()
+    merged = _wait_for_task(service, repo, created["task_id"], lambda row: row["status"] == "closed")
+    assert merged["run"]["phase"] == "merged"
+    assert blocked.read_text(encoding="utf-8") == "done\n"
+
 
 def test_task_run_worktree_auto_merges_by_default_and_respects_per_task_override(tmp_path: Path):
     repo = _repo(tmp_path)
@@ -1129,11 +1352,14 @@ def test_task_run_worktree_auto_merges_by_default_and_respects_per_task_override
         request_id="create-on-override",
     )
     runtime.update({"running": True, "completed": False})
-    off_service.start(repo, on_task["task_id"], request_id="run-on-override")
+    on_started = off_service.start(repo, on_task["task_id"], request_id="run-on-override")
+    on_worktree = Path(on_started["run"]["workspace"]["project_root"])
+    (on_worktree / "result.txt").write_text("override delivered\n", encoding="utf-8")
     runtime.update({"running": False, "completed": True})
     on_closed = off_service.reconcile(repo, on_task["task_id"])
     assert on_closed["status"] == "closed"
     assert on_closed["run"]["phase"] == "merged"
+    assert (repo / "result.txt").read_text(encoding="utf-8") == "override delivered\n"
 
 
 def test_task_run_main_merges_unchanged_target_and_is_idempotent(tmp_path: Path):
@@ -1315,7 +1541,7 @@ def test_paused_reset_returns_task_to_new_and_retains_archived_workspace(tmp_pat
     assert "run" not in reset
     assert reset["history"][-1]["phase"] == "stopped"
     assert reset["history"][-1]["lifecycle_end"] == "reset"
-    assert reset["edit_policy"]["can_delete"] is False
+    assert reset["edit_policy"]["can_delete"] is True
     assert retained.is_dir()
 
     duplicate = service.reset(repo, created["task_id"], request_id="reset-lifecycle-1")
@@ -1371,7 +1597,8 @@ def test_rerun_closed_task_uses_fresh_run_workspace_and_is_idempotent(tmp_path: 
     assert len(launches) == 2
 
 
-def test_stop_resume_and_service_restart_reuse_same_workspace_identity(tmp_path: Path):
+@pytest.mark.parametrize("legacy", [False, True], ids=["saved-options", "legacy"])
+def test_stop_resume_and_service_restart_reuse_same_workspace_identity(tmp_path: Path, legacy: bool):
     repo = _repo(tmp_path)
     tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
     created = _task(tasks, repo, workspace="worktree")
@@ -1391,11 +1618,46 @@ def test_stop_resume_and_service_restart_reuse_same_workspace_identity(tmp_path:
         status="paused",
     )
 
-    restarted = _service(tasks, repo, runtime=runtime, launches=launches, stops=stops, resumes=resumes)
+    original_options = started["run"]["runtime_options"]
+    assert original_options["workflow"] == str(repo / "workflow.yaml")
+    assert original_options["model"] == "model-a"
+    if legacy:
+        persisted = tasks._load(repo)
+        persisted["tasks"][0]["run"].pop("runtime_options")
+        tasks._write(repo, persisted)
+
+    reopened = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    restarted = _service(reopened, repo, runtime=runtime, launches=launches, stops=stops, resumes=resumes)
+    if not legacy:
+        restarted._preferences = lambda _project: {"agent": "opencode", "model": "changed", "mode": "read"}
+    restarted._resume_runtime = lambda project, **kwargs: resumes.append((project, kwargs))
     resumed = restarted.resume(repo, created["task_id"])
-    assert resumes == [Path(workspace["project_root"])]
+    assert resumes == [(Path(workspace["project_root"]), {"runtime_options": original_options})]
     assert resumed["run"]["workspace"] == workspace
+    assert resumed["run"]["runtime_options"] == original_options
     assert resumed["run_count"] == 1
+
+
+@pytest.mark.parametrize("stop_requested", [False, True])
+def test_reconcile_resumes_crashed_supervisor_with_saved_task_options(tmp_path: Path, stop_requested: bool):
+    repo = _repo(tmp_path)
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    task_id = _task(tasks, repo, workspace="worktree")["task_id"]
+    runtime = {"running": True}
+    resumes = []
+    service = _service(tasks, repo, runtime=runtime, launches=[], stops=[], resumes=resumes)
+    started = service.start(repo, task_id, request_id="supervisor-crash")
+    runtime.update(running=False, stale=True, resumable=True, stop_requested=stop_requested)
+    result = service.reconcile(repo, task_id)
+
+    assert result["run"]["workspace"] == started["run"]["workspace"]
+    assert result["run_count"] == 1
+    if stop_requested:
+        assert result["status"] == "paused" and not resumes
+    else:
+        assert result["status"] == "ongoing"
+        assert result["run"]["runtime_options"] == started["run"]["runtime_options"]
+        assert resumes == [Path(started["run"]["workspace"]["project_root"])]
 
 
 def test_launch_failure_pauses_and_retry_reuses_same_run_workspace(tmp_path: Path):
@@ -1503,6 +1765,65 @@ def test_main_target_advance_runs_validation_only_callback_before_commit(tmp_pat
     assert validations[0][2]["workflow"] == str(repo / "workflow.yaml")
 
 
+@pytest.mark.parametrize("pass_merge", [True, False], ids=["passes", "rejected"])
+def test_configured_merge_validator_checks_same_base_candidate(tmp_path: Path, pass_merge: bool):
+    from runner.resources import freeze_workflow
+    from runner.workflow.loader import load_workflow
+    from task_backend import validate_merge
+
+    repo = _repo(tmp_path)
+    validator = tmp_path / "candidate_check.py"
+    calls = tmp_path / "calls.txt"
+    validator.write_text(
+        "from pathlib import Path\n"
+        "assert Path('result.txt').read_text(encoding='utf-8') == 'done\\n'\n"
+        f"with Path({str(calls)!r}).open('a') as log: log.write('checked\\n')\n"
+        "print('Package contract mismatch')\n"
+        f"raise SystemExit({0 if pass_merge else 1})\n",
+        encoding="utf-8",
+    )
+    workflow = tmp_path / "candidate_workflow.yaml"
+    workflow.write_text(
+        "stages:\n  check:\n    type: command\n    result_kind: validation\n"
+        f"    command: ['{{python}}', {json.dumps(validator.as_posix())}]\nflow: [check]\n",
+        encoding="utf-8",
+    )
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    created = tasks.create(
+        repo, {"title": "check candidate", "items": [
+            {"title": "check candidate", "prompt": "Write result", "workflow": str(workflow),
+             "project": str(repo), "workspace": "worktree"}
+        ]}, request_id="create-candidate",
+    )
+    runtime = {"running": True}
+    service = _service(
+        tasks, repo, runtime=runtime, launches=[], stops=[], resumes=[], merge_validator=validate_merge,
+        settings={"auto_workspace_policy": "busy-worktree", "merge_failure_limit": 0},
+    )
+    original_head = _git(repo, "rev-parse", "HEAD")
+    started = service.start(repo, created["task_id"], request_id="run-candidate")
+    worktree = Path(started["run"]["workspace"]["project_root"])
+    freeze_workflow(load_workflow(workflow), worktree, ".ai-task-runner")
+    workflow.unlink()
+
+    runtime.update(running=False, completed=True)
+    finished = service.reconcile(repo, created["task_id"])
+    assert calls.read_text(encoding="utf-8") == "checked\n"
+    if pass_merge:
+        assert finished["status"] == "closed"
+        assert finished["run"]["phase"] == "merged"
+        assert (repo / "result.txt").is_file()
+    else:
+        assert finished["status"] == "ongoing"
+        assert finished["completed_item_count"] == 0
+        assert finished["run"]["phase"] == "worktree_ready"
+        assert "Package contract mismatch" in finished["run"]["error"]
+        assert _git(repo, "rev-parse", "HEAD") == original_head
+        assert not (repo / "result.txt").exists()
+        assert (worktree / "result.txt").is_file()
+        assert not (repo / ".git" / "MERGE_HEAD").exists()
+
+
 def test_merge_validation_source_fail_counts_once_and_starts_recovery(tmp_path: Path):
     repo = _repo(tmp_path)
     tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
@@ -1537,33 +1858,56 @@ def test_merge_validation_source_fail_counts_once_and_starts_recovery(tmp_path: 
     assert "Merge-repair task only" in launches[-1][1]
 
 
-def test_merge_validation_technical_error_does_not_count_or_create_recovery(tmp_path: Path):
+@pytest.mark.parametrize("restart", [False, True])
+def test_merge_validation_technical_error_retries_without_conflict_recovery(
+    tmp_path: Path, monkeypatch, restart: bool,
+):
+    monkeypatch.setattr(task_run_service, "MERGE_RETRY_INITIAL_SECONDS", 0.5)
     repo = _repo(tmp_path)
-    tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
-    created = _task(tasks, repo, workspace="main", request_id="create-technical-validation")
-    runtime = {"running": True, "launching": False, "completed": False, "resumable": False, "actions": {}}
-    service = _service(
-        tasks,
-        repo,
-        runtime=runtime,
-        launches=[],
-        stops=[],
-        resumes=[],
-        merge_validator=lambda _project, _goal, **_kwargs: "TECHNICAL_ERROR",
-    )
+    tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
+    task = _task(tasks, repo, workspace="worktree")
+    runtime = {"running": True}
+    attempts = []
 
-    service.start(repo, created["task_id"], request_id="technical-validation-run")
+    def validate(_project, _goal, **_kwargs):
+        attempts.append(1)
+        return "PASS" if len(attempts) == 3 else "TECHNICAL_ERROR"
+
+    service = _service(tasks, repo, runtime=runtime, launches=[], stops=[], resumes=[], merge_validator=validate)
+    service.start(repo, task["task_id"], request_id="technical-validation-run")
     (repo / "target.txt").write_text("target advanced\n", encoding="utf-8")
     _git(repo, "add", "target.txt")
     _git(repo, "commit", "-m", "advance target")
-    runtime.update({"running": False, "completed": True})
+    runtime.update(running=False, completed=True)
 
-    blocked = service.reconcile(repo, created["task_id"])
-
+    blocked = service.reconcile(repo, task["task_id"])
     assert blocked["status"] == "ongoing"
     assert blocked["run"]["phase"] == "technical_error"
     assert blocked["merge_failure_count"] == 0
-    assert "recovery" not in blocked["run"]["workspace_result"]
+    result = blocked["run"]["workspace_result"]
+    assert "recovery" not in result
+    assert result["merge_retry"]["delay"] == 0.5
+    assert not (repo / "result.txt").exists()
+
+    if restart:
+        reopened = TaskService(workflow_requirements=lambda *_: {"exists": True})
+        service = _service(reopened, repo, runtime={}, launches=[], stops=[], resumes=[], merge_validator=validate)
+    assert service.reconcile(repo, task["task_id"])["run"]["workspace_result"]["merge_retry"] == result["merge_retry"]
+    assert len(attempts) == 1
+
+    service._auto_watch = True
+    service.recover([repo])
+    _wait_for_task(service, repo, task["task_id"], lambda row: (
+        row["run"]["workspace_result"].get("merge_retry", {}).get("delay") == 1.0
+    ))
+    merged = _wait_for_task(service, repo, task["task_id"], lambda row: row["status"] == "closed")
+    assert merged["run"]["phase"] == "merged"
+    assert merged["run"]["run_number"] == blocked["run"]["run_number"]
+    assert merged["merge_failure_count"] == 0
+    assert "merge_retry" not in merged["run"]["workspace_result"]
+    assert len(attempts) == 3
+    assert _git(repo, "rev-list", "--count", "--merges", "HEAD") == "1"
+    assert (repo / "target.txt").is_file() and (repo / "result.txt").is_file()
 
 
 def test_real_merge_failure_over_limit_falls_back_to_retained_worktree(tmp_path: Path):
@@ -1765,8 +2109,9 @@ def test_service_restart_resumes_same_merge_recovery_workspace_without_losing_pr
             "actions": {},
         }))
 
-    def resume_runtime(project: Path):
+    def resume_runtime(project: Path, *, runtime_options: dict[str, str]):
         root = Path(project).resolve()
+        assert runtime_options["workflow"] == str(repo / "workflow.yaml")
         resumes.append(root)
         runtimes[root] = {
             "running": True,
@@ -2394,20 +2739,27 @@ def test_recovery_patch_uses_logical_path_beyond_windows_limit(tmp_path: Path):
     assert io_path(patch).read_text(encoding="utf-8") == "task diff"
 
 
-def test_two_concurrent_main_tasks_same_file_auto_recover_and_merge(tmp_path: Path):
+@pytest.mark.parametrize(("workspace", "legacy_failure"), [("main", False), ("worktree", False), ("worktree", True)])
+def test_two_concurrent_tasks_same_file_auto_recover_and_merge(
+    tmp_path: Path, workspace: str, legacy_failure: bool, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
     repo = _repo(tmp_path)
+    concurrent_launches = Barrier(2)
     tasks = TaskService(workflow_requirements=lambda _p, _w: {"exists": True})
     first = _task(
         tasks,
         repo,
-        workspace="main",
+        workspace=workspace,
         request_id="same-file-a",
         title="Concurrent A",
     )
     second = _task(
         tasks,
         repo,
-        workspace="main",
+        workspace=workspace,
         request_id="same-file-b",
         title="Concurrent B",
     )
@@ -2417,6 +2769,8 @@ def test_two_concurrent_main_tasks_same_file_auto_recover_and_merge(tmp_path: Pa
     def launch(project: Path, goal: str | None, **kwargs):
         root = Path(project).resolve()
         launches.append((root, goal, dict(kwargs)))
+        if not (goal or "").startswith("Merge-repair task only"):
+            concurrent_launches.wait(timeout=15)
         runtimes[root] = {
             "running": True,
             "launching": False,
@@ -2459,8 +2813,11 @@ def test_two_concurrent_main_tasks_same_file_auto_recover_and_merge(tmp_path: Pa
         auto_watch=False,
     )
 
-    running_a = service.start(repo, first["task_id"], request_id="same-file-run-a")
-    running_b = service.start(repo, second["task_id"], request_id="same-file-run-b")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future_a = pool.submit(service.start, repo, first["task_id"], request_id="same-file-run-a")
+        future_b = pool.submit(service.start, repo, second["task_id"], request_id="same-file-run-b")
+        running_a = future_a.result(timeout=30)
+        running_b = future_b.result(timeout=30)
     root_a = Path(running_a["run"]["workspace"]["project_root"])
     root_b = Path(running_b["run"]["workspace"]["project_root"])
 
@@ -2489,6 +2846,20 @@ def test_two_concurrent_main_tasks_same_file_auto_recover_and_merge(tmp_path: Pa
         "resumable": False,
         "actions": {},
     }
+    if legacy_failure:
+        def old_recovery_guard(*_args, **_kwargs):
+            raise WorkspaceError("Merge recovery is only valid for effective Main Tasks")
+
+        with monkeypatch.context() as patches:
+            patches.setattr(service._workspaces, "prepare_recovery", old_recovery_guard)
+            service._watch_loop(repo, second["task_id"], (str(repo), second["task_id"]))
+        blocked = tasks.get(repo, second["task_id"])
+        assert blocked["status"] == "paused"
+        assert blocked["run"]["phase"] == "needs_attention"
+        assert blocked["merge_failure_count"] == 1
+        service.recover([repo])
+        assert tasks.get(repo, second["task_id"])["run"]["phase"] == "merging"
+
     recovering_b = service.reconcile(repo, second["task_id"])
     assert recovering_b["status"] == "ongoing"
     assert recovering_b["run"]["phase"] == "conflict_recovery"
@@ -2497,6 +2868,8 @@ def test_two_concurrent_main_tasks_same_file_auto_recover_and_merge(tmp_path: Pa
     assert recovering_b["run"]["workspace_result"]["merge"]["conflict_files"] == ["app.txt"]
 
     recovery = recovering_b["run"]["workspace_result"]["recovery"]
+    assert recovery["workspace"]["effective_mode"] == workspace
+    assert recovery["workspace"]["task_base_sha"] == _git(repo, "rev-parse", "HEAD")
     recovery_root = Path(recovery["workspace"]["project_root"])
     assert recovery_root != root_b
     assert (recovery_root / "app.txt").read_text(encoding="utf-8") == "base\ntask-a: enabled\n"

@@ -6,24 +6,28 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from time import monotonic
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from runner.agent import BackendError, configure_interaction_args, configure_model_args, create_backend
-from runner.agent.structured import parse_result, require_object, structured_call
+from runner.agent import (
+    configure_interaction_args,
+    configure_model_args,
+    create_backend,
+    parse_result,
+    require_object,
+    structured_call,
+)
 from runner.errors import RunnerError, StructuredOutputError
+from ui.task_models import validate_generated_draft
 from tool.task_draft_contract import (
     TASK_DRAFT_AGENT_TIMEOUT_SECONDS,
     TASK_DRAFT_ERROR_CHARS,
 )
 
 PROMPT_FILE = ROOT / "ui" / "task_draft_prompt.md"
-
-
-def _extract_object(text: str) -> dict:
-    return parse_result(text, require_object)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,28 +57,50 @@ def main(argv: list[str] | None = None) -> int:
         )
         extra_args = configure_interaction_args(args.backend, "read", [])
         extra_args = configure_model_args(args.backend, extra_args, args.model)
+        project = Path(args.project_root).expanduser().resolve()
         backend = create_backend(
-            args.backend, None, Path(args.project_root).expanduser().resolve(),
+            args.backend, None, project,
             extra_args, timeout=TASK_DRAFT_AGENT_TIMEOUT_SECONDS,
         )
         backend.configure_interaction("read")
         backend.configure_reasoning(args.reasoning)
+        deadline = monotonic() + TASK_DRAFT_AGENT_TIMEOUT_SECONDS
         session_id = ""
+        started = False
 
         def ask(text: str) -> str:
-            nonlocal session_id
-            result = backend.ask(text if session_id or text == prompt else prompt + "\n\n" + text, session_id)
-            session_id = getattr(result, "session_id", "") or session_id
+            nonlocal session_id, started
+            if started and not session_id:
+                raise StructuredOutputError("Agent did not return a session for TaskDraft format correction")
+            remaining = int(deadline - monotonic())
+            if remaining <= 0:
+                raise StructuredOutputError("TaskDraft generation reached the time limit")
+            backend.timeout = remaining
+            result = backend.ask(text, session_id)
+            session_id = result.session_id or session_id
+            started = True
             return result.text
 
+        def validate(value: object) -> dict:
+            payload = require_object(value)
+            try:
+                validate_generated_draft(payload, mode=args.draft_mode, project=project, workflow="")
+            except ValueError as exc:
+                raise RunnerError(str(exc)) from exc
+            return payload
+
+        def parse(text: str) -> dict:
+            return parse_result(text, validate)
+
         try:
-            payload = structured_call(prompt, _extract_object, ask, retries=2)
+            payload = structured_call(prompt, parse, ask, retries=2)
         except StructuredOutputError:
             if not session_id:
                 raise
             session_id = ""
-            payload = structured_call(prompt, _extract_object, ask, retries=0)
-    except (BackendError, OSError, ValueError, RunnerError) as exc:
+            started = False
+            payload = structured_call(prompt, parse, ask, retries=0)
+    except (OSError, ValueError, RunnerError) as exc:
         detail = str(exc)
         print(json.dumps({"error": detail[-TASK_DRAFT_ERROR_CHARS:]}, ensure_ascii=False))
         return 1

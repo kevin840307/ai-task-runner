@@ -21,6 +21,7 @@ class MergeQueueEntry:
     run_number: int
     source_sha: str
     source_base_sha: str
+    source_project_root: str = ""
 
 
 class MergeQueue:
@@ -41,6 +42,7 @@ class MergeQueue:
         run_number: int,
         source_sha: str,
         source_base_sha: str,
+        source_project_root: str = "",
     ) -> tuple[MergeQueueEntry, bool]:
         identity = (str(task_id), int(run_number))
         with merge_queue_lock(self.repo, self.target_branch):
@@ -49,10 +51,15 @@ class MergeQueue:
             for index, raw in enumerate(entries):
                 if (raw["task_id"], raw["run_number"]) != identity:
                     continue
-                if raw["source_sha"] != source_sha or raw["source_base_sha"] != source_base_sha:
+                changed = raw["source_sha"] != source_sha or raw["source_base_sha"] != source_base_sha
+                owner_missing = bool(source_project_root and not raw["source_project_root"])
+                if changed:
                     raw["source_sha"] = str(source_sha)
                     raw["source_base_sha"] = str(source_base_sha)
                     raw.pop("transaction", None)
+                if owner_missing:
+                    raw["source_project_root"] = source_project_root
+                if changed or owner_missing:
                     self._write(state)
                 return self._entry(raw), index == 0
 
@@ -63,11 +70,35 @@ class MergeQueue:
                 "run_number": identity[1],
                 "source_sha": str(source_sha),
                 "source_base_sha": str(source_base_sha),
+                "source_project_root": source_project_root,
             }
             entries.append(raw)
             state["next_seq"] = seq + 1
             self._write(state)
             return self._entry(raw), len(entries) == 1
+
+    def head(self) -> MergeQueueEntry | None:
+        with merge_queue_lock(self.repo, self.target_branch):
+            entries = self._load()["entries"]
+            return self._entry(entries[0]) if entries else None
+
+    def release_idle_entry(self, *, task_id: str, run_number: int, expected_seq: int | None = None) -> bool:
+        """Release an idle head, or an explicitly identified retained Task entry."""
+        with merge_queue_lock(self.repo, self.target_branch):
+            state = self._load()
+            entries = state["entries"]
+            candidates = entries[:1] if expected_seq is None else entries
+            for index, entry in enumerate(candidates):
+                if (entry["task_id"], entry["run_number"]) != (task_id, run_number):
+                    continue
+                if expected_seq is not None and entry["seq"] != expected_seq:
+                    raise WorkspaceError("The retained merge queue entry changed")
+                if entry.get("transaction"):
+                    raise WorkspaceError("The merge queue entry still owns an active transaction")
+                entries.pop(index)
+                self._write(state)
+                return True
+            return False
 
     def transaction(self, entry: MergeQueueEntry) -> dict[str, str] | None:
         """Return the durable active merge transaction for the queue head."""
@@ -162,6 +193,7 @@ class MergeQueue:
             run_number=int(raw["run_number"]),
             source_sha=str(raw["source_sha"]),
             source_base_sha=str(raw["source_base_sha"]),
+            source_project_root=raw["source_project_root"],
         )
 
     def _load(self) -> dict[str, Any]:
@@ -220,6 +252,7 @@ class MergeQueue:
                 "run_number": run_number,
                 "source_sha": source_sha,
                 "source_base_sha": source_base_sha,
+                "source_project_root": str(value.get("source_project_root") or ""),
             }
             transaction = value.get("transaction")
             if transaction is not None:

@@ -12,7 +12,7 @@ from ..runtime.run_state import MAX_TRANSITION_HISTORY
 from ..utils import bounded_text
 from .dynamic_expansion import activate_dynamic_task, dynamic_done_target, expand_stage_result
 from .profiles import stage_profile_semantics
-from .results import finish_run, finish_task
+from .results import finish_run, finish_task, result_detail
 from .registry import create_stage
 from .execution import StageExecutor
 from .stages import StageContext, StageResult
@@ -53,7 +53,11 @@ class FlowEngine:
         while state.workflow_position < len(self.workflow) and not state.completed:
             limit = self.context.config.max_cycles
             if limit != -1 and state.cycle > limit:
-                self.context.set_stage("max_cycles_exhausted", f"cycle limit {limit} reached")
+                failure = state.last_validation_failure
+                detail = f"Workflow cycle limit {limit} reached"
+                if failure and previous is not None and previous.stage == failure.get("stage") and previous.status == "fail":
+                    detail += f" · {failure['stage']} · {str(failure.get('detail') or '')[:750]}"
+                self.context.set_stage("max_cycles_exhausted", detail)
                 self.context.save_state()
                 # This is an intentional semantic fail-closed stop, not a worker crash.
                 # Return the normal workflow-stop code so Supervisor does not auto-resume
@@ -266,7 +270,16 @@ class FlowEngine:
         }
 
     def _remember_transition(self, result: StageResult, target: str) -> None:
-        history = self.context.state.transition_history
+        state = self.context.state
+        if result.kind == "validation" and result.status == "fail":
+            state.last_validation_failure = {
+                "stage": result.stage,
+                "cycle": state.cycle,
+                "detail": result_detail(result) or "Validation failed without output",
+            }
+        elif result.kind == "validation" and result.status == "pass" and state.last_validation_failure.get("stage") == result.stage:
+            state.last_validation_failure = {}
+        history = state.transition_history
         history.append({
             "stage": str(result.stage),
             "status": str(result.status),

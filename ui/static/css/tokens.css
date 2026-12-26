@@ -201,8 +201,8 @@ html.ui-ready .app-bootstrap-card{opacity:0;transform:translateY(-4px)}
 }
 @keyframes app-bootstrap-spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){
-  body>.projects,body>.workspace,.app-bootstrap-loader,.app-bootstrap-card{transition:none!important;transform:none!important}
-  .app-bootstrap-spinner{animation:none;border-color:var(--line);border-top-color:var(--accent)}
+  html[data-motion="system"] :is(body>.projects,body>.workspace,.app-bootstrap-loader,.app-bootstrap-card){transition:none!important;transform:none!important}
+  html[data-motion="system"] .app-bootstrap-spinner{animation:none;border-color:var(--line);border-top-color:var(--accent)}
 }
 html[data-motion="reduced"] body>.projects,
 html[data-motion="reduced"] body>.workspace,

@@ -29,6 +29,7 @@ def default_global_settings() -> dict[str, Any]:
         "execution": {
             "auto_workspace_policy": "busy-worktree",
             "merge_failure_limit": 3,
+            "workflow_repair_limit": -1,
             "allow_concurrent_main_tasks": False,
             "auto_merge_worktree": True,
         },
@@ -144,6 +145,9 @@ class GlobalSettingsStore:
                 f"Merge failure limit must be between {MERGE_FAILURE_LIMIT_MIN} "
                 f"and {MERGE_FAILURE_LIMIT_MAX}"
             )
+        repair_limit = execution.get("workflow_repair_limit", -1)
+        if type(repair_limit) is not int or repair_limit < -1:
+            raise ValueError("Workflow repair limit must be -1 or a non-negative integer")
         concurrent = execution.get("allow_concurrent_main_tasks")
         if not isinstance(concurrent, bool):
             raise ValueError("Allow concurrent Main tasks must be boolean")
@@ -153,6 +157,7 @@ class GlobalSettingsStore:
         value["execution"] = {
             "auto_workspace_policy": policy,
             "merge_failure_limit": merge_limit,
+            "workflow_repair_limit": repair_limit,
             "allow_concurrent_main_tasks": concurrent,
             "auto_merge_worktree": auto_merge,
         }

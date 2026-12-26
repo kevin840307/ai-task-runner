@@ -44,6 +44,8 @@ Other special/plugin Stages may also produce `tasks` or `stages`, but the produc
 
 ## Validation
 
+The built-in Ralphy workflow keeps its execution session when validation sends the task back for a fix. Final validation still uses an independent fresh session. For count-sensitive operations such as appending exactly once, execution checks work already performed and validation checks the requested count. A configured deterministic validator can enforce the count when the result must be exact.
+
 File validation is normally a `command` Stage with `result_kind: validation`. AI validation uses `type: ai_validator`, `validator: ai`.
 
 Validators are ordinary Stages and can appear before or after other static or dynamically produced work.
@@ -109,6 +111,12 @@ HTTP 429/502/503 and other classified transient backend errors use delay/backoff
 `--script tasks.yaml` runs multiple items sequentially. Each child keeps durable state under its own script child work directory and uses the same WorkflowRunner/FlowEngine/StageExecutor/StateStore runtime.
 
 Per-item overrides may include Workflow selection, backend/agent/validator args, project root, timeouts, retry settings, max_cycles/skip_on_max_cycles and final-AI quorum. Batch ownership options such as resume/work-dir remain outer-run concerns.
+
+## Workflow repair limit
+
+Set the Workflow repair limit in Global Settings under Execution. The default `-1` allows unlimited repair cycles. Set `0` to run the Workflow once, or a positive number to allow that many backward cycles after the initial attempt. When the limit is reached, the run stays incomplete and shows the last validation failure in Runtime. Raise the limit and choose Continue to resume the same Task item and frozen Workflow from its saved progress.
+
+Before committing a merge, Runner re-runs configured validation Stages on the integrated files, including configured AI validation with fresh sessions. A failed check rolls back the tentative merge and shows the validator's reason. If delivery cannot pass within the merge recovery budget, the failed candidate stays in its Worktree and the task remains incomplete.
 
 ## max_cycles
 

@@ -34,14 +34,15 @@ class FakeWorker:
         self.terminated = True
 
 
-def test_supervisor_resumes_after_abnormal_worker_exit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("worker_exit", [1, 3221225477])
+def test_supervisor_resumes_after_abnormal_worker_exit(tmp_path, monkeypatch, worker_exit):
     work = tmp_path / ".ai-task-runner"
     work.mkdir()
     state = work / "state.json"
     durable = '{"run_id":"stop-preserve","stage":"executing","current":1,"cycle":2,"workflow_position":3,"ai_session_id":"session-A"}'
     state.write_text(durable, encoding="utf-8")
     request = _request(tmp_path)
-    workers = iter([FakeWorker(3221225477, 101), FakeWorker(0, 102)])
+    workers = iter([FakeWorker(worker_exit, 101), FakeWorker(0, 102)])
     calls = []
 
     def fake_popen(command, env):
@@ -824,7 +825,7 @@ def test_supervisor_does_not_resume_semantic_stop_with_saved_state(tmp_path, mon
 
     def fake_popen(command, env):
         calls.append(list(command))
-        return FakeWorker(1, 101)
+        return FakeWorker(supervisor_module.WORKER_FAILURE_EXIT_CODE, 101)
 
     monkeypatch.delenv(supervisor_module.WORKER_ENV, raising=False)
     monkeypatch.setattr(supervisor_module.subprocess, "Popen", fake_popen)

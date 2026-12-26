@@ -1993,21 +1993,31 @@ def test_long_path_temp_root_uses_long_path_safe_cleanup(monkeypatch, tmp_path):
     assert removed == [base]
 
 
-def test_final_validation_sessions_supports_yaml_child_work_dir(tmp_path: Path):
+def test_final_validation_sessions_counts_latest_yaml_child_validation_only(tmp_path: Path):
     work = tmp_path / ".ai-task-runner" / "script" / "002"
     work.mkdir(parents=True)
     (work / "log.txt").write_text(
         '\n'.join([
             '{"type":"runner.stage","action":"start","stage":"validate_ai"}',
+            '{"type":"model.result","session":"earlier-validation"}',
+            '{"type":"runner.stage","action":"finish","stage":"validate_ai"}',
+            '{"type":"model.result","session":"replan"}',
+            '{"type":"runner.stage","action":"start","stage":"validate_ai"}',
+            '{"type":"model.result","session":"preserved-before-retry"}',
+            '{"type":"runner.recovery","action":"retry","stage":"validate_ai"}',
             '{"type":"model.result","session":"fresh-a"}',
             '{"type":"model.result","session":"fresh-b"}',
+            '{"type":"model.result","session":"fresh-b"}',
+            '{"type":"model.result","session":"failed","error":"agent timeout"}',
             '{"type":"model.result","session":"fresh-c"}',
+            '{"type":"runner.stage","action":"finish","stage":"validate_ai"}',
+            '{"type":"model.result","session":"later-stage"}',
         ]) + '\n',
         encoding="utf-8",
     )
     assert live.final_validation_sessions(
         tmp_path, ".ai-task-runner/script/002"
-    ) == {"fresh-a", "fresh-b", "fresh-c"}
+    ) == {"preserved-before-retry", "fresh-a", "fresh-b", "fresh-c"}
 
 
 def test_technical_artifact_safety_preflight_ignores_metadata_but_protects_source():
@@ -2028,11 +2038,18 @@ def test_live_reliability_main_includes_24h_control_preflights():
     assert main.index("runner_ownership_preflight(run_root)") < main.index("resume_probe(settings, run_root)")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Uses Windows process counters")
+def test_windows_resource_snapshot_counts_current_process(tmp_path):
+    sample = live.resource_snapshot(tmp_path)
+    assert sample["rss_bytes"] > 0
+    assert sample["handles"] > 0
+
+
 def test_resource_snapshot_is_stdlib_only_and_reports_core_metrics(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "_rss_bytes", lambda: 123456)
     monkeypatch.setattr(live, "_handle_count", lambda: 77)
     (tmp_path / "data.bin").write_bytes(b"x" * 10)
-    marker = tmp_path / "nested" / "active-process.txt"
+    marker = tmp_path / "nested" / live.ACTIVE_PROCESS_FILE
     marker.parent.mkdir()
     marker.write_text("1 2", encoding="ascii")
 
@@ -2956,6 +2973,33 @@ def test_soak_result_tracks_bounded_transient_status_counts():
     assert result.transient_status_counts == {429: 1, 502: 1, 503: 1}
 
 
+def test_parallel_files_checks_every_delivered_file_on_merge(tmp_path, monkeypatch):
+    from tool import qwen_parallel_files_probe as probe
+
+    (tmp_path / "bubble_sort.py").write_text(
+        "def bubble_sort(values):\n"
+        "    result = list(values)\n"
+        "    for end in range(len(result) - 1, 0, -1):\n"
+        "        for i in range(end):\n"
+        "            if result[i] > result[i + 1]:\n"
+        "                result[i], result[i + 1] = result[i + 1], result[i]\n"
+        "    return result\n",
+        encoding="utf-8",
+    )
+    greeting = tmp_path / "hello.py"
+    greeting.write_text("print('Hello, world!')\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(probe, "_git", lambda _project, *args: "candidate" if args[-1] == "MERGE_HEAD" else "head")
+    probe._fixture_stage("check", "greeting", str(tmp_path), str(tmp_path))
+
+    record = json.loads((tmp_path / "merge-checks.jsonl").read_text(encoding="utf-8"))
+    assert set(record["checked"]) == {"sorting", "greeting"}
+    greeting.write_text("print('Wrong output')\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unexpected greeting"):
+        probe._fixture_stage("check", "sorting", str(tmp_path), str(tmp_path))
+    assert len((tmp_path / "merge-checks.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+
 def test_soak_frontloads_mixed_final_ai_coverage():
     assert live.soak_mixed_final_ai_enabled(8, 1) is True
     assert live.soak_mixed_final_ai_enabled(8, 2) is False
@@ -2974,9 +3018,60 @@ def test_soak_multi_project_stress_is_front_loaded_then_periodic():
     assert live.soak_multi_project_enabled(0, 1) is False
 
 
+@pytest.mark.parametrize("disjoint_passes", [True, False], ids=["both-deliveries-pass", "disjoint-fails"])
+def test_soak_round_requires_conflicting_and_disjoint_deliveries(tmp_path, monkeypatch, disjoint_passes):
+    from types import SimpleNamespace
+
+    cfg = replace(settings(tmp_path), soak_final_ai_every=0, soak_transient_api_every=0,
+                  soak_multi_project_every=4)
+    completed = []
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now))
+
+    def conflict(_settings, root, case, *, project_count):
+        assert root == tmp_path and project_count == 2
+        completed.append(case)
+        return {"projects": 2, "tasks": 4, "recoveries": 2}
+
+    def disjoint(_settings, root, case):
+        assert root == tmp_path
+        completed.append(case)
+        if not disjoint_passes:
+            raise RuntimeError("disjoint validation failed")
+
+    def finish_workflow(_command, _log, _timeout):
+        completed.append("workflow")
+        clock.now = 1.0
+        return 0
+
+    monkeypatch.setattr(live, "multi_project_multi_task_delivery_probe", conflict)
+    monkeypatch.setattr(live, "parallel_files_delivery_probe", disjoint)
+    monkeypatch.setattr(live, "create_project", lambda root, name: root / name)
+    monkeypatch.setattr(live, "runner_command", lambda *args, **kwargs: [])
+    monkeypatch.setattr(live, "console_log", lambda project, name: project / name)
+    monkeypatch.setattr(live, "run_command", finish_workflow)
+    monkeypatch.setattr(live, "assert_completed", lambda *args: None)
+    monkeypatch.setattr(live, "assert_completed_project_state_clean", lambda *args: None)
+    monkeypatch.setattr(live, "resource_snapshot", lambda *args, **kwargs: {})
+    monkeypatch.setattr(live, "project_state_metrics", lambda *args: {})
+
+    expected = ["soak-multi-project-0001", "soak-parallel-files-0001"]
+    if disjoint_passes:
+        result = live.soak(cfg, tmp_path, 1 / 3600)
+        assert completed == [*expected, "workflow"]
+        assert result.completed == result.multi_project_runs == result.parallel_files_runs == 1
+    else:
+        with pytest.raises(RuntimeError, match="disjoint validation failed"):
+            live.soak(cfg, tmp_path, 1 / 3600)
+        assert completed == expected
+        observations = (tmp_path / "resource-observation.jsonl").read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line)["run_number"] for line in observations] == [0]
+
+
 def test_24h_gate_requires_repeated_and_late_multi_project_delivery():
     complete = live.SoakResult(
         completed=20,
+        parallel_files_runs=6,
         multi_project_runs=6,
         multi_project_projects=12,
         multi_project_tasks=24,
@@ -3006,6 +3101,11 @@ def test_24h_gate_requires_repeated_and_late_multi_project_delivery():
             ),
             hours=24,
             project_count=2,
+        )
+
+    with pytest.raises(RuntimeError, match="parallel-files delivery cycles"):
+        live.require_long_haul_multi_project_coverage(
+            replace(complete, parallel_files_runs=5), hours=24, project_count=2,
         )
 
     # Short confidence gates should not inherit the 24H minimum-count rule.
@@ -3620,15 +3720,16 @@ def test_runner_workspace_delivery_case_matrix_covers_modes_policies_and_target_
 
 
 def test_live_probe_order_runs_long_soak_last():
-    assert len(live.PROBE_ORDER) == 51
+    assert len(live.PROBE_ORDER) == 52
     assert live.PROBE_ORDER[-1] == "soak"
-    assert live.PROBE_ORDER[-7:] == (
+    assert live.PROBE_ORDER[-8:] == (
         "example-smoke",
         "bundled-dynamic-handoff",
         "dynamic-handoff-role-matrix",
         "dynamic-handoff-final-recovery",
         "dynamic-handoff-api-recovery",
         "dynamic-handoff-stop-resume",
+        "parallel-files-delivery",
         "soak",
     )
 
@@ -3639,7 +3740,7 @@ def test_dynamic_handoff_extended_live_probes_run_before_soak():
     assert live.PROBE_ORDER.index("dynamic-handoff-final-recovery") + 1 == 48
     assert live.PROBE_ORDER.index("dynamic-handoff-api-recovery") + 1 == 49
     assert live.PROBE_ORDER.index("dynamic-handoff-stop-resume") + 1 == 50
-    assert live.PROBE_ORDER.index("soak") + 1 == 51
+    assert live.PROBE_ORDER.index("soak") + 1 == 52
 
 
 def test_main_executes_long_soak_after_dynamic_handoff_probes():
@@ -4594,6 +4695,9 @@ def test_multi_project_delivery_probe_runs_independent_real_path_commands(
         payload = {
             "project": str(root / "project"),
             "final_entries": ["BASE", "TASK_A", "TASK_B"],
+            "conflict_files": ["shared.txt"],
+            "recovery_base_sha": f"base-{index}",
+            "delivery_head_sha": f"merged-{index}",
             "merge_count": 2,
             "source_status": "",
             "cleanup_result_count": 3,
@@ -4636,6 +4740,10 @@ def test_multi_project_delivery_probe_runs_independent_real_path_commands(
     assert result["runner_launches"] == 9
     assert result["merge_commits"] == 6
     assert len(set(result["project_paths"])) == 3
+    report = json.loads((tmp_path / "multi-project-probe" / "result.json").read_text(encoding="utf-8"))
+    assert report["merge_commits"] == 6
+    assert [row["recovery_base_sha"] for row in report["project_results"]] == ["base-1", "base-2", "base-3"]
+    assert all(row["conflict_files"] == ["shared.txt"] for row in report["project_results"])
     assert len(calls) == 3
     assert all("--json" in command for command in calls)
     assert all("--cleanup" in command for command in calls)

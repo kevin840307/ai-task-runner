@@ -61,6 +61,15 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
     try { localStorage.setItem(FILTER_KEY, JSON.stringify([...selected])); } catch (_) {}
   }
 
+  function selectOnlyProject(project) {
+    const id = projectId(project);
+    if (!id) return;
+    initialized = true;
+    selected = new Set([id]);
+    saveSelection();
+    render();
+  }
+
   function selectedProjects() {
     initializeSelection();
     const rows = projects();
@@ -232,14 +241,16 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
     if (action !== "remove" || !taskContextPolicy(task).canDelete) return;
 
     const confirmed = await confirmDialog?.({
-      title: "Delete Task?",
-      message: "This deletes the durable Task record. It does not delete Project files.",
+      title: tr("task.delete_task_title", "Delete Task?"),
+      message: task.edit_policy?.can_cleanup
+        ? tr("task.delete_with_worktrees", "Delete the Task record, its retained worktrees, and their local branches. This also discards changes that exist only in those worktrees.")
+        : tr("task.delete_record", "Delete the Task record and its run history."),
       details: [
         { label: "Task ID:", value: String(task.task_id || "") },
         { label: "Name:", value: String(task.title || "") },
         { label: "Project:", value: String(task.project || "") },
       ],
-      confirmLabel: "Delete Task",
+      confirmLabel: tr("task.delete_task", "Delete Task"),
       danger: true,
     });
     if (!confirmed) return;
@@ -252,7 +263,6 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
           task_id: String(task.task_id || ""),
           request_id: "task-delete-" + String(task.task_id || ""),
         }),
-        timeoutMs: 15000,
       });
       showToast?.("Task deleted");
       await refresh();
@@ -498,6 +508,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
 
   function renderBoard() {
     const visible = visibleTasks();
+    const emptyCreate = byId("tasksNewEmptyButton");
     for (const status of LIFECYCLES) {
       const zone = byId("tasksBoard" + status[0].toUpperCase() + status.slice(1));
       const count = byId("tasksBoard" + status[0].toUpperCase() + status.slice(1) + "Count");
@@ -505,6 +516,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       zone.innerHTML = "";
       const rows = visible.filter((task) => String(task.status || "new") === status);
       if (count) count.textContent = String(rows.length);
+      if (status === "new" && emptyCreate) emptyCreate.hidden = rows.length !== 0;
       for (const task of rows) zone.appendChild(taskCard(task));
     }
     const empty = byId("tasksBoardEmpty");
@@ -650,13 +662,13 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       runningOnly = !runningOnly;
       render();
     });
-    byId("tasksNewColumnButton")?.addEventListener("click", (event) => {
+    document.querySelectorAll("[data-tasks-column-create]").forEach((button) => button.addEventListener("click", (event) => {
       if (typeof openCreateMenu === "function") {
         void openCreateMenu(event.currentTarget);
         return;
       }
       byId("tasksNewButton")?.click();
-    });
+    }));
     document.querySelectorAll(".tasks-board-column").forEach((column) => {
       const zone = column.querySelector(".tasks-board-dropzone");
       if (!zone) return;
@@ -718,5 +730,5 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
   }
 
   mount();
-  return { refresh, render };
+  return { refresh, render, selectOnlyProject };
 }

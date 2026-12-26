@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import re
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -24,6 +23,7 @@ from tool.chat_agent import (
     normalize_ask_request,
     pending_native_ask,
     resolve_native_ask,
+    signal_chat_process,
 )
 
 from .chat_ask import MAX_PROMPT, MODEL_ASK_SOURCE, normalize_agent_questions
@@ -250,45 +250,42 @@ class ChatAgentService:
         *,
         session_id: str,
     ) -> dict[str, Any]:
-        key = self._turn_key(project, session_id)
         pending = self._recover_stale_ask(project, chat, session_id)
-        ask_cancelled = False
         if isinstance(pending, dict) and pending.get("status") == "waiting":
             result = self._complete_ask(
-                project,
-                chat,
-                session_id=session_id,
+                project, chat, session_id=session_id,
                 ask_id=str(pending["ask_id"]),
                 request_id=f"turn-cancel-{pending['ask_id']}",
                 cancelled=True,
             )
-            ask_cancelled = result.get("ask", {}).get("status") == "cancelled"
+            queue = self.drain(project, chat, session_id=session_id)
+            return {**queue, "cancelled": result["ask"]["status"] == "cancelled", "duplicate": result["duplicate"]}
 
-        duplicate = False
-        process: subprocess.Popen[str] | None = None
-        execution_key: tuple[str, str, str] | None = None
-        with self._turn_guard:
-            queue_item_id = self._active_items.get(key, "")
-            if queue_item_id:
-                execution_key = (*key, queue_item_id)
-                duplicate = execution_key in self._cancelled_turns
-                if not duplicate:
-                    native = self._active_native_sessions.get(execution_key)
-                    self._cancelled_turns[execution_key] = self._read_activity(project, native)
-                process = self._active_processes.get(execution_key)
+        active, duplicate, process = self._mark_turn_cancelled(project, session_id)
         if process is not None:
-            self._signal_cancel(process)
-
-        active = execution_key is not None
-        if ask_cancelled and not active and pending.get("source") == MODEL_ASK_SOURCE:
-            return {**self.drain(project, chat, session_id=session_id), "cancelled": True, "duplicate": False}
+            signal_chat_process(process)
         return {
             **chat.queue(project, session_id),
-            "status": "cancelling" if active else ("cancelled" if ask_cancelled else "idle"),
+            "status": "cancelling" if active else "idle",
             "busy": active,
-            "cancelled": active or ask_cancelled,
+            "cancelled": active,
             "duplicate": duplicate,
         }
+
+    def _mark_turn_cancelled(
+        self, project: Path, session_id: str, *, queue_item_id: str | None = None,
+    ) -> tuple[bool, bool, subprocess.Popen[str] | None]:
+        key = self._turn_key(project, session_id)
+        with self._turn_guard:
+            active_id = self._active_items.get(key)
+            if not active_id or (queue_item_id is not None and active_id != queue_item_id):
+                return False, False, None
+            execution_key = (*key, active_id)
+            duplicate = execution_key in self._cancelled_turns
+            if not duplicate:
+                native = self._active_native_sessions.get(execution_key)
+                self._cancelled_turns[execution_key] = self._read_activity(project, native)
+            return True, duplicate, self._active_processes.get(execution_key)
 
     @staticmethod
     def _read_activity(project: Path, native: tuple[str, str] | None) -> dict[str, Any]:
@@ -441,7 +438,7 @@ class ChatAgentService:
             turn_id=turn_id,
         )
         ask = chat.ask(project, session_id).get("ask")
-        if ask and ask["turn_id"] == turn_id and ask["source"] == MODEL_ASK_SOURCE:
+        if ask and ask["turn_id"] == turn_id:
             if ask["status"] == "cancelled":
                 raise ChatTurnCancelled()
             if ask["status"] in {"waiting", "resolving"}:
@@ -617,7 +614,7 @@ class ChatAgentService:
                 # Discovery can be transient while the native client/server changes
                 # state. The owning Agent process retains its own timeout/cleanup.
                 continue
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or self._is_turn_cancelled(execution_key):
                 continue
             native_request = self._native_request_id(payload)
             if not native_request or native_request in seen:
@@ -662,6 +659,8 @@ class ChatAgentService:
                 seen.add(native_request)
 
         thread.join(timeout=1)
+        if self._is_turn_cancelled(execution_key):
+            raise ChatTurnCancelled()
         error = result_box.get("error")
         if isinstance(error, BaseException):
             raise error
@@ -852,6 +851,15 @@ class ChatAgentService:
             )
             if started.get("duplicate"):
                 return started
+            stopping = False
+            if cancelled:
+                item = chat.queue(project, session_id).get("dispatching")
+                if item and item["turn_id"] == started["ask"]["turn_id"]:
+                    stopping, _, process = self._mark_turn_cancelled(
+                        project, session_id, queue_item_id=item["queue_item_id"],
+                    )
+                    if process is not None:
+                        signal_chat_process(process)
             try:
                 self.resolve_ask(
                     project,
@@ -861,19 +869,10 @@ class ChatAgentService:
                     cancelled=cancelled,
                 )
             except Exception:
-                chat.abort_ask_resolution(
-                    project,
-                    session_id,
-                    ask_id,
-                    request_id=request_id,
-                )
-                raise
-            return chat.finish_ask_resolution(
-                project,
-                session_id,
-                ask_id,
-                request_id=request_id,
-            )
+                if not stopping:
+                    chat.abort_ask_resolution(project, session_id, ask_id, request_id=request_id)
+                    raise
+            return chat.finish_ask_resolution(project, session_id, ask_id, request_id=request_id)
         finally:
             if owned:
                 with self._ask_resolution_guard:
@@ -970,18 +969,6 @@ class ChatAgentService:
         with self._turn_guard:
             return key in self._cancelled_turns
 
-    @staticmethod
-    def _signal_cancel(process: subprocess.Popen[str]) -> None:
-        if process.poll() is not None:
-            return
-        try:
-            if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT"):
-                process.send_signal(signal.CTRL_BREAK_EVENT)
-            else:
-                process.terminate()
-        except OSError:
-            pass
-
     def _lock_for(self, key: tuple[str, str]) -> threading.Lock:
         with self._locks_guard:
             return self._locks.setdefault(key, threading.Lock())
@@ -1032,14 +1019,14 @@ class ChatAgentService:
             self._active_processes[execution_key] = process
             cancel_now = execution_key in self._cancelled_turns
         if cancel_now:
-            self._signal_cancel(process)
+            signal_chat_process(process)
         try:
             stdout, stderr = process.communicate(
                 input=prompt,
                 timeout=CHAT_AGENT_TIMEOUT_SECONDS + CHAT_AGENT_WRAPPER_GRACE_SECONDS,
             )
         except subprocess.TimeoutExpired as exc:
-            self._signal_cancel(process)
+            signal_chat_process(process)
             try:
                 process.communicate(timeout=CHAT_AGENT_CANCEL_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
