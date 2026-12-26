@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -17,10 +16,19 @@ class _FakeNativeAskAgentService:
         self.cancelled = False
 
     def turn(self, project, chat, **kwargs):
+        session = kwargs["session_id"]
+        if kwargs.get("ask_id"):
+            queued = chat.enqueue_turn(
+                project, session, "", request_id=kwargs["request_id"], backend=kwargs["backend"],
+                ask_id=kwargs["ask_id"], answers=kwargs["answers"],
+            )
+            item = chat.claim_next(project, session)
+            chat.append_message(project, session, "assistant", probe.ASK_MARKER, turn_id=item["turn_id"])
+            chat.complete_queue_item(project, session, item["queue_item_id"])
+            return {"status": "idle", "turn_id": queued["turn_id"]}
+
         created = chat.create_ask(
-            project,
-            kwargs["session_id"],
-            request_id="native-probe-request",
+            project, session, request_id="native-probe-request", source="native",
             questions=[{
                 "id": "continue",
                 "header": "Live probe",
@@ -30,51 +38,8 @@ class _FakeNativeAskAgentService:
                     {"value": "continue", "label": "Continue"},
                 ],
             }],
-            source="native",
-            backend=kwargs["backend"],
-            agent_session_id="native-session",
-            native_request_id="native-request",
         )
-        ask_id = created["ask"]["ask_id"]
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            current = chat.ask(project, kwargs["session_id"])["ask"]
-            if isinstance(current, dict) and current["status"] == "answered":
-                chat.append_message(
-                    project,
-                    kwargs["session_id"],
-                    "assistant",
-                    probe.ASK_MARKER,
-                )
-                return {"status": "idle", "ask_id": ask_id}
-            time.sleep(0.01)
-        raise RuntimeError("answer was not delivered")
-
-    def complete_ask(
-        self,
-        project,
-        chat,
-        *,
-        session_id,
-        ask_id,
-        request_id,
-        answers=None,
-        cancelled=False,
-    ):
-        if cancelled:
-            return chat.cancel_ask(
-                project,
-                session_id,
-                ask_id,
-                request_id=request_id,
-            )
-        return chat.submit_ask(
-            project,
-            session_id,
-            ask_id,
-            answers,
-            request_id=request_id,
-        )
+        return {"status": "waiting_ask", "turn_id": created["ask"]["turn_id"]}
 
     def cancel_turn(self, *args, **kwargs):
         self.cancelled = True
@@ -92,7 +57,7 @@ chat_agent.configure_model_args = lambda *a: []
 chat_agent.create_backend = lambda *a, **kw: SimpleNamespace(
     configure_interaction=lambda mode: None,
     configure_reasoning=lambda effort: None,
-    ask=lambda prompt, session: SimpleNamespace(text=prompt, session_id=session),
+    ask=lambda prompt, session: SimpleNamespace(text=prompt, session_id=session, activity={}),
 )
 raise SystemExit(chat_agent.main(sys.argv[1:]))
 """

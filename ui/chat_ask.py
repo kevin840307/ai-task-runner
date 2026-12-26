@@ -178,6 +178,29 @@ def validate_answers(
 
 
 
+def format_ask_reply(
+    questions: list[dict[str, Any]], answers: dict[str, Any], *, include_prompts: bool = False,
+) -> str:
+    """Render validated answers using the labels the user saw in the form."""
+    lines = []
+    for index, question in enumerate(questions, start=1):
+        answer = answers[question["question_id"]]
+        if question["kind"] == "text":
+            text = answer
+        else:
+            labels = {option["value"]: option["label"] for option in question["options"]}
+            selected = answer.get("values", [answer["value"]] if "value" in answer else [])
+            parts = [labels[value] for value in selected]
+            if answer.get("other"):
+                parts.append(answer["other"])
+            text = ", ".join(parts)
+        if include_prompts:
+            lines.append(f"Question: {question['prompt']}\nAnswer: {text}")
+        else:
+            lines.append(f"{index}. {question['header']}: {text}" if len(questions) > 1 else text)
+    return "\n".join(lines)
+
+
 def normalize_agent_questions(raw: Any) -> list[dict[str, Any]]:
     """Validate Agent-provided fields before normalizing them for the Ask UI."""
     if not isinstance(raw, list):

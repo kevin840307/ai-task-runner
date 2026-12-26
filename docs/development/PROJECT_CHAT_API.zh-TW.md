@@ -34,7 +34,7 @@ Chat state 依 Project 儲存在 `.ai-task-runner/ui/chat/`。Message history �
 | Message history | `/api/chat/messages` |
 | 普通 Agent turn / cancel | `/api/chat/turn`, `/api/chat/turn/cancel` |
 | Queue/status | `/api/chat/queue`, `/api/chat/queue/*` |
-| Ask read/submit/cancel | `/api/chat/ask`, `/api/chat/ask/*` |
+| 讀取或取消等待中的提問 | `/api/chat/ask`, `/api/chat/ask/cancel` |
 | Durable event cursor | `/api/chat/events` |
 | TaskDraft generate/update/dismiss | `/api/chat/task-draft*` |
 | TaskDraft validate/create | `/api/tasks/validate-draft`、`/api/tasks/create-from-draft` |
@@ -51,7 +51,11 @@ Qwen 對話執行時，Queue 狀態可包含有長度上限的公開回覆預覽
 
 Queue 順序刻意由 service 擁有並維持 FIFO。公開操作只有 Edit/Delete；產品契約不允許使用者排序，因此不提供 reorder endpoint。Merge preflight/status 透過 canonical Task Workspace result 與 `/api/tasks/merge` 回傳；Merge Chat 也直接用同一份 Task result 組 handoff prompt，不建立重複的 merge-context API。Publish 是獨立且明確的結果動作，正常 Task lifecycle 永遠不會自動呼叫。Workspace cleanup 同樣是獨立 explicit action：Reset/Rerun 只 archive 並保留 Run history；Cleanup 只移除通過 ownership 驗證的 Task/Recovery worktree 與 local branch，同時保留 Task history；暫停或完成的任務可以一次確認刪除。刪除會先清理通過 ownership 驗證的 Task／Recovery 工作樹和本機分支。清理失敗時會保留任務紀錄供重試，目標分支與專案檔案維持原樣。Task Editor 不複製 Workspace policy；`/api/tasks/workspace-options` 直接由 canonical Backend resolver 投影 Auto/Main/Isolated 的可用性，包含目前 Main 是否忙碌與 Global concurrent-Main 設定。
 
-提問等待回答時，Chat 輸入框會將文字送為目前問題的答案。提問和目前回合結束後，佇列中的對話會自動續跑。「分析與工具」在回合開始時展開，並在對話中持續顯示 Agent 提供的公開摘要和工具結果，也可手動收合。回合完成後可從回覆中查看。
+互動提問會結束 Agent 回合，並以含選項的助理訊息保存在對話紀錄。選擇單選或多選答案並送出時，會以 `ask_id` 與 `answers` 呼叫 `/api/chat/turn`，開啟一般的使用者回合。等待提問時也可直接在輸入框傳送新訊息。Chat 閒置時可以回到表單再次送出。「分析與工具」會保留在各自的回覆。
+
+使用者明確請 Agent 提問時，如果 Agent 以一般文字回覆問題與 Markdown 選項清單，Chat 也能將它顯示為可操作的表單。
+
+表單開啟回合時，Agent 會一併收到原問題和使用者選擇的答案，對話紀錄顯示使用者的答案。該次回覆停用互動提問，避免已回答的問題再次彈出表單。
 
 Chat 在準備任務草稿時會顯示進度提示。「建立並執行」會將任務加入佇列，並在開啟的 Chat 留下狀態卡。「建立任務」會先儲存任務，供稍後執行。重新整理後仍可在 Tasks 查看任務與執行紀錄。
 
@@ -71,7 +75,7 @@ Main 與 Worktree 任務進入合併流程後皆支援自動修復衝突。Runne
 - Agent subprocess timeout 有上限；cancel 會沿 canonical backend process runner unwind，因此 child process tree 會被清理。
 - Client disconnect 只停止寫回該 HTTP response，不會刪除 durable Chat state。
 - Restart 後，沒有 owner 的 `dispatching` Queue item 會在 drain 前恢復為 `queued`。若某 turn 的 assistant message 已 durable，不會再次送給 Agent。
-- 中斷的 Ask resolution 會回到 `waiting`；過期 Ask 會 durable cancel。前一題的回答保存後，Agent 可以接著提問。取消提問會結束該回合，其他已排入佇列的訊息會依序處理。
+- 過期或取消提問會解除等待狀態，表單仍會保留在歷史紀錄。佇列中的訊息依序處理。Agent 執行中會拒絕送出表單答案。
 - 若持久化的 native Agent session 已不存在，Chat 直接重用 canonical `runner.agent.is_session_invalid_error` classifier，並以 compare-and-clear 只清掉該 stale session pointer。因 Agent turn 可能已有 tool side effect，failed turn 不會自動重播；下一個明確 turn 才建立 fresh session。
 
 ## Public projection 與敏感資料

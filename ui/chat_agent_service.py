@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,7 +25,14 @@ from tool.chat_agent import (
     signal_chat_process,
 )
 
-from .chat_ask import MAX_PROMPT, MODEL_ASK_SOURCE, normalize_agent_questions
+from .chat_ask import (
+    MAX_OPTION_TEXT,
+    MAX_OPTIONS,
+    MAX_PROMPT,
+    MAX_QUESTIONS,
+    MODEL_ASK_SOURCE,
+    normalize_agent_questions,
+)
 from .chat_service import ChatService
 
 
@@ -47,7 +53,8 @@ _CHAT_ASK_INSTRUCTION = (
     '{"type":"chat_ask","questions":[{"id":"string","header":"string","question":"string",'
     '"kind":"choice|multi_choice|text","options":[{"value":"string","label":"string","description":"string"}]}]}. '
     "Write questions in the user's language. Choose one kind per question. Omit options for text, "
-    "or provide 1 to 4 choices with optional descriptions. Wait for the answers before continuing. "
+    "or provide 1 to 4 choices with optional descriptions. Use multi_choice when multiple options may be selected. "
+    "Asking ends this reply. Use the next user message to continue the conversation. "
     "Reply in ordinary text when you do not need the user to answer."
 )
 
@@ -66,24 +73,55 @@ _ASK_INVITATION = re.compile(
 )
 
 
-def _invited_plain_question(message: str, answer: str) -> list[dict[str, str]] | None:
-    """Keep the Agent's question when an invitation gets an ordinary reply."""
+_ASK_LIST_ITEM = re.compile(r"^(?:[-+*]\s+|(?:\d+|[A-Za-z])[.)）、]\s*)(.+)$")
+_ASK_MULTIPLE = re.compile(r"多[選选]|[複复][選选]|\b(?:multi[- ](?:select|choice)|(?:choose|select) multiple)\b", re.IGNORECASE)
+
+
+def _invited_plain_questions(message: str, answer: str) -> list[dict[str, Any]] | None:
+    """Recover explicitly requested questions and their visible Markdown options."""
     if not _ASK_INVITATION.match(message.strip().replace("问", "問")):
         return None
-    lines = [line.strip() for line in answer.splitlines() if line.strip().endswith(("?", "？"))]
-    if len(lines) != 1 or len(lines[0]) > MAX_PROMPT:
-        return None
-    question = lines[0]
-    header = "提問" if re.search(r"[㐀-鿿]", question) else "Question"
-    return [{"id": "question", "header": header, "question": question, "kind": "text"}]
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    prompts = []
+    for index, line in enumerate(lines):
+        item = _ASK_LIST_ITEM.fullmatch(line)
+        text = (item[1] if item else line).strip("*_").strip()
+        if text.endswith(("?", "？")) and len(text) <= MAX_PROMPT:
+            prompts.append((index, text))
+
+    questions = []
+    for number, (index, prompt) in enumerate(prompts[:MAX_QUESTIONS], start=1):
+        end = prompts[number][0] if number < len(prompts) else len(lines)
+        labels = []
+        for line in lines[index + 1:end]:
+            option = _ASK_LIST_ITEM.fullmatch(line)
+            if option is None:
+                break
+            labels.append(option[1].strip("*_").strip())
+        question: dict[str, Any] = {
+            "id": f"q{number}", "header": "提問" if re.search(r"[㐀-鿿]", prompt) else "Question",
+            "question": prompt, "kind": "text",
+        }
+        if 1 < len(labels) <= MAX_OPTIONS and all(0 < len(label) <= MAX_OPTION_TEXT for label in labels):
+            question["kind"] = "multi_choice" if _ASK_MULTIPLE.search(f"{message}\n{prompt}") else "choice"
+            question["options"] = [{"value": label, "label": label} for label in dict.fromkeys(labels)]
+        questions.append(question)
+    return questions or None
 
 
-def _chat_prompt(message: str, *, ask_enabled: bool = True) -> str:
+def _chat_prompt(message: str, *, ask_enabled: bool = True, question_context: str = "") -> str:
     policy = _CHAT_ASK_INSTRUCTION if ask_enabled else (
         "Interactive Chat questions are disabled for this turn. Reply in ordinary text. "
         "Do not use the native user-question tool or return a chat_ask form."
     )
-    if message.lstrip().startswith(("/", "@goal")):
+    if question_context:
+        message = (
+            "The user has already answered the following questions. Continue using their answers. "
+            "Do not ask these questions again or present their options again. "
+            "If something else is essential, explain what is missing in a normal text reply.\n\n"
+            + question_context
+        )
+    elif message.lstrip().startswith(("/", "@goal")):
         return message
     task_policy = (
         "Handle ordinary chat, skills and Agent requests normally. Do not create or launch Runner Tasks via tools. "
@@ -116,8 +154,6 @@ class ChatAgentService:
         self._active_processes: dict[tuple[str, str, str], subprocess.Popen[str]] = {}
         self._active_native_sessions: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._cancelled_turns: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self._ask_resolution_guard = threading.Lock()
-        self._ask_resolutions: set[tuple[str, str, str, str]] = set()
 
     def turn(
         self,
@@ -132,9 +168,11 @@ class ChatAgentService:
         reasoning: str = "",
         ask_enabled: bool = True,
         request_id: str = "",
+        ask_id: str = "",
+        answers: Any = None,
     ) -> dict[str, Any]:
         text = str(message or "").strip()
-        if not text:
+        if not text and not ask_id:
             raise ValueError("Chat message is empty")
         if mode not in {"read", "auto", "yolo"}:
             raise ValueError("Unsupported Chat mode")
@@ -144,42 +182,28 @@ class ChatAgentService:
         request = str(request_id or "").strip()
         if not request:
             raise ValueError("request_id is required")
-        queued = chat.enqueue_turn(
-            project,
-            session_id,
-            text,
-            request_id=request,
-            backend=agent,
-            model=str(model or "").strip(),
-            mode=mode,
-            reasoning=str(reasoning or "").strip(),
-            ask_enabled=ask_enabled,
-        )
         key = self._turn_key(project, session_id)
         lock = self._lock_for(key)
-        metadata = {
-            "agent": agent,
-            "model": str(model or "").strip(),
-            "mode": mode,
-            "reasoning": str(reasoning or "").strip(),
-        }
-        pending_ask = self._recover_stale_ask(project, chat, session_id)
-        if isinstance(pending_ask, dict) and pending_ask.get("status") == "waiting":
-            return {
-                **queued,
-                **metadata,
-                "status": "waiting_ask",
-                "busy": True,
-                "waiting_ask": True,
-            }
-        if not lock.acquire(blocking=False):
-            return {
-                **queued,
-                **metadata,
-                "status": "queued",
-                "busy": True,
-            }
+        acquired = bool(ask_id) and lock.acquire(blocking=False)
+        if ask_id and not acquired:
+            raise ValueError("Wait for the current Chat reply before submitting an answer")
         try:
+            self._pending_ask(project, chat, session_id)
+            queued = chat.enqueue_turn(
+                project, session_id, text, request_id=request, backend=agent,
+                model=model, mode=mode, reasoning=reasoning, ask_enabled=ask_enabled,
+                ask_id=ask_id, answers=answers,
+            )
+            metadata = {
+                "agent": agent,
+                "model": str(model or "").strip(),
+                "mode": mode,
+                "reasoning": str(reasoning or "").strip(),
+            }
+            if not acquired:
+                acquired = lock.acquire(blocking=False)
+            if not acquired:
+                return {**queued, **metadata, "status": "queued", "busy": True}
             return {
                 **self._drain_locked(project, chat, session_id),
                 **metadata,
@@ -189,7 +213,8 @@ class ChatAgentService:
                 "request_status": queued["request_status"],
             }
         finally:
-            lock.release()
+            if acquired:
+                lock.release()
 
     def drain(
         self,
@@ -198,12 +223,12 @@ class ChatAgentService:
         *,
         session_id: str,
     ) -> dict[str, Any]:
-        pending_ask = self._recover_stale_ask(project, chat, session_id)
+        pending_ask = self._pending_ask(project, chat, session_id)
         if isinstance(pending_ask, dict) and pending_ask.get("status") == "waiting":
             return {
                 **chat.queue(project, session_id),
                 "status": "waiting_ask",
-                "busy": True,
+                "busy": False,
                 "waiting_ask": True,
             }
         key = self._turn_key(project, session_id)
@@ -225,9 +250,9 @@ class ChatAgentService:
         key = self._turn_key(project, session_id)
         lock = self._lock_for(key)
         snapshot = chat.queue(project, session_id)
-        pending_ask = self._recover_stale_ask(project, chat, session_id)
+        pending_ask = self._pending_ask(project, chat, session_id)
         waiting_ask = isinstance(pending_ask, dict) and pending_ask.get("status") == "waiting"
-        busy = lock.locked() or waiting_ask
+        busy = lock.locked()
         dispatching = snapshot["dispatching"]
         with self._turn_guard:
             item_id = dispatching["queue_item_id"] if dispatching else ""
@@ -250,13 +275,11 @@ class ChatAgentService:
         *,
         session_id: str,
     ) -> dict[str, Any]:
-        pending = self._recover_stale_ask(project, chat, session_id)
+        pending = self._pending_ask(project, chat, session_id)
         if isinstance(pending, dict) and pending.get("status") == "waiting":
-            result = self._complete_ask(
-                project, chat, session_id=session_id,
-                ask_id=str(pending["ask_id"]),
+            result = chat.cancel_ask(
+                project, session_id, pending["ask_id"],
                 request_id=f"turn-cancel-{pending['ask_id']}",
-                cancelled=True,
             )
             queue = self.drain(project, chat, session_id=session_id)
             return {**queue, "cancelled": result["ask"]["status"] == "cancelled", "duplicate": result["duplicate"]}
@@ -330,14 +353,6 @@ class ChatAgentService:
             except Exception as exc:
                 self._close_execution(session_key, execution_key)
                 failure = str(exc) or exc.__class__.__name__
-                ask_cleanup_error = self._cancel_failed_turn_native_ask(
-                    project,
-                    chat,
-                    session_id=session_id,
-                    turn_id=str(item["turn_id"]),
-                )
-                if ask_cleanup_error:
-                    failure += f"\nNative Ask cleanup: {ask_cleanup_error}"
                 chat.append_message(
                     project,
                     session_id,
@@ -354,23 +369,7 @@ class ChatAgentService:
                 break
             stopped_activity = self._close_execution(session_key, execution_key)
             was_cancelled = cancelled_during_execution or stopped_activity is not None
-            if not completed and not was_cancelled:
-                return {
-                    **chat.queue(project, session_id),
-                    "status": "waiting_ask",
-                    "busy": True,
-                    "waiting_ask": True,
-                    "processed": processed,
-                    "cancelled": cancelled,
-                    "error": "",
-                }
             if was_cancelled:
-                if not completed:
-                    pending = chat.ask(project, session_id).get("ask")
-                    if pending and pending["turn_id"] == item["turn_id"] and pending["status"] == "waiting":
-                        chat.cancel_ask(
-                            project, session_id, pending["ask_id"], request_id=f"turn-cancel-{pending['ask_id']}",
-                        )
                 if not completed and stopped_activity:
                     preview = str(stopped_activity.get("text") or "").strip()
                     if preview and not _ASK_PREVIEW.match(preview):
@@ -399,10 +398,12 @@ class ChatAgentService:
                 continue
             chat.complete_queue_item(project, session_id, item["queue_item_id"])
             processed.append(item["queue_item_id"])
+        waiting = (chat.ask(project, session_id).get("ask") or {}).get("status") == "waiting"
         return {
             **chat.queue(project, session_id),
-            "status": "error" if failure else "idle",
+            "status": "error" if failure else ("waiting_ask" if waiting else "idle"),
             "busy": False,
+            "waiting_ask": waiting,
             "processed": processed,
             "cancelled": cancelled,
             "error": failure,
@@ -436,20 +437,11 @@ class ChatAgentService:
             "user",
             prompt,
             turn_id=turn_id,
+            ask_reply=item.get("ask_reply"),
         )
-        ask = chat.ask(project, session_id).get("ask")
-        if ask and ask["turn_id"] == turn_id:
-            if ask["status"] == "cancelled":
-                raise ChatTurnCancelled()
-            if ask["status"] in {"waiting", "resolving"}:
-                return False
-        ask_replies = item.get("ask_replies") or []
-        if ask_replies:
-            answers = json.dumps(ask_replies[-1:] if previous_session else ask_replies, ensure_ascii=False)
-            continuation = "Continue the original request using these answers the user submitted:\n" + answers
-            prompt = continuation if previous_session else prompt + "\n\n" + continuation
-        ask_enabled = item.get("ask_enabled", True)
-        prompt = _chat_prompt(prompt, ask_enabled=ask_enabled)
+        submitted_answer = bool(item.get("ask_reply"))
+        ask_enabled = item.get("ask_enabled", True) and not submitted_answer
+        prompt = _chat_prompt(prompt, ask_enabled=ask_enabled, question_context=item.get("question_context", ""))
         features = chat_features(agent, project)
         native_bridge = bool(
             features.ask
@@ -473,9 +465,7 @@ class ChatAgentService:
                     self._active_native_sessions[execution_key] = (agent, native_session)
                 result = self._run_with_native_ask_bridge(
                     project,
-                    chat,
-                    session_id,
-                    item,
+                    ask_enabled=ask_enabled,
                     prompt=prompt,
                     backend=agent,
                     model=model,
@@ -510,8 +500,9 @@ class ChatAgentService:
                     "to start a fresh Agent session."
                 ) from exc
             raise
+        native_questions = result.get("native_questions")
         answer = str(result.get("text") or "").strip()
-        if not answer:
+        if not answer and not native_questions:
             raise RuntimeError("Chat Agent returned an empty response")
         next_session = str(
             result.get("session_id")
@@ -519,24 +510,30 @@ class ChatAgentService:
         ).strip()
         if next_session:
             chat.set_agent_session(project, session_id, agent, next_session)
-        form = chat_ask_envelope(answer)
-        raw_questions = form["questions"] if form is not None else None
-        if form is None and ask_enabled and not ask_replies:
+        form = chat_ask_envelope(answer) if not native_questions else None
+        raw_questions = form["questions"] if form else None
+        if not form and not native_questions and ask_enabled and not item.get("ask_reply"):
             current_ask = chat.ask(project, session_id).get("ask")
             if not current_ask or current_ask["turn_id"] != turn_id:
-                raw_questions = _invited_plain_question(str(item["content"]), answer)
-        if raw_questions is not None:
-            questions = normalize_agent_questions(raw_questions)
+                raw_questions = _invited_plain_questions(str(item["content"]), answer)
+        questions = native_questions if native_questions else (
+            normalize_agent_questions(raw_questions) if raw_questions is not None else None
+        )
+        if questions:
             if ask_enabled:
                 chat.create_ask(
                     project, session_id,
-                    request_id=f"agent-form-{turn_id}-{len(ask_replies)}",
+                    request_id=f"ask-{turn_id}",
                     turn_id=turn_id,
-                    source=MODEL_ASK_SOURCE,
+                    source="native" if native_questions else MODEL_ASK_SOURCE,
                     questions=questions,
+                    activity=result.get("activity"),
                 )
-                return False
-            answer = "\n\n".join(question["prompt"] for question in questions)
+                return True
+            answer = (
+                "The Agent tried to ask again after receiving your answer, so this reply was stopped."
+                if submitted_answer else "\n\n".join(question["prompt"] for question in questions)
+            )
         chat.append_message(
             project,
             session_id,
@@ -561,10 +558,8 @@ class ChatAgentService:
     def _run_with_native_ask_bridge(
         self,
         project: Path,
-        chat: ChatService,
-        session_id: str,
-        item: dict[str, Any],
         *,
+        ask_enabled: bool,
         prompt: str,
         backend: str,
         model: str,
@@ -601,6 +596,7 @@ class ChatAgentService:
         thread.start()
         seen: set[str] = set()
         bridge_error: Exception | None = None
+        question_reply: dict[str, Any] | None = None
         while not done.wait(0.5):
             if self._is_turn_cancelled(execution_key):
                 continue
@@ -620,30 +616,22 @@ class ChatAgentService:
             if not native_request or native_request in seen:
                 continue
             try:
-                if not item.get("ask_enabled", True):
+                if not ask_enabled and not seen:
                     resolve_native_ask(backend, project, native_session, payload, None, cancelled=True)
                     seen.add(native_request)
                     continue
                 questions = normalize_ask_request(backend, payload)
-                ask_request = "native-" + uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    f"{backend}:{native_session}:{native_request}",
-                ).hex
-                published = chat.create_ask(
-                    project,
-                    session_id,
-                    request_id=ask_request,
-                    turn_id=str(item.get("turn_id") or ask_request),
-                    questions=questions,
-                    source="native",
-                    backend=backend,
-                    agent_session_id=native_session,
-                    native_request_id=native_request,
-                )
-                if published.get("deferred"):
-                    continue
-                seen.add(native_request)
+                activity = self._read_activity(project, (backend, native_session))
+                question_reply = {"native_questions": questions, "activity": activity.get("details")}
+                with self._turn_guard:
+                    process = self._active_processes.get(execution_key)
+                if process is not None:
+                    signal_chat_process(process)
+                else:
+                    resolve_native_ask(backend, project, native_session, payload, None, cancelled=True)
+                break
             except Exception as exc:
+                question_reply = None
                 bridge_error = exc
                 try:
                     resolve_native_ask(
@@ -658,9 +646,16 @@ class ChatAgentService:
                     pass
                 seen.add(native_request)
 
+        if question_reply is not None:
+            if not done.wait(CHAT_AGENT_CANCEL_GRACE_SECONDS) and process is not None:
+                signal_chat_process(process, force=True)
+            if not done.wait(CHAT_AGENT_CANCEL_GRACE_SECONDS):
+                raise RuntimeError("Chat Agent did not stop after asking a question")
         thread.join(timeout=1)
         if self._is_turn_cancelled(execution_key):
             raise ChatTurnCancelled()
+        if question_reply is not None:
+            return question_reply
         error = result_box.get("error")
         if isinstance(error, BaseException):
             raise error
@@ -673,257 +668,21 @@ class ChatAgentService:
             raise RuntimeError("Chat Agent returned invalid result")
         return value
 
-    def _resolution_key(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-        request_id: str,
-    ) -> tuple[str, str, str, str]:
-        return (
-            str(project.resolve()),
-            str(session_id),
-            str(ask_id),
-            str(request_id),
-        )
-
-    def _recover_stale_ask(
-        self,
-        project: Path,
-        chat: ChatService,
-        session_id: str,
+    def _pending_ask(
+        self, project: Path, chat: ChatService, session_id: str,
     ) -> dict[str, Any] | None:
         pending = chat.ask(project, session_id).get("ask")
-        if not isinstance(pending, dict):
-            return pending
-        if pending.get("status") == "resolving":
-            context = chat.ask_context(
-                project,
-                session_id,
-                str(pending.get("ask_id") or ""),
+        if pending and pending["status"] == "waiting" and 0 < pending["expires_at"] <= time.time():
+            result = chat.cancel_ask(
+                project, session_id, pending["ask_id"], request_id=f"timeout-{pending['ask_id']}",
             )
-            key = self._resolution_key(
-                project,
-                session_id,
-                context["ask_id"],
-                str(context.get("answer_request_id") or ""),
-            )
-            with self._ask_resolution_guard:
-                active = key in self._ask_resolutions
-            if active:
-                return pending
-            pending = chat.recover_ask_resolution(
-                project,
-                session_id,
-                context["ask_id"],
-            ).get("ask")
-        if (
-            isinstance(pending, dict)
-            and pending.get("status") == "waiting"
-            and float(pending.get("expires_at") or 0.0) > 0.0
-            and float(pending["expires_at"]) <= time.time()
-        ):
-            request_id = f"timeout-{pending['ask_id']}"
-            result = self._complete_ask(
-                project,
-                chat,
-                session_id=session_id,
-                ask_id=str(pending["ask_id"]),
-                request_id=request_id,
-                cancelled=True,
-            )
-            if not result.get("duplicate"):
+            if not result["duplicate"]:
                 chat.append_message(
-                    project,
-                    session_id,
-                    "system",
+                    project, session_id, "system",
                     "Ask timed out; the pending Agent question was cancelled.",
                 )
-            return result.get("ask")
+            return result["ask"]
         return pending
-
-    def _cancel_failed_turn_native_ask(
-        self,
-        project: Path,
-        chat: ChatService,
-        *,
-        session_id: str,
-        turn_id: str,
-    ) -> str:
-        """Cancel only the stale Native Ask owned by a failed Agent turn."""
-        pending = chat.ask(project, session_id).get("ask")
-        if (
-            not isinstance(pending, dict)
-            or pending.get("status") != "waiting"
-            or str(pending.get("turn_id") or "") != str(turn_id or "")
-            or str(pending.get("source") or "") != "native"
-        ):
-            return ""
-
-        ask_id = str(pending.get("ask_id") or "")
-        request_id = f"failed-turn-{ask_id}"
-        try:
-            self._complete_ask(
-                project,
-                chat,
-                session_id=session_id,
-                ask_id=ask_id,
-                request_id=request_id,
-                cancelled=True,
-            )
-            return ""
-        except Exception as native_error:
-            # The owning Agent turn has already failed. If its native bridge died
-            # first, do not leave the durable UI Ask blocking this Chat for hours.
-            current = chat.ask(project, session_id).get("ask")
-            if (
-                not isinstance(current, dict)
-                or str(current.get("ask_id") or "") != ask_id
-                or current.get("status") in {"answered", "cancelled"}
-            ):
-                return ""
-            if current.get("status") != "waiting":
-                return str(native_error)
-            try:
-                chat.cancel_ask(
-                    project,
-                    session_id,
-                    ask_id,
-                    request_id=request_id + "-durable",
-                )
-                return ""
-            except Exception as durable_error:
-                return (
-                    f"{native_error}; durable cancel failed: {durable_error}"
-                )
-
-    def complete_ask(
-        self,
-        project: Path,
-        chat: ChatService,
-        *,
-        session_id: str,
-        ask_id: str,
-        request_id: str,
-        answers: Any = None,
-        cancelled: bool = False,
-    ) -> dict[str, Any]:
-        self._recover_stale_ask(project, chat, session_id)
-        return self._complete_ask(
-            project,
-            chat,
-            session_id=session_id,
-            ask_id=ask_id,
-            request_id=request_id,
-            answers=answers,
-            cancelled=cancelled,
-        )
-
-    def _complete_ask(
-        self,
-        project: Path,
-        chat: ChatService,
-        *,
-        session_id: str,
-        ask_id: str,
-        request_id: str,
-        answers: Any = None,
-        cancelled: bool = False,
-    ) -> dict[str, Any]:
-        key = self._resolution_key(
-            project,
-            session_id,
-            ask_id,
-            request_id,
-        )
-        with self._ask_resolution_guard:
-            owned = key not in self._ask_resolutions
-            if owned:
-                self._ask_resolutions.add(key)
-        try:
-            started = chat.begin_ask_resolution(
-                project,
-                session_id,
-                ask_id,
-                answers,
-                request_id=request_id,
-                cancelled=cancelled,
-            )
-            if started.get("duplicate"):
-                return started
-            stopping = False
-            if cancelled:
-                item = chat.queue(project, session_id).get("dispatching")
-                if item and item["turn_id"] == started["ask"]["turn_id"]:
-                    stopping, _, process = self._mark_turn_cancelled(
-                        project, session_id, queue_item_id=item["queue_item_id"],
-                    )
-                    if process is not None:
-                        signal_chat_process(process)
-            try:
-                self.resolve_ask(
-                    project,
-                    chat,
-                    session_id=session_id,
-                    ask_id=ask_id,
-                    cancelled=cancelled,
-                )
-            except Exception:
-                if not stopping:
-                    chat.abort_ask_resolution(project, session_id, ask_id, request_id=request_id)
-                    raise
-            return chat.finish_ask_resolution(project, session_id, ask_id, request_id=request_id)
-        finally:
-            if owned:
-                with self._ask_resolution_guard:
-                    self._ask_resolutions.discard(key)
-
-    def resolve_ask(
-        self,
-        project: Path,
-        chat: ChatService,
-        *,
-        session_id: str,
-        ask_id: str,
-        cancelled: bool = False,
-    ) -> None:
-        context = chat.ask_context(project, session_id, ask_id)
-        if context.get("source") != "native":
-            return
-        backend = str(context.get("backend") or "").strip()
-        native_session = str(
-            context.get("agent_session_id") or ""
-        ).strip()
-        native_request = str(
-            context.get("native_request_id") or ""
-        ).strip()
-        if not backend or not native_session or not native_request:
-            raise RuntimeError("Native Ask context is incomplete")
-        payload = pending_native_ask(
-            backend,
-            project,
-            native_session,
-        )
-        if not isinstance(payload, dict):
-            if cancelled:
-                return
-            raise RuntimeError(
-                "Native Ask is no longer pending in the Agent service"
-            )
-        if self._native_request_id(payload) != native_request:
-            if cancelled:
-                return
-            raise RuntimeError(
-                "Native Ask request no longer matches the durable Chat state"
-            )
-        resolve_native_ask(
-            backend,
-            project,
-            native_session,
-            payload,
-            context.get("answers"),
-            cancelled=cancelled,
-        )
 
     @staticmethod
     def _turn_key(project: Path, session_id: str) -> tuple[str, str]:

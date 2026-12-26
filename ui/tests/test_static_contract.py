@@ -135,7 +135,6 @@ class StaticContractTests(unittest.TestCase):
             "/api/chat/queue/update",
             "/api/chat/queue/delete",
             "/api/chat/ask",
-            "/api/chat/ask/submit",
             "/api/chat/ask/cancel",
             "/api/chat/task-draft",
             "/api/tasks/validate-draft",

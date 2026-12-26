@@ -34,7 +34,7 @@ Chat state is stored per Project under `.ai-task-runner/ui/chat/`. Message histo
 | Message history | `/api/chat/messages` |
 | Ordinary Agent turn / cancel | `/api/chat/turn`, `/api/chat/turn/cancel` |
 | Queue/status | `/api/chat/queue`, `/api/chat/queue/*` |
-| Ask read/submit/cancel | `/api/chat/ask`, `/api/chat/ask/*` |
+| Read or dismiss the active question | `/api/chat/ask`, `/api/chat/ask/cancel` |
 | Durable event cursor | `/api/chat/events` |
 | TaskDraft generate/update/dismiss | `/api/chat/task-draft*` |
 | TaskDraft validate/create | `/api/tasks/validate-draft`, `/api/tasks/create-from-draft` |
@@ -51,7 +51,11 @@ While a Qwen turn is active, its queue status can include a bounded preview of p
 
 Queue order is intentionally service-owned FIFO. Edit/delete are public operations; there is no reorder endpoint because the product contract does not allow user sorting. Merge preflight/status is returned through the canonical Task Workspace result used by `/api/tasks/merge`; Merge Chat builds its handoff prompt from that same Task result instead of maintaining a duplicate merge-context API. Publish is an explicit, separate result action and is never invoked by the normal Task lifecycle. Workspace cleanup is also explicit and separate: Reset/Rerun archive retained Run history, Cleanup removes only ownership-verified Task/Recovery worktrees and local branches while keeping Task history, and A paused or completed Task can be deleted in one confirmed action. The delete operation first cleans up retained, ownership-verified Task/Recovery worktrees and local branches. If cleanup fails, the Task record remains available for retry. The target branch and Project files stay in place. The Task Editor does not duplicate Workspace policy: `/api/tasks/workspace-options` projects Auto/Main/Isolated availability directly from the canonical backend resolver, including current Main occupancy and the Global concurrent-Main setting.
 
-The Chat composer submits text as the current Ask answer while a question is waiting. Queued turns resume after the Ask is resolved and the active turn completes. The inline Analysis and tools panel stays visible throughout a turn. It expands as the turn starts, shows public summaries and tool results as the Agent shares them, and remains available with the reply.
+An interactive question completes the Agent turn and stays in the transcript as an assistant message with its form. Selecting single or multiple options and submitting sends a normal new user turn through `/api/chat/turn` with `ask_id` and `answers`. The composer also starts a normal turn while a question is waiting. The form remains available for another submission when Chat is idle. The Analysis and tools panel stays with the reply for its own turn.
+
+When the user explicitly asks to be questioned, a plain Agent reply with a question and a Markdown list of choices can also render as an interactive form.
+
+When a form answer starts a turn, the Agent receives the original questions along with the selected answers. The transcript displays the user's answers. Interactive questions are disabled for that reply so an answered question cannot open the same form again.
 
 While preparing a task draft, Chat shows a working indicator. Create and run queues the task and leaves a status card in the open Chat. Create Task saves the task for later. The Tasks page retains the task and its run history after a reload.
 
@@ -71,7 +75,7 @@ Automatic conflict recovery applies to both Main and Worktree tasks once deliver
 - Agent subprocess timeouts are bounded; cancellation unwinds through the canonical backend process runner so child process trees are cleaned up.
 - Client disconnect only stops writing that HTTP response. It does not erase durable Chat state.
 - After restart, an unowned `dispatching` Queue item is recovered to `queued` before drain. A turn whose assistant message is already durable is not sent to the Agent again.
-- An interrupted Ask resolution returns to `waiting`; an expired Ask is durably cancelled. A follow-up native question can appear after an answer is saved. Cancelling the question ends the current turn. Any separate queued messages are processed in order.
+- An expired or dismissed question clears the waiting state and keeps its form in history. Queued messages are processed in order. Question submissions are rejected while the Agent is already running.
 - If a persisted native Agent session no longer exists, Chat reuses the canonical `runner.agent.is_session_invalid_error` classifier and compare-and-clears only that stale session pointer. The failed turn is not replayed automatically because an Agent turn may have tool side effects. The next explicit turn starts fresh.
 
 ## Public projection and sensitive data

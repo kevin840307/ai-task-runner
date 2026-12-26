@@ -600,7 +600,6 @@
   color: var(--text);
   font: inherit;
 }
-.project-chat-ask-error { color: var(--fail, #b42318); font-weight: 650; }
 .project-chat-ask-actions {
   display: flex;
   justify-content: flex-end;
@@ -774,7 +773,7 @@
   font-size: var(--ui-text-body);
   line-height: var(--ui-leading-body);
 }
-#projectChatView :is(.project-chat-message-meta, .project-chat-ask-head > span, .project-chat-ask-option small, .project-chat-ask-error,
+#projectChatView :is(.project-chat-message-meta, .project-chat-ask-head > span, .project-chat-ask-option small,
   .project-chat-suggest-meta, .project-chat-suggest-description) {
   font-size: var(--ui-text-caption);
   line-height: var(--ui-leading-body);

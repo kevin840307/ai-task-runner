@@ -37,9 +37,12 @@ from runner.agent import (
 DEFAULT_CHAT_AGENT_TIMEOUT = DEFAULT_AGENT_TIMEOUT
 
 
-def signal_chat_process(process: subprocess.Popen[str]) -> None:
+def signal_chat_process(process: subprocess.Popen[str], *, force: bool = False) -> None:
     """Ask the Chat subprocess to unwind, with process-tree cleanup as a fallback."""
     if process.poll() is not None:
+        return
+    if force:
+        terminate_process_tree(process)
         return
     try:
         if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT"):

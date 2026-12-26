@@ -18,9 +18,9 @@ from typing import Any
 from chat_activity_schema import public_chat_activity
 
 try:
-    from .chat_ask import MODEL_ASK_SOURCE, normalize_questions, validate_answers
+    from .chat_ask import MODEL_ASK_SOURCE, format_ask_reply, normalize_questions, validate_answers
 except ImportError:  # pragma: no cover - script import compatibility
-    from chat_ask import MODEL_ASK_SOURCE, normalize_questions, validate_answers
+    from chat_ask import MODEL_ASK_SOURCE, format_ask_reply, normalize_questions, validate_answers
 
 CHAT_DIR = ".ai-task-runner/ui/chat"
 STATE_FILE = "state.json"
@@ -174,6 +174,7 @@ class ChatService:
         *,
         turn_id: str = "",
         activity: dict[str, Any] | None = None,
+        ask_reply: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         text = str(content or "")
         if not text.strip():
@@ -186,38 +187,50 @@ class ChatService:
         with self._lock:
             state = self._load(project)
             session = self._require_session(state, session_id)
-            path = self._messages_path(project, session["session_id"])
-            if turn:
-                existing = self._find_turn_message(path, turn, role)
-                if existing is not None:
-                    session["updated_at"] = max(
-                        float(session.get("updated_at") or 0),
-                        float(existing.get("time") or 0),
-                    )
-                    self._write(project, state)
-                    return dict(existing)
-            row = {
-                "message_id": f"msg-{uuid.uuid4().hex}",
-                "role": role,
-                "content": text,
-                "time": time.time(),
-            }
-            if turn:
-                row["turn_id"] = turn
-            details = public_chat_activity(activity) if role == "assistant" else {}
-            if details:
-                row["activity"] = details
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-            session["updated_at"] = row["time"]
-            self._record_event(session, "message_completed", {
-                "message_id": row["message_id"],
-                "role": role,
-                "turn_id": turn,
-            })
+            row = self._append_session_message(project, session, role, text, turn, activity=activity, ask_reply=ask_reply)
             self._write(project, state)
             return dict(row)
+
+    def _append_session_message(
+        self, project: Path, session: dict[str, Any], role: str, text: str, turn: str,
+        *, activity: dict[str, Any] | None = None,
+        ask: dict[str, Any] | None = None, ask_reply: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        path = self._messages_path(project, session["session_id"])
+        existing = (
+            self._find_turn_message(path, turn, role, ask_id=ask["ask_id"] if ask else "")
+            if turn else None
+        )
+        if existing is not None:
+            session["updated_at"] = max(
+                float(session.get("updated_at") or 0), float(existing.get("time") or 0),
+            )
+            return existing
+        row = {
+            "message_id": f"msg-{uuid.uuid4().hex}",
+            "role": role,
+            "content": text,
+            "time": time.time(),
+        }
+        if turn:
+            row["turn_id"] = turn
+        if ask is not None:
+            row["ask"] = {"ask_id": ask["ask_id"], "questions": ask["questions"]}
+        if ask_reply is not None:
+            row["ask_reply"] = ask_reply
+        details = public_chat_activity(activity) if role == "assistant" else {}
+        if details:
+            row["activity"] = details
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        session["updated_at"] = row["time"]
+        self._record_event(session, "message_completed", {
+            "message_id": row["message_id"],
+            "role": role,
+            "turn_id": turn,
+        })
+        return row
 
     def turn_message(
         self,
@@ -306,10 +319,8 @@ class ChatService:
         questions: Any,
         turn_id: str = "",
         source: str = "local",
-        backend: str = "",
-        agent_session_id: str = "",
-        native_request_id: str = "",
         timeout_seconds: float = DEFAULT_ASK_TIMEOUT_SECONDS,
+        activity: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         request = self._request_id(request_id)
         timeout = max(0.0, float(timeout_seconds or 0.0))
@@ -321,27 +332,14 @@ class ChatService:
             state = self._load(project)
             session = self._require_session(state, session_id)
             existing = session.get("ask")
-            if (
-                source == "native"
-                and isinstance(existing, dict)
-                and existing.get("turn_id") == turn
-                and existing.get("status") == "cancelled"
-            ):
-                return {"session_id": session["session_id"], "ask": self._public_ask(existing), "deferred": True}
-            if isinstance(existing, dict) and existing.get("status") in {"waiting", "resolving"}:
+            if isinstance(existing, dict) and existing.get("status") == "waiting":
                 if existing.get("request_id") == request:
                     return {
                         "session_id": session["session_id"],
                         "ask": self._public_ask(existing),
                         "duplicate": True,
                     }
-                if existing["status"] == "resolving" and source == "native":
-                    return {
-                        "session_id": session["session_id"],
-                        "ask": self._public_ask(existing),
-                        "deferred": True,
-                    }
-                raise ValueError("Chat already has a pending Ask")
+                raise ValueError("Chat already has a pending question")
             now = time.time()
             value = {
                 "ask_id": f"ask-{uuid.uuid4().hex}",
@@ -351,16 +349,13 @@ class ChatService:
                 "questions": normalized_questions,
                 "answers": None,
                 "answer_request_id": "",
-                "resolution_kind": "",
                 "source": str(source or "local").strip() or "local",
-                "backend": str(backend or "").strip(),
-                "agent_session_id": str(agent_session_id or "").strip(),
-                "native_request_id": str(native_request_id or "").strip(),
                 "created_at": now,
                 "expires_at": now + timeout if timeout else 0.0,
                 "resolved_at": 0.0,
             }
             session["ask"] = value
+            self._save_question_message(project, session, value, activity=activity)
             session["updated_at"] = now
             self._record_event(session, "ask_requested", {
                 "ask_id": value["ask_id"],
@@ -374,224 +369,52 @@ class ChatService:
                 "duplicate": False,
             }
 
-    def begin_ask_resolution(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-        answers: Any,
-        *,
-        request_id: str,
-        cancelled: bool = False,
-    ) -> dict[str, Any]:
-        request = self._request_id(request_id)
-        with self._lock:
-            state = self._load(project)
-            session = self._require_session(state, session_id)
-            ask = self._require_ask(session, ask_id)
-            terminal = "cancelled" if cancelled else "answered"
-            if ask["status"] == terminal and ask.get("answer_request_id") == request:
-                return {
-                    "session_id": session["session_id"],
-                    "ask": self._public_ask(ask),
-                    "duplicate": True,
-                    "in_flight": False,
-                }
-            if ask["status"] == "resolving":
-                if ask.get("answer_request_id") == request:
-                    return {
-                        "session_id": session["session_id"],
-                        "ask": self._public_ask(ask),
-                        "duplicate": True,
-                        "in_flight": True,
-                    }
-                raise ValueError("Ask resolution is already in progress")
-            if ask["status"] != "waiting":
-                raise ValueError("Ask is no longer waiting for a response")
-            ask["answers"] = None if cancelled else validate_answers(
-                ask["questions"], answers
-            )
-            ask["answer_request_id"] = request
-            ask["resolution_kind"] = "cancel" if cancelled else "answer"
-            ask["status"] = "resolving"
-            session["updated_at"] = time.time()
-            self._write(project, state)
-            return {
-                "session_id": session["session_id"],
-                "ask": self._public_ask(ask),
-                "duplicate": False,
-                "in_flight": True,
-            }
-
-    def finish_ask_resolution(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-        *,
-        request_id: str,
-    ) -> dict[str, Any]:
-        request = self._request_id(request_id)
-        with self._lock:
-            state = self._load(project)
-            session = self._require_session(state, session_id)
-            ask = self._require_ask(session, ask_id)
-            if ask["status"] in {"answered", "cancelled"}:
-                if ask.get("answer_request_id") == request:
-                    return {
-                        "session_id": session["session_id"],
-                        "ask": self._public_ask(ask),
-                        "duplicate": True,
-                    }
-                raise ValueError("Ask has already been resolved")
-            if ask["status"] != "resolving" or ask.get("answer_request_id") != request:
-                raise ValueError("Ask resolution request does not match")
-            ask["status"] = (
-                "cancelled"
-                if ask.get("resolution_kind") == "cancel"
-                else "answered"
-            )
-            if ask["status"] == "answered" and ask["source"] == MODEL_ASK_SOURCE:
-                for item in session["queue"]:
-                    if item["turn_id"] == ask["turn_id"]:
-                        item.setdefault("ask_replies", []).append({
-                            "questions": ask["questions"],
-                            "answers": ask["answers"],
-                        })
-                        break
-            ask["resolved_at"] = time.time()
-            session["updated_at"] = ask["resolved_at"]
-            self._record_event(session, "ask_resolved", {
-                "ask_id": ask["ask_id"],
-                "turn_id": ask["turn_id"],
-                "status": ask["status"],
-            })
-            self._write(project, state)
-            return {
-                "session_id": session["session_id"],
-                "ask": self._public_ask(ask),
-                "duplicate": False,
-            }
-
-    def abort_ask_resolution(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-        *,
-        request_id: str,
-    ) -> dict[str, Any]:
-        request = self._request_id(request_id)
-        with self._lock:
-            state = self._load(project)
-            session = self._require_session(state, session_id)
-            ask = self._require_ask(session, ask_id)
-            if ask["status"] == "resolving" and ask.get("answer_request_id") == request:
-                ask["status"] = "waiting"
-                ask["answers"] = None
-                ask["answer_request_id"] = ""
-                ask["resolution_kind"] = ""
-                session["updated_at"] = time.time()
-                self._write(project, state)
-            return {
-                "session_id": session["session_id"],
-                "ask": self._public_ask(ask),
-            }
-
-    def recover_ask_resolution(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-    ) -> dict[str, Any]:
-        with self._lock:
-            state = self._load(project)
-            session = self._require_session(state, session_id)
-            ask = self._require_ask(session, ask_id)
-            if ask["status"] == "resolving":
-                ask["status"] = "waiting"
-                ask["answers"] = None
-                ask["answer_request_id"] = ""
-                ask["resolution_kind"] = ""
-                session["updated_at"] = time.time()
-                self._write(project, state)
-            return {
-                "session_id": session["session_id"],
-                "ask": self._public_ask(ask),
-            }
-
-    def ask_context(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-    ) -> dict[str, Any]:
-        with self._lock:
-            state = self._load(project)
-            session = self._require_session(state, session_id)
-            ask = self._require_ask(session, ask_id)
-            return {
-                "ask_id": ask["ask_id"],
-                "source": ask.get("source", "local"),
-                "backend": ask.get("backend", ""),
-                "agent_session_id": ask.get("agent_session_id", ""),
-                "native_request_id": ask.get("native_request_id", ""),
-                "turn_id": ask["turn_id"],
-                "status": ask["status"],
-                "answers": ask.get("answers"),
-                "answer_request_id": ask.get("answer_request_id", ""),
-                "resolution_kind": ask.get("resolution_kind", ""),
-            }
-
-    def submit_ask(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-        answers: Any,
-        *,
-        request_id: str,
-    ) -> dict[str, Any]:
-        started = self.begin_ask_resolution(
-            project,
-            session_id,
-            ask_id,
-            answers,
-            request_id=request_id,
+    def _save_question_message(
+        self, project: Path, session: dict[str, Any], ask: dict[str, Any], *,
+        activity: dict[str, Any] | None = None,
+    ) -> None:
+        self._append_session_message(
+            project, session, "assistant",
+            "\n\n".join(question["prompt"] for question in ask["questions"]),
+            ask["turn_id"], ask=ask, activity=activity,
         )
-        if started["duplicate"]:
-            return started
-        return self.finish_ask_resolution(
-            project,
-            session_id,
-            ask_id,
-            request_id=request_id,
+
+    def _close_question(
+        self, project: Path, session: dict[str, Any], ask: dict[str, Any], request: str,
+        *, answers: dict[str, Any] | None = None,
+    ) -> None:
+        # Persist the question for older sessions whose form was only stored as pending state.
+        self._save_question_message(project, session, ask)
+        ask.update(
+            status="answered" if answers is not None else "cancelled",
+            answers=answers,
+            resolved_at=time.time(),
+            answer_request_id=request,
         )
+        session["updated_at"] = ask["resolved_at"]
+        self._record_event(session, "ask_resolved", {
+            "ask_id": ask["ask_id"], "turn_id": ask["turn_id"], "status": ask["status"],
+        })
 
     def cancel_ask(
-        self,
-        project: Path,
-        session_id: str,
-        ask_id: str,
-        *,
-        request_id: str,
+        self, project: Path, session_id: str, ask_id: str, *, request_id: str,
     ) -> dict[str, Any]:
-        started = self.begin_ask_resolution(
-            project,
-            session_id,
-            ask_id,
-            None,
-            request_id=request_id,
-            cancelled=True,
-        )
-        if started["duplicate"]:
-            return started
-        return self.finish_ask_resolution(
-            project,
-            session_id,
-            ask_id,
-            request_id=request_id,
-        )
+        request = self._request_id(request_id)
+        with self._lock:
+            state = self._load(project)
+            session = self._require_session(state, session_id)
+            ask = self._require_ask(session, ask_id)
+            duplicate = ask["status"] == "cancelled" and ask["answer_request_id"] == request
+            if not duplicate:
+                if ask["status"] != "waiting":
+                    raise ValueError("Ask is no longer waiting for a response")
+                self._close_question(project, session, ask, request)
+                self._write(project, state)
+            return {
+                "session_id": session["session_id"],
+                "ask": self._public_ask(ask),
+                "duplicate": duplicate,
+            }
 
     def queue(self, project: Path, session_id: str) -> dict[str, Any]:
         with self._lock:
@@ -611,10 +434,10 @@ class ChatService:
         mode: str = "auto",
         reasoning: str = "",
         ask_enabled: bool = True,
+        ask_id: str = "",
+        answers: Any = None,
     ) -> dict[str, Any]:
         text = str(content or "").strip()
-        if not text:
-            raise ValueError("Chat message is empty")
         request = self._request_id(request_id)
         with self._lock:
             state = self._load(project)
@@ -633,6 +456,27 @@ class ChatService:
                 }
             if len(session["queue"]) >= QUEUE_LIMIT:
                 raise ValueError("Chat Queue is full")
+            ask = session.get("ask")
+            reply = None
+            question_context = ""
+            if ask_id:
+                target = ask if ask and ask["ask_id"] == ask_id else next((
+                    row["ask"] for row in reversed(self.messages(project, session_id)["messages"])
+                    if (row.get("ask") or {}).get("ask_id") == ask_id
+                ), None)
+                if target is None:
+                    raise ValueError("Chat Ask does not exist")
+                validated = validate_answers(target["questions"], answers)
+                text = format_ask_reply(target["questions"], validated)
+                question_context = format_ask_reply(target["questions"], validated, include_prompts=True)
+                reply = {"ask_id": ask_id, "answers": validated}
+            if not text:
+                raise ValueError("Chat message is empty")
+            if ask and ask["status"] == "waiting":
+                answered = reply is not None and ask["ask_id"] == ask_id
+                self._close_question(
+                    project, session, ask, request, answers=reply["answers"] if answered else None,
+                )
             item = {
                 "queue_item_id": f"queue-{uuid.uuid4().hex}",
                 "turn_id": f"turn-{uuid.uuid4().hex}",
@@ -645,6 +489,8 @@ class ChatService:
                 "mode": str(mode or "auto").strip(),
                 "reasoning": str(reasoning or "").strip(),
                 "ask_enabled": ask_enabled,
+                **({"ask_reply": reply} if reply else {}),
+                **({"question_context": question_context} if question_context else {}),
             }
             session["queue"].append(item)
             session["updated_at"] = item["created_at"]
@@ -694,6 +540,8 @@ class ChatService:
         with self._lock:
             state = self._load(project)
             session = self._require_session(state, session_id)
+            if (session.get("ask") or {}).get("status") == "waiting":
+                return None
             for item in session["queue"]:
                 if item["status"] != "queued":
                     continue
@@ -767,6 +615,8 @@ class ChatService:
             if item["status"] != "queued":
                 raise ValueError("Only pending Queue items can be edited")
             item["content"] = text
+            item.pop("ask_reply", None)
+            item.pop("question_context", None)
             session["updated_at"] = time.time()
             self._record_event(session, "queue_updated", {
                 "action": "edited",
@@ -876,12 +726,6 @@ class ChatService:
                 ):
                     raise ValueError("Chat state contains an invalid Queue item")
                 queue_seen.add(queue_item_id)
-                ask_replies = item.get("ask_replies")
-                if ask_replies is not None and not isinstance(ask_replies, list):
-                    raise ValueError("Chat Queue contains invalid Ask replies")
-                legacy_topic = item.get("conversation_topic")
-                if not ask_replies and isinstance(legacy_topic, str) and legacy_topic.strip():
-                    ask_replies = [{"answers": {"topic": legacy_topic}}]
                 queue_rows.append({
                     "queue_item_id": queue_item_id,
                     "turn_id": turn_id,
@@ -894,7 +738,8 @@ class ChatService:
                     "mode": str(item.get("mode") or "auto"),
                     "reasoning": "" if legacy_before_reasoning else str(item.get("reasoning") or ""),
                     "ask_enabled": item.get("ask_enabled") is not False,
-                    **({"ask_replies": ask_replies} if ask_replies else {}),
+                    **({"ask_reply": item["ask_reply"]} if isinstance(item.get("ask_reply"), dict) else {}),
+                    **({"question_context": item["question_context"]} if isinstance(item.get("question_context"), str) else {}),
                 })
             ask = None if legacy_before_ask else self._normalize_ask(row.get("ask"))
             event_seq = 0 if legacy_before_events else self._event_seq(row.get("event_seq"))
@@ -1027,11 +872,10 @@ class ChatService:
             raise ValueError("Chat state contains an invalid Ask")
         questions = normalize_questions(raw.get("questions"))
         answers = None
-        resolution_kind = str(raw.get("resolution_kind") or "")
-        if status == "answered" or (
-            status == "resolving" and resolution_kind == "answer"
-        ):
+        if status == "answered":
             answers = validate_answers(questions, raw.get("answers"))
+        if status == "resolving":
+            status = "waiting"
         return {
             "ask_id": ask_id,
             "request_id": request_id,
@@ -1040,11 +884,7 @@ class ChatService:
             "questions": questions,
             "answers": answers,
             "answer_request_id": str(raw.get("answer_request_id") or ""),
-            "resolution_kind": resolution_kind,
             "source": MODEL_ASK_SOURCE if raw.get("source") == "conversation_starter" else str(raw.get("source") or "local"),
-            "backend": str(raw.get("backend") or ""),
-            "agent_session_id": str(raw.get("agent_session_id") or ""),
-            "native_request_id": str(raw.get("native_request_id") or ""),
             "created_at": float(raw.get("created_at") or 0),
             "expires_at": float(raw.get("expires_at") or 0),
             "resolved_at": float(raw.get("resolved_at") or 0),
@@ -1242,6 +1082,8 @@ class ChatService:
         path: Path,
         turn_id: str,
         role: str,
+        *,
+        ask_id: str = "",
     ) -> dict[str, Any] | None:
         if not path.is_file():
             return None
@@ -1258,6 +1100,7 @@ class ChatService:
                 isinstance(row, dict)
                 and row.get("turn_id") == turn_id
                 and row.get("role") == role
+                and (not ask_id or (row.get("ask") or {}).get("ask_id") == ask_id)
                 and _MESSAGE_ID.fullmatch(str(row.get("message_id") or ""))
             ):
                 return row

@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from contextlib import contextmanager
@@ -494,16 +493,26 @@ def _run_native_ask_roundtrip(
 
     def worker() -> None:
         try:
-            result_box["value"] = service.turn(
-                project,
-                chat,
-                session_id=session_id,
-                message=_ASK_PROMPT,
-                backend=backend,
-                model=model,
-                mode="read",
+            first = service.turn(
+                project, chat, session_id=session_id, message=_ASK_PROMPT,
+                backend=backend, model=model, mode="read",
                 request_id=f"agent-live-ask-turn-{uuid.uuid4().hex}",
             )
+            ask = chat.ask(project, session_id).get("ask")
+            if not ask or ask["source"] != "native" or ask["status"] != "waiting":
+                detail = first.get("error") or first.get("status") or "no turn result"
+                raise RuntimeError(f"live turn ended without a native question: {detail}")
+            if first.get("busy") or first.get("dispatching"):
+                raise RuntimeError("the original Agent turn remained active after asking")
+            second = service.turn(
+                project, chat, session_id=session_id, message="",
+                backend=backend, model=model, mode="read",
+                request_id=f"agent-live-ask-answer-{uuid.uuid4().hex}",
+                ask_id=ask["ask_id"], answers=_answers_for_ask(ask),
+            )
+            if second.get("error") or second["turn_id"] == first["turn_id"]:
+                raise RuntimeError(second.get("error") or "the answer reused the original Chat turn")
+            result_box["ask"] = ask
         except BaseException as exc:
             result_box["error"] = exc
         finally:
@@ -515,52 +524,14 @@ def _run_native_ask_roundtrip(
         daemon=True,
     )
     thread.start()
-    ask: dict[str, Any] | None = None
-    deadline = time.monotonic() + max(1, timeout)
     try:
-        while time.monotonic() < deadline:
-            snapshot = chat.ask(project, session_id).get("ask")
-            if isinstance(snapshot, dict) and snapshot.get("status") == "waiting":
-                ask = snapshot
-                break
-            if done.wait(0.2):
-                break
-
-        if ask is None:
-            if isinstance(result_box.get("error"), BaseException):
-                raise RuntimeError(
-                    f"{backend}: live Native Ask turn failed before asking: "
-                    f"{result_box['error']}"
-                ) from result_box["error"]
-            if done.is_set():
-                result = result_box.get("value") or {}
-                detail = result.get("error") or result.get("status") or "no turn result"
-                raise RuntimeError(f"{backend}: live turn ended without asking: {str(detail)[:500]}")
-            raise RuntimeError(
-                f"{backend}: live Native Ask was not surfaced before timeout"
-            )
-
-        answers = _answers_for_ask(ask)
-        service.complete_ask(
-            project,
-            chat,
-            session_id=session_id,
-            ask_id=str(ask.get("ask_id") or ""),
-            request_id=f"agent-live-ask-answer-{uuid.uuid4().hex}",
-            answers=answers,
-        )
-
-        remaining = max(1.0, deadline - time.monotonic())
-        thread.join(timeout=remaining)
-        if thread.is_alive():
-            raise RuntimeError(
-                f"{backend}: live Native Ask turn did not continue after answer"
-            )
+        if not done.wait(max(1, timeout)):
+            raise RuntimeError(f"{backend}: live Native Ask round trip timed out")
         if isinstance(result_box.get("error"), BaseException):
             raise RuntimeError(
-                f"{backend}: live Native Ask turn failed after answer: "
-                f"{result_box['error']}"
+                f"{backend}: live Native Ask round trip failed: {result_box['error']}"
             ) from result_box["error"]
+        ask = result_box["ask"]
 
         messages = chat.messages(project, session_id).get("messages") or []
         assistant = [

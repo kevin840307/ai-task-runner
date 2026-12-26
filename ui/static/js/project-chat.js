@@ -43,11 +43,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   let editingQueueError = "";
   let messageRows = [];
   let activeAsk = null;
-  let askIndex = 0;
-  let askAnswers = {};
-  let askError = "";
+  const askDrafts = new Map();
   let askVersion = 0;
-  let submittingAsk = null;
+  const submittingAsks = new Set();
   let preferenceAction = Promise.resolve();
 
   const byId = (id) => document.getElementById(id);
@@ -498,7 +496,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const retry = byId("projectChatSuggestRetry");
     if (!panel || !list) return;
     const context = suggestionQuery();
-    if (activeAsk || context === null || byId("projectChatExpandedEditor")?.open) {
+    if (context === null || byId("projectChatExpandedEditor")?.open) {
       panel.hidden = true;
       return;
     }
@@ -677,32 +675,37 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
 
   function renderComposerAction() {
     const input = byId("projectChatInput");
-    const waiting = activeAsk?.status === "waiting";
-    const answering = waiting && submittingAsk?.id === activeAsk.ask_id;
     const hasText = !!input?.value.trim();
     const owner = composerDraftKey();
     const taskOp = taskOperations.get(owner);
     const stoppingDraft = taskOp === "generating" && activeTaskDraftRequests.has(owner);
-    const stopping = stoppingDraft || (!waiting && !taskOp && queueBusy && !hasText);
+    const stopping = stoppingDraft || (!taskOp && queueBusy && !hasText);
     const cancelPending = stoppingDraft
       ? !!activeTaskDraftRequests.get(owner)?.cancelPending
       : turnCancelPending;
     const label = stopping ? tr("actions.stop", "Stop")
-      : waiting ? tr("chat.answer", "Answer")
       : queueBusy ? tr("chat.queue", "Queue") : tr("chat.send", "Send");
     for (const button of [byId("projectChatSendButton"), byId("projectChatExpandedSend")]) {
       if (!button) continue;
-      button.disabled = !project || !activeSessionId || (!!taskOp && !stoppingDraft) || (!stopping && waiting && (!hasText || answering)) || (stopping && cancelPending);
-      button.setAttribute("aria-busy", String(answering || (stopping && cancelPending)));
+      button.disabled = !project || !activeSessionId || (!!taskOp && !stoppingDraft) || (stopping && cancelPending);
+      button.setAttribute("aria-busy", String(stopping && cancelPending));
       button.classList.toggle("danger", stopping);
       button.classList.toggle("primary", !stopping);
       button.textContent = label;
-      button.title = stopping || waiting ? label
+      button.title = stopping ? label
         : queueBusy ? tr("chat.queue_hint", "Queue for next turn (Ctrl+Q)") : tr("chat.send_hint", "Send message");
     }
   }
 
+  function syncAskSubmitButtons() {
+    const blocked = queueBusy || submittingAsks.has(composerDraftKey());
+    byId("projectChatMessages")?.querySelectorAll("[data-ask-submit]").forEach((button) => {
+      button.disabled = blocked || button.dataset.ready !== "true";
+    });
+  }
+
   function renderTurnState() {
+    syncAskSubmitButtons();
     const input = byId("projectChatInput");
     if (!queueBusy) turnCancelPending = false;
     byId("projectChatJumpToAsk").hidden = activeAsk?.status !== "waiting";
@@ -810,13 +813,12 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   function renderChatActivity() {
     const activity = activeActivity?.project === projectPath()
       && activeActivity.session === activeSessionId ? activeActivity : null;
-    const waiting = activeAsk?.status === "waiting";
-    const turn = activity?.turn || activeAsk?.turn_id || "";
+    const turn = activity?.turn || "";
     const replySaved = turn && messageRows.some((row) => row.role === "assistant" && row.turn_id === turn);
-    const live = (queueBusy || waiting) && !replySaved;
+    const live = queueBusy && !replySaved;
     const history = byId("projectChatMessages");
     const height = history.scrollHeight;
-    const follow = !waiting && height - history.scrollTop - history.clientHeight < 96;
+    const follow = height - history.scrollTop - history.clientHeight < 96;
     const panel = byId("projectChatLiveActivity");
     const visibilityChanged = panel.hidden !== !live;
     if (visibilityChanged || panel.dataset.turn !== turn) {
@@ -828,10 +830,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       trackActivityExpansion(panel, turn);
     }
     panel.hidden = !live;
-    panel.classList.toggle("project-chat-working", live && !waiting);
+    panel.classList.toggle("project-chat-working", live);
     if (live) {
-      const status = waiting ? tr("chat.turn_waiting_answer", "Waiting for your answer")
-        : activity?.phase === "thinking" ? tr("chat.turn_thinking", "Agent is analyzing the question")
+      const status = activity?.phase === "thinking" ? tr("chat.turn_thinking", "Agent is analyzing the question")
         : activity?.tool ? trf("chat.turn_using_tool", { tool: activity.tool }, "Agent is using {tool}")
         : activity?.text ? tr("chat.turn_responding", "Writing a reply")
         : tr("chat.turn_working", "Agent is working");
@@ -1413,14 +1414,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
   }
 
-  function currentAskQuestion() {
-    const questions = Array.isArray(activeAsk?.questions) ? activeAsk.questions : [];
-    return questions[askIndex] || null;
-  }
-
-  function askAnswerValid(question) {
-    if (!question) return false;
-    const value = askAnswers[question.question_id];
+  function askAnswerValid(question, value) {
     if (question.kind === "text") return !!String(value || "").trim();
     if (question.kind === "multi_choice") {
       const values = value && typeof value === "object" && Array.isArray(value.values) ? value.values : [];
@@ -1450,15 +1444,19 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     return button;
   }
 
-  function renderAskCard(root) {
-    if (!activeAsk || activeAsk.status !== "waiting") return;
-    const questions = Array.isArray(activeAsk.questions) ? activeAsk.questions : [];
-    const question = currentAskQuestion();
-    if (!question) return;
+  function renderAskCard(ask, answered) {
+    const questions = ask.questions;
+    if (!askDrafts.has(ask.ask_id)) {
+      askDrafts.set(ask.ask_id, { index: 0, answers: { ...answered } });
+    }
+    const draft = askDrafts.get(ask.ask_id);
+    const question = questions[draft.index];
+    const waiting = activeAsk?.ask_id === ask.ask_id;
 
     const card = document.createElement("article");
     card.className = "message project-chat-message assistant project-chat-ask";
-    card.dataset.askId = activeAsk.ask_id;
+    card.dataset.askId = ask.ask_id;
+    card.dataset.askActive = String(waiting);
     card.dataset.questionId = question.question_id;
     card.dataset.questionKind = question.kind;
 
@@ -1466,14 +1464,14 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     head.className = "project-chat-ask-head";
     const heading = document.createElement("div");
     const badge = document.createElement("small");
-    badge.textContent = tr("chat.ask_heading", "Your answer is needed");
+    badge.textContent = waiting ? tr("chat.ask_heading", "Your answer is needed") : tr("chat.ask_history", "Question");
     const title = document.createElement("strong");
     title.textContent = String(question.header || "Question");
     heading.append(badge, title);
     head.append(heading);
     if (questions.length > 1) {
       const progress = document.createElement("span");
-      progress.textContent = String(askIndex + 1) + " / " + String(questions.length);
+      progress.textContent = String(draft.index + 1) + " / " + String(questions.length);
       head.append(progress);
     }
 
@@ -1501,13 +1499,11 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       custom.rows = 2;
       custom.placeholder = tr("chat.ask_other_placeholder", "Type another answer…");
       custom.setAttribute("aria-label", tr("chat.ask_custom_answer", "Custom answer"));
-      const selected = () => askAnswers[question.question_id] || {};
+      const selected = () => draft.answers[question.question_id] || {};
       const setAnswer = (answer) => {
-        askAnswers = { ...askAnswers, [question.question_id]: answer };
-        askError = "";
-        card.querySelector(".project-chat-ask-error")?.remove();
+        draft.answers = { ...draft.answers, [question.question_id]: answer };
         updateChoice();
-        next.disabled = !askAnswerValid(question);
+        updateNext();
       };
       for (const option of question.options || []) {
         const button = askOption(option.label || option.value, option.description, false, () => {
@@ -1549,21 +1545,12 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       input.rows = 3;
       input.placeholder = tr("chat.ask_answer_placeholder", "Type your answer…");
       input.setAttribute("aria-label", tr("chat.ask_text_answer", "Ask text answer"));
-      input.value = String(askAnswers[question.question_id] || "");
+      input.value = String(draft.answers[question.question_id] || "");
       input.oninput = () => {
-        askAnswers = { ...askAnswers, [question.question_id]: input.value };
-        askError = "";
-        card.querySelector(".project-chat-ask-error")?.remove();
-        next.disabled = !askAnswerValid(question);
+        draft.answers = { ...draft.answers, [question.question_id]: input.value };
+        updateNext();
       };
       body.appendChild(input);
-    }
-
-    if (askError) {
-      const error = document.createElement("div");
-      error.className = "project-chat-ask-error";
-      error.textContent = askError;
-      body.appendChild(error);
     }
 
     const actions = document.createElement("div");
@@ -1575,43 +1562,45 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const next = document.createElement("button");
     next.type = "button";
     next.className = "primary project-chat-ask-primary";
-    next.textContent = askIndex + 1 === questions.length ? tr("chat.ask_submit", "Submit") : tr("chat.ask_next", "Next");
-    next.disabled = !askAnswerValid(question);
+    const last = draft.index + 1 === questions.length;
+    next.textContent = last ? tr("chat.ask_submit", "Submit") : tr("chat.ask_next", "Next");
+    if (last) next.dataset.askSubmit = ask.ask_id;
+    function updateNext() {
+      const ready = askAnswerValid(question, draft.answers[question.question_id]);
+      next.dataset.ready = String(ready);
+      next.disabled = !ready || (last && (queueBusy || submittingAsks.has(composerDraftKey())));
+    }
+    updateNext();
     updateChoice?.();
     next.onclick = () => {
-      if (!askAnswerValid(question)) {
-        askError = tr("chat.ask_required", "Answer this question before continuing.");
-        renderMessages();
+      if (last) {
+        void submitAsk(ask, draft);
         return;
       }
-      void advanceAsk();
+      draft.index += 1;
+      renderMessages();
     };
-    actions.append(cancel);
-    if (askIndex > 0) {
+    if (waiting) actions.append(cancel);
+    if (draft.index > 0) {
       const back = document.createElement("button");
       back.type = "button";
       back.textContent = tr("chat.ask_back", "Previous question");
       back.onclick = () => {
-        askIndex -= 1;
-        askError = "";
+        draft.index -= 1;
         renderMessages();
       };
       actions.append(back);
     }
     actions.append(next);
     card.append(head, prompt, body, actions);
-    root.appendChild(card);
+    return card;
   }
 
   function applyAskState(data = {}) {
     const next = data?.ask && data.ask.status === "waiting" ? data.ask : null;
     if (next?.ask_id === activeAsk?.ask_id) return;
     askVersion += 1;
-    askIndex = 0;
-    askAnswers = {};
-    askError = "";
     activeAsk = next;
-    if (next) panelHideSuggestions();
     renderTurnState();
     renderMessages();
   }
@@ -1634,83 +1623,23 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     applyAskState(data);
   }
 
-  function composerAskAnswer(question, text) {
-    if (question.kind === "text") return text;
-    const matchOption = (label) => {
-      const key = label.toLowerCase();
-      return question.options.find(({ value, label }) =>
-        value.toLowerCase() === key || label.toLowerCase() === key)?.value;
-    };
-    const exact = matchOption(text);
-    if (question.kind === "multi_choice") {
-      const values = exact ? [exact] : text.split(/[,，、\n]/).map((part) => matchOption(part.trim()));
-      if (values.every(Boolean)) return { values: [...new Set(values)] };
-      return question.allow_other ? { values: [], other: text } : null;
-    }
-    if (exact) return { value: exact };
-    return question.allow_other ? { other: text } : null;
-  }
-
-  async function advanceAsk() {
-    if (askIndex + 1 < activeAsk.questions.length) {
-      askIndex += 1;
-      askError = "";
-      renderMessages();
-      return true;
-    }
-    return submitAsk();
-  }
-
-  async function submitAsk() {
-    const path = projectPath();
-    const session = activeSessionId;
-    const ask = activeAsk;
-    if (!path || !session || !ask || submittingAsk?.id === ask.ask_id) return false;
-    const request = { id: ask.ask_id };
-    submittingAsk = request;
-    renderComposerAction();
-    const currentSession = () => projectPath() === path && activeSessionId === session;
-    let data;
+  async function submitAsk(ask, draft) {
+    const scope = composerDraftKey();
+    if (queueBusy || submittingAsks.has(scope)) return;
+    submittingAsks.add(scope);
     try {
-      data = await api("/api/chat/ask/submit", {
-        method: "POST",
-        body: JSON.stringify({
-          project: path,
-          session_id: session,
-          ask_id: ask.ask_id,
-          answers: askAnswers,
-          request_id: requestId(),
-        }),
-      });
-    } catch (error) {
-      if (currentSession() && activeAsk?.ask_id === ask.ask_id) {
-        askError = String(error?.message || "Ask submit failed");
-        renderMessages();
-        showError?.(error.message, "Ask submit failed");
-      }
-      return false;
+      await sendChatTurn({ ask_id: ask.ask_id, answers: draft.answers }, () => {});
     } finally {
-      if (submittingAsk === request) {
-        submittingAsk = null;
-        renderComposerAction();
-      }
+      submittingAsks.delete(scope);
+      renderTurnState();
     }
-    if (currentSession()) {
-      if (activeAsk?.ask_id === ask.ask_id) {
-        applyAskState(data);
-        applyQueueState(data);
-      }
-      await Promise.allSettled([refreshMessages(), refreshQueue()]);
-      if (currentSession()) showToast?.("Answer submitted");
-    }
-    return true;
   }
 
   async function cancelAsk() {
     const path = projectPath();
     const session = activeSessionId;
     const ask = activeAsk;
-    if (!path || !session || !ask) return;
+    if (!path || !session || !ask || queueBusy || submittingAsks.has(composerDraftKey())) return;
     try {
       const data = await api("/api/chat/ask/cancel", {
         method: "POST",
@@ -1727,8 +1656,6 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       await Promise.all([refreshMessages(), refreshQueue()]);
       showToast?.("Question cancelled");
     } catch (error) {
-      askError = String(error?.message || "Ask cancel failed");
-      renderMessages();
       showError?.(error.message, "Ask cancel failed");
     }
   }
@@ -1742,20 +1669,41 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const sameScope = renderedMessageScope === scope;
     renderedMessageScope = scope;
     const follow = !sameScope || root.scrollHeight - root.scrollTop - root.clientHeight < 96;
-    const existingAsk = root.querySelector(".project-chat-ask");
-    const askCard = preserveAsk && existingAsk?.dataset.askId === activeAsk?.ask_id ? existingAsk : null;
-    const askTop = askCard?.getBoundingClientRect().top;
+    const activeSelector = activeAsk ? `[data-ask-id="${CSS.escape(activeAsk.ask_id)}"]` : "";
+    const existingAsk = activeSelector ? root.querySelector(activeSelector) : null;
+    const askTop = preserveAsk ? existingAsk?.getBoundingClientRect().top : undefined;
     const stored = new Map();
     root.querySelectorAll(".project-chat-message").forEach((node) => {
-      if (node === askCard) return;
       if (sameScope && !refreshCopy && node.dataset.messageId) stored.set(node.dataset.messageId, node);
       else node.remove();
     });
     const drafts = activeDrafts();
     const livePanel = byId("projectChatLiveActivity");
-    let cursor = empty.nextElementSibling;
+    const replies = new Map();
     for (const message of messageRows) {
-      const snapshot = JSON.stringify(message);
+      if (message.ask_reply) replies.set(message.ask_reply.ask_id, message.ask_reply.answers);
+    }
+    const rowsToRender = [];
+    for (const message of messageRows) {
+      const { ask, ...reply } = message;
+      if (!ask) {
+        rowsToRender.push(message);
+        continue;
+      }
+      const formText = ask.questions.map((question) => question.prompt).join("\n\n");
+      if (reply.content === formText) reply.content = "";
+      if (reply.content || reply.activity) rowsToRender.push(reply);
+      rowsToRender.push({ message_id: ask.ask_id, ask });
+    }
+    if (activeAsk && !messageRows.some((message) => message.ask?.ask_id === activeAsk.ask_id)) {
+      rowsToRender.push({ message_id: activeAsk.ask_id, ask: activeAsk });
+    }
+    let cursor = empty.nextElementSibling;
+    for (const message of rowsToRender) {
+      const ask = message.ask;
+      const snapshot = JSON.stringify(ask ? [
+        message, ask.ask_id === activeAsk?.ask_id, askDrafts.get(ask.ask_id)?.index || 0,
+      ] : message);
       const previous = stored.get(message.message_id);
       stored.delete(message.message_id);
       if (previous?.dataset.snapshot === snapshot) {
@@ -1765,9 +1713,14 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       }
       if (previous === cursor) cursor = cursor.nextElementSibling;
       previous?.remove();
-      const item = document.createElement("article");
+      const item = ask ? renderAskCard(ask, replies.get(ask.ask_id)) : document.createElement("article");
       item.dataset.messageId = message.message_id;
       item.dataset.snapshot = snapshot;
+      if (ask) {
+        root.insertBefore(item, cursor || livePanel);
+        cursor = item.nextElementSibling;
+        continue;
+      }
       const role = ["user", "assistant", "system"].includes(message.role) ? message.role : "assistant";
       item.className = "message project-chat-message " + role + (role === "assistant" ? " project-chat-answer" : "");
       const meta = document.createElement("div");
@@ -1787,19 +1740,19 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       else body.textContent = text;
       item.append(meta);
       addCompletedActivity(message, item);
-      item.append(body);
+      if (text) item.append(body);
       root.insertBefore(item, cursor || livePanel);
       cursor = item.nextElementSibling;
     }
     for (const node of stored.values()) node.remove();
-    for (const draft of drafts) renderTaskDraftCard(draft, root, askCard);
-    if (!askCard) renderAskCard(root);
+    for (const draft of drafts) renderTaskDraftCard(draft, root);
+    syncAskSubmitButtons();
     renderTaskActivity();
     renderChatActivity();
-    if (askCard) {
-      root.scrollTop += askCard.getBoundingClientRect().top - askTop;
+    const nextAsk = activeSelector ? root.querySelector(activeSelector) : null;
+    if (nextAsk && askTop !== undefined) {
+      root.scrollTop += nextAsk.getBoundingClientRect().top - askTop;
     } else {
-      const nextAsk = root.querySelector(".project-chat-ask");
       const sameQuestion = nextAsk && existingAsk?.dataset.askId === nextAsk.dataset.askId
         && existingAsk.dataset.questionId === nextAsk.dataset.questionId;
       if (!sameQuestion && (nextAsk || follow)) requestAnimationFrame(() => {
@@ -2050,25 +2003,6 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const draft = String(input?.value || "");
     const text = draft.trim();
     if (!project || !activeSessionId || !text || taskOperations.has(composerDraftKey())) return;
-    if (activeAsk?.status === "waiting") {
-      const question = currentAskQuestion();
-      if (!question || submittingAsk?.id === activeAsk.ask_id) return;
-      const answer = composerAskAnswer(question, text);
-      if (answer === null) {
-        askError = tr("chat.ask_choose_option", "Enter an option as shown or select it on the question card.");
-        renderMessages();
-        return;
-      }
-      const draftKey = composerDraftKey();
-      askAnswers[question.question_id] = answer;
-      setComposerExpanded(false);
-      setComposerValue("");
-      const revision = composerRevision;
-      if (!await advanceAsk() && composerDraftKey() === draftKey && composerRevision === revision) {
-        setComposerValue(draft);
-      }
-      return;
-    }
     const command = taskCommand(text);
     const askDemo = /^@ask-demo\s*$/i.test(text);
     const draftKey = composerDraftKey();
@@ -2103,9 +2037,19 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       return;
     }
 
+    await sendChatTurn({ message: text }, restoreDraft);
+  }
+
+  async function sendChatTurn(payload, restoreDraft) {
+    const input = byId("projectChatInput");
     const expectedProject = projectPath();
     const expectedSession = activeSessionId;
-    renderPendingUser(text);
+    if (payload.message) renderPendingUser(payload.message);
+    else {
+      const thread = byId("projectChatMessages");
+      if (thread) thread.scrollTop = thread.scrollHeight;
+    }
+    activeActivity = null;
     queueBusy = true;
     renderTurnState();
     try {
@@ -2114,7 +2058,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         body: JSON.stringify({
           project: expectedProject,
           session_id: expectedSession,
-          message: text,
+          ...payload,
           request_id: requestId(),
         }),
       });
@@ -2303,9 +2247,6 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     renderedMessageScope = "";
     messageRows = [];
     activeAsk = null;
-    askIndex = 0;
-    askAnswers = {};
-    askError = "";
     renderPreferences();
     void Promise.all([
       refreshSettingsCatalog(),
@@ -2425,7 +2366,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     byId(id)?.addEventListener("click", () => {
       const owner = composerDraftKey();
       if (taskOperations.get(owner) === "generating" && activeTaskDraftRequests.has(owner)) void cancelTaskDraft();
-      else if (!activeAsk && queueBusy && !byId("projectChatInput")?.value.trim()) void cancelTurn();
+      else if (queueBusy && !byId("projectChatInput")?.value.trim()) void cancelTurn();
       else void sendMessage();
     });
   }
@@ -2436,7 +2377,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     setComposerExpanded(false);
   });
   byId("projectChatJumpToAsk")?.addEventListener("click", () => {
-    const question = byId("projectChatMessages")?.querySelector(".project-chat-ask-prompt");
+    const question = activeAsk && byId("projectChatMessages")?.querySelector(
+      `[data-ask-id="${CSS.escape(activeAsk.ask_id)}"] .project-chat-ask-prompt`,
+    );
     question?.scrollIntoView({ block: "start" });
     question?.focus({ preventScroll: true });
   });
@@ -2491,7 +2434,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
     const input = event.currentTarget;
     const historyKey = event.key === "ArrowUp" || event.key === "ArrowDown";
-    if (!activeAsk && historyKey && !event.isComposing && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+    if (historyKey && !event.isComposing && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
       && (historyOffset !== null || (event.key === "ArrowUp" && !input.value.trim()))) {
       const history = messageRows.filter((message) => message.role === "user" && message.content?.trim());
       if (!history.length) return;
@@ -2505,7 +2448,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
     const panel = byId("projectChatSuggest");
     const values = visibleSuggestions();
-    if (!activeAsk && panel && !panel.hidden && values.length) {
+    if (panel && !panel.hidden && values.length) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const delta = event.key === "ArrowDown" ? 1 : -1;

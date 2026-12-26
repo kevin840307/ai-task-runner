@@ -63,7 +63,7 @@ def _enqueue_browser_chat_message(page, project: Path, session: str, message: st
             const response = await fetch('/api/chat/turn', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body)
+                body: JSON.stringify({...body, fixture_enqueue: true})
             });
             return response.ok;
         }""",
@@ -668,12 +668,34 @@ def _bridge_for(state: UIState):
                         request_id=str(body.get("request_id", "")),
                         turn_id=str(body.get("request_id", "")),
                         questions=demo_questions(),
+                        activity=getattr(state, "_browser_ask_activity", None),
                     )
                 elif path == "/api/chat/turn":
                     session_id = str(body.get("session_id", ""))
                     message = str(body.get("message", ""))
                     pending_ask = state.chat_service.ask(Path(body["project"]), session_id).get("ask")
-                    if isinstance(pending_ask, dict) and pending_ask.get("status") == "waiting":
+                    if body.get("ask_id"):
+                        project = Path(body["project"])
+                        queued = state.chat_service.enqueue_turn(
+                            project, session_id, "", request_id=str(body["request_id"]), backend="qwen",
+                            ask_id=body["ask_id"], answers=body["answers"],
+                        )
+                        item = state.chat_service.claim_next(project, session_id)
+                        state.chat_service.append_message(
+                            project, session_id, "user", item["content"], turn_id=item["turn_id"],
+                            ask_reply=item["ask_reply"],
+                        )
+                        state.chat_service.append_message(
+                            project, session_id, "assistant", "Browser Chat reply", turn_id=item["turn_id"],
+                        )
+                        state.chat_service.complete_queue_item(project, session_id, queued["queue_item_id"])
+                        queues = getattr(state, "_browser_chat_queue", {})
+                        for queued_item in queues.pop(session_id, []):
+                            content = queued_item["content"]
+                            state.chat_service.append_message(project, session_id, "user", content)
+                            state.chat_service.append_message(project, session_id, "assistant", "Browser queued reply · " + content)
+                        data = state.chat_service.queue(project, session_id)
+                    elif body.get("fixture_enqueue") and pending_ask and pending_ask["status"] == "waiting":
                         queues = getattr(state, "_browser_chat_queue", {})
                         queue = queues.setdefault(session_id, [])
                         queue.append({
@@ -683,14 +705,11 @@ def _bridge_for(state: UIState):
                             "status": "queued",
                         })
                         state._browser_chat_queue = queues
-                        busy_map = getattr(state, "_browser_chat_busy", {})
-                        busy_map[session_id] = True
-                        state._browser_chat_busy = busy_map
                         data = {
                             "session_id": session_id,
                             "items": list(queue),
                             "dispatching": None,
-                            "busy": True,
+                            "busy": False,
                             "status": "waiting_ask",
                         }
                     elif (
@@ -740,23 +759,12 @@ def _bridge_for(state: UIState):
                         "cancelled": was_busy,
                         "duplicate": not was_busy,
                     }
-                elif path in {"/api/chat/ask/submit", "/api/chat/ask/cancel"}:
+                elif path == "/api/chat/ask/cancel":
                     session_id = str(body.get("session_id", ""))
-                    if path.endswith("/submit"):
-                        data = state.chat_service.submit_ask(
-                            Path(body["project"]),
-                            session_id,
-                            str(body.get("ask_id", "")),
-                            body.get("answers"),
-                            request_id=str(body.get("request_id", "")),
-                        )
-                    else:
-                        data = state.chat_service.cancel_ask(
-                            Path(body["project"]),
-                            session_id,
-                            str(body.get("ask_id", "")),
-                            request_id=str(body.get("request_id", "")),
-                        )
+                    data = state.chat_service.cancel_ask(
+                        Path(body["project"]), session_id, str(body.get("ask_id", "")),
+                        request_id=str(body.get("request_id", "")),
+                    )
                     queues = getattr(state, "_browser_chat_queue", {})
                     queued = list(queues.get(session_id, []))
                     for item in queued:
@@ -4656,13 +4664,18 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
             assert page.locator("#projectChatView").is_visible()
             assert page.locator("#chatView").is_hidden()
 
+            state._browser_ask_activity = {"tools": [{"name": "ask_user_question", "status": "completed"}]}
             page.fill("#projectChatInput", "@ask-demo")
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('.project-chat-ask') !== null")
             assert page.locator(".project-chat-ask-head").get_by_text("1 / 3").is_visible()
+            ask_card = page.locator(".project-chat-ask")
+            assert ask_card.locator(".project-chat-activity").count() == 0
+            activity = page.locator(".project-chat-answer:has(+ .project-chat-ask) .project-chat-activity")
+            activity.get_by_text("ask_user_question", exact=True).wait_for()
             assert page.locator("#projectChatTurnLabel, #projectChatRunbar").count() == 0
-            assert page.locator("#projectChatSendButton").inner_text() == "Answer"
-            assert page.locator("#projectChatSendButton").is_disabled()
+            assert page.locator("#projectChatSendButton").inner_text() == "Send"
+            assert page.locator("#projectChatSendButton").is_enabled()
             page.click("#projectChatJumpToAsk")
             assert page.locator(".project-chat-ask-prompt").evaluate("prompt => document.activeElement === prompt")
 
@@ -4761,12 +4774,13 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
             page.wait_for_function("document.querySelector('.project-chat-ask-head')?.textContent.includes('2 / 3')")
             page.get_by_role("button", name="Previous question", exact=True).click()
             assert page.locator(".project-chat-ask-input[aria-label='Custom answer']").input_value() == "Custom browser approach"
-            page.fill("#projectChatInput", "Safe")
-            page.click("#projectChatSendButton")
+            option.click()
+            page.get_by_role("button", name="Next", exact=True).click()
             page.get_by_role("button", name="Previous question", exact=True).click()
             assert option.get_attribute("aria-pressed") == "true"
-            page.fill("#projectChatInput", "Custom browser approach")
-            page.click("#projectChatSendButton")
+            page.get_by_role("button", name="Other / custom answer").click()
+            page.fill(".project-chat-ask-input[aria-label='Custom answer']", "Custom browser approach")
+            page.get_by_role("button", name="Next", exact=True).click()
             page.locator(".project-chat-ask-option").filter(has_text="Queue").first.click()
             page.locator(".project-chat-ask-option").filter(has_text="Ask").first.click()
             page.get_by_role("button", name="Other / custom answer").click()
@@ -4774,11 +4788,12 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
             page.get_by_role("button", name="Next", exact=True).click()
             page.wait_for_function("document.querySelector('.project-chat-ask-head')?.textContent.includes('3 / 3')")
             assert page.get_by_role("button", name="Submit", exact=True).is_disabled()
-            page.fill("#projectChatInput", "Browser reason")
-            assert page.locator("#projectChatSendButton").inner_text() == "Answer"
-            page.press("#projectChatInput", "Enter")
-            assert page.locator("#projectChatInput").input_value() == ""
-            page.wait_for_function("document.querySelector('.project-chat-ask') === null")
+            page.fill(".project-chat-ask-input[aria-label='Ask text answer']", "Browser reason")
+            page.get_by_role("button", name="Submit", exact=True).click()
+            page.wait_for_function("document.querySelector('.project-chat-ask[data-ask-active=false]')")
+            saved_card = page.locator(".project-chat-ask[data-ask-active=false]")
+            assert saved_card.get_by_role("button", name="Submit", exact=True).is_enabled()
+            assert saved_card.locator("textarea").input_value() == "Browser reason"
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 0")
             page.wait_for_function("document.querySelector('#projectChatMessages')?.textContent.includes('Browser queued reply · queued while ask 3')")
             queued_replies = page.locator("#projectChatMessages .message.assistant > .message-body").all_inner_texts()
@@ -4796,15 +4811,39 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
                 "other": "Docs",
             }
             assert answered_ask["answers"]["reason"] == "Browser reason"
+            submitted = page.locator("#projectChatMessages .project-chat-message.user .message-body").filter(
+                has_text="Custom browser approach",
+            )
+            assert submitted.count() == 1
+            assert submitted.inner_text().splitlines() == [
+                "1. Approach: Custom browser approach",
+                "2. Features: Queue, Ask, Docs",
+                "3. Reason: Browser reason",
+            ]
+            page.evaluate("""() => {
+                const fetch = window.fetch;
+                window.fetch = async (url, options) => {
+                    if (String(url) === '/api/chat/turn' && JSON.parse(options.body).ask_id) {
+                        await new Promise((resolve) => { window.releaseFormReply = resolve; });
+                    }
+                    return fetch(url, options);
+                };
+            }""")
+            saved_card.get_by_role("button", name="Submit", exact=True).click()
+            page.wait_for_function("typeof window.releaseFormReply === 'function'")
+            assert saved_card.get_by_role("button", name="Submit", exact=True).is_disabled()
+            page.evaluate("window.releaseFormReply()")
+            page.wait_for_function("""Array.from(document.querySelectorAll('#projectChatMessages .user .message-body'))
+                .filter((node) => node.textContent.includes('Custom browser approach')).length === 2""")
 
             # Cancel is explicit and also releases next-turn Queue processing.
             page.fill("#projectChatInput", "@ask-demo")
             page.click("#projectChatSendButton")
-            page.wait_for_function("document.querySelector('.project-chat-ask') !== null")
+            page.wait_for_function("document.querySelector('.project-chat-ask[data-ask-active=true]')")
             _enqueue_browser_chat_message(page, state.repo_root, ask_session, "queued before cancel")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 1")
-            page.locator(".project-chat-ask-actions").get_by_role("button", name="Cancel", exact=True).click()
-            page.wait_for_function("document.querySelector('.project-chat-ask') === null")
+            page.locator(".project-chat-ask[data-ask-active=true]").get_by_role("button", name="Cancel", exact=True).click()
+            page.wait_for_function("document.querySelector('.project-chat-ask[data-ask-active=true]') === null")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 0")
             page.wait_for_function("document.querySelector('#projectChatMessages')?.textContent.includes('Browser queued reply · queued before cancel')")
 
@@ -5307,8 +5346,8 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
                 return bounds.top >= thread.top && bounds.bottom <= thread.bottom;
             }""")
             page.set_viewport_size(desktop_viewport)
-            assert page.locator("#projectChatSendButton").inner_text() in ("回答", "Answer")
-            assert page.locator("#projectChatSendButton").is_disabled()
+            assert page.locator("#projectChatSendButton").inner_text() in ("傳送", "Send")
+            assert page.locator("#projectChatSendButton").is_enabled()
             _enqueue_browser_chat_message(page, root, session, "theme queue item")
             page.wait_for_function("document.querySelectorAll('#projectChatQueueList .project-chat-queue-item').length === 1")
 
@@ -5504,17 +5543,14 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             page.click("#projectChatSettingsClose")
             assert page.locator("#projectChatNewTaskButton").inner_text() == "新增任務"
             page.fill("#projectChatInput", "")
-            assert page.locator("#projectChatSendButton").inner_text() == "回答"
-            assert page.locator("#projectChatSendButton").is_disabled()
+            assert page.locator("#projectChatSendButton").inner_text() == "傳送"
+            assert page.locator("#projectChatSendButton").is_enabled()
             page.fill("#projectChatInput", "回覆問題")
             assert page.locator("#projectChatSendButton").is_enabled()
-            assert page.locator("#projectChatSendButton").inner_text() == "回答"
+            assert page.locator("#projectChatSendButton").inner_text() == "傳送"
             assert page.locator(".project-chat-task-draft-actions").get_by_role("button", name="編輯草稿").is_visible()
             assert page.locator(".project-chat-ask-option").filter(has_text="其他／自行輸入").first.is_visible()
             assert page.locator("#projectChatQueueList .project-chat-queue-item").first.get_by_role("button", name="編輯").is_visible()
-            page.fill("#projectChatInput", "/")
-            assert page.locator("#projectChatSuggest").is_hidden()
-
             page.click("#themeButton")
             page.locator("[data-language-option='en']").click()
             page.wait_for_function("document.documentElement.lang === 'en'")
@@ -5529,8 +5565,8 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             page.click("#projectChatSettingsClose")
             assert page.locator("#projectChatNewTaskButton").inner_text() == "New Task"
             page.fill("#projectChatInput", "")
-            assert page.locator("#projectChatSendButton").inner_text() == "Answer"
-            assert page.locator("#projectChatSendButton").is_disabled()
+            assert page.locator("#projectChatSendButton").inner_text() == "Send"
+            assert page.locator("#projectChatSendButton").is_enabled()
             assert page.locator(".project-chat-task-draft-actions").get_by_role("button", name="Edit Draft").is_visible()
             assert page.locator(".project-chat-ask-option").filter(has_text="Other / custom answer").first.is_visible()
             assert page.locator("#projectChatQueueList .project-chat-queue-item").first.get_by_role("button", name="Edit").is_visible()

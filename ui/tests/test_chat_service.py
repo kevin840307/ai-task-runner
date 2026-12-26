@@ -292,23 +292,18 @@ def test_chat_event_feed_is_durable_cursor_based_and_session_scoped(tmp_path: Pa
         turn_id=queued["turn_id"],
         questions=[{"id": "ok", "question": "Continue?", "options": ["yes", "no"]}],
     )
-    chat.submit_ask(
-        project,
-        first,
-        ask["ask"]["ask_id"],
-        {"ok": "yes"},
-        request_id="events-answer",
-    )
+    chat.cancel_ask(project, first, ask["ask"]["ask_id"], request_id="events-cancel")
     claimed = chat.claim_next(project, first)
     assert claimed is not None
     chat.complete_queue_item(project, first, queued["queue_item_id"])
 
     snapshot = ChatService().events(project, first, after=0)
-    assert snapshot["cursor"] >= 7
+    assert snapshot["cursor"] >= 8
     assert snapshot["reset_required"] is False
     assert [row["type"] for row in snapshot["events"]] == [
         "message_completed",
         "queue_updated",
+        "message_completed",
         "ask_requested",
         "ask_resolved",
         "queue_updated",
@@ -702,9 +697,6 @@ def test_chat_public_projection_excludes_native_transport_session_details(
             "options": ["yes", "no"],
         }],
         source="native",
-        backend="opencode",
-        agent_session_id="private-native-session",
-        native_request_id="private-native-request",
     )
 
     public_payload = json.dumps({
@@ -1218,48 +1210,34 @@ def test_chat_ask_is_durable_session_scoped_and_validated(tmp_path: Path) -> Non
     assert pending["ask_id"] == ask_id
     assert pending["status"] == "waiting"
 
-    try:
-        restarted.submit_ask(
-            project,
-            first,
-            ask_id,
-            {"approach": {"other": ""}, "reason": ""},
-            request_id="answer-1",
+    with pytest.raises(ValueError, match="answer"):
+        restarted.enqueue_turn(
+            project, first, "", ask_id=ask_id, answers={"approach": {"other": ""}, "reason": ""},
+            request_id="answer-1", backend="qwen",
         )
-    except ValueError as exc:
-        assert "answer" in str(exc).lower()
-    else:
-        raise AssertionError("blank Ask answer was accepted")
-
-    answered = restarted.submit_ask(
-        project,
-        first,
-        ask_id,
-        {
+    service = ChatAgentService(project, runner=lambda **_: {"text": "Received"})
+    result = service.turn(
+        project, restarted, session_id=first, message="", ask_id=ask_id,
+        answers={
             "approach": {"other": "Use a narrow compatibility shim"},
             "features": {"values": ["queue", "ask", "queue"], "other": "Native form"},
             "reason": "It limits migration risk",
         },
-        request_id="answer-2",
+        request_id="answer-2", backend="qwen",
     )
-    assert answered["ask"]["status"] == "answered"
-    assert answered["ask"]["answers"]["approach"]["other"] == "Use a narrow compatibility shim"
-    assert answered["ask"]["answers"]["features"] == {
-        "values": ["queue", "ask"],
-        "other": "Native form",
-    }
-    repeated = restarted.submit_ask(
-        project,
-        first,
-        ask_id,
-        {
-            "approach": {"value": "safe"},
-            "reason": "ignored duplicate payload",
-        },
-        request_id="answer-2",
+    assert result["status"] == "idle"
+    answered = restarted.ask(project, first)["ask"]
+    assert answered["status"] == "answered"
+    assert answered["answers"]["features"] == {"values": ["queue", "ask"], "other": "Native form"}
+    rows = ChatService().messages(project, first)["messages"]
+    assert rows[0]["ask"]["ask_id"] == ask_id
+    assert rows[1]["role"] == "user"
+    assert rows[1]["content"] == (
+        "1. Approach: Use a narrow compatibility shim\n"
+        "2. Features: Queue, Ask, Native form\n"
+        "3. Reason: It limits migration risk"
     )
-    assert repeated["duplicate"] is True
-    assert repeated["ask"]["answers"]["approach"]["other"] == "Use a narrow compatibility shim"
+    assert ChatService().messages(project, second)["messages"] == []
 
 
 def test_chat_ask_multi_choice_requires_at_least_one_value_or_custom_answer(tmp_path: Path) -> None:
@@ -1282,12 +1260,9 @@ def test_chat_ask_multi_choice_requires_at_least_one_value_or_custom_answer(tmp_
     question = created["ask"]["questions"][0]
     assert question["kind"] == "multi_choice"
     with pytest.raises(ValueError, match="required"):
-        chat.submit_ask(
-            project,
-            session_id,
-            created["ask"]["ask_id"],
-            {"features": {"values": []}},
-            request_id="multi-empty",
+        chat.enqueue_turn(
+            project, session_id, "", ask_id=created["ask"]["ask_id"], answers={"features": {"values": []}},
+            request_id="multi-empty", backend="qwen",
         )
 
 
@@ -1304,7 +1279,7 @@ def test_same_ask_protocol_is_attached_to_every_message(text: str) -> None:
 
 
 @pytest.mark.parametrize("fence", ["chat_ask", "json"])
-def test_model_ask_form_uses_agent_options_and_resumes_after_restart(tmp_path: Path, monkeypatch, fence) -> None:
+def test_model_ask_form_uses_agent_options_in_next_turn_after_restart(tmp_path: Path, monkeypatch, fence) -> None:
     project = tmp_path
     chat = ChatService()
     session = chat.sessions(project)["active_session_id"]
@@ -1333,20 +1308,28 @@ def test_model_ask_form_uses_agent_options_and_resumes_after_restart(tmp_path: P
     assert ask["questions"][0]["prompt"] == question
     assert [item["label"] for item in ask["questions"][0]["options"]] == ["Markdown", "YAML"]
     assert ask["questions"][0]["allow_other"]
-    assert len(chat.messages(project, session)["messages"]) == 1
+    assert chat.queue(project, session)["dispatching"] is None
+    assert chat.messages(project, session)["messages"][-1]["ask"]["ask_id"] == ask["ask_id"]
 
-    service.complete_ask(
-        project, chat, session_id=session, ask_id=ask["ask_id"], request_id="answer-form",
-        answers={"format": {"other": "Plain text"}},
-    )
     reopened = ChatService()
     resumed = ChatAgentService(project, runner=fake_runner)
-    assert resumed.drain(project, reopened, session_id=session)["status"] == "idle"
-    assert len(messages) == 2
-    continuation, resumed_session = messages[1]
-    assert resumed_session == "saved-agent-session"
-    assert "Plain text" in continuation and text not in continuation
-    assert reopened.turn_message(project, session, result["turn_id"], "assistant")["content"] == "Continuing with the chosen format"
+    new_turn = resumed.turn(
+        project, reopened, session_id=session, backend="qwen", message="",
+        request_id="answer-form", ask_id=ask["ask_id"], answers={"format": {"other": "Plain text"}},
+    )
+    assert new_turn["status"] == "idle"
+    assert new_turn["turn_id"] != result["turn_id"]
+    assert messages == [
+        (_chat_prompt(text), ""),
+        (_chat_prompt("Plain text", ask_enabled=False, question_context=f"Question: {question}\nAnswer: Plain text"),
+         "saved-agent-session"),
+    ]
+    assert [(row["role"], row["content"]) for row in reopened.messages(project, session)["messages"]] == [
+        ("user", text),
+        ("assistant", question),
+        ("user", "Plain text"),
+        ("assistant", "Continuing with the chosen format"),
+    ]
 
 
 def test_disabled_ask_preserves_plain_question_without_opening_form(tmp_path: Path, chat_without_native_ask) -> None:
@@ -1400,7 +1383,41 @@ def test_plain_agent_question_opens_form_only_when_invited(
         assert chat.turn_message(tmp_path, session, result["turn_id"], "assistant")["content"] == question
 
 
-def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(("message", "answer", "kinds", "choices"), [
+    (
+        "問我一個問題讓我選",
+        "我想先確認方向。\n\n**你想先做什麼？**\n\n1. 新增測試\n2. 改善文件\n\n請選一項。",
+        ["choice"], ["新增測試", "改善文件"],
+    ),
+    (
+        "問我一個問題讓我複選",
+        "**你想先做什麼？**\n\n- **新增測試**\n- **改善文件**",
+        ["multi_choice"], ["新增測試", "改善文件"],
+    ),
+    (
+        "問我一個問題",
+        "能否先告訴我：\n\n1. 你想做什麼？\n2. 想先解決哪個問題？",
+        ["text", "text"], [],
+    ),
+])
+def test_invited_plain_questions_keep_visible_choices(
+    tmp_path: Path, chat_without_native_ask, message: str, answer: str,
+    kinds: list[str], choices: list[str],
+) -> None:
+    chat = ChatService()
+    session = chat.sessions(tmp_path)["active_session_id"]
+    service = ChatAgentService(tmp_path, runner=lambda **_: {"text": answer})
+    result = service.turn(
+        tmp_path, chat, session_id=session, backend="qwen", request_id="plain-options", message=message,
+    )
+    assert result["status"] == "waiting_ask"
+    assert not result["busy"]
+    form = chat.messages(tmp_path, session)["messages"][-1]["ask"]
+    assert [question["kind"] for question in form["questions"]] == kinds
+    assert [option["label"] for option in form["questions"][0]["options"]] == choices
+
+
+def test_native_ask_ends_turn_and_answer_uses_new_turn(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
     project.mkdir(parents=True)
@@ -1453,104 +1470,114 @@ def test_native_ask_answer_continues_same_chat_turn(tmp_path: Path, monkeypatch)
 
     monkeypatch.setattr("ui.chat_agent_service.resolve_native_ask", resolve)
 
+    monkeypatch.setattr(
+        "ui.chat_agent_service.chat_activity",
+        lambda *args: {"details": {"tools": [{"name": "ask_user_question", "status": "completed"}]}},
+    )
+
     def fake_runner(**kwargs):
         assert kwargs["session_id"] == "ses-native"
+        if kwargs["prompt"] == _chat_prompt(
+            "Safe", ask_enabled=False, question_context="Question: Choose one\nAnswer: Safe",
+        ):
+            return {"text": "Continued in the next turn", "session_id": "ses-native"}
         assert kwargs["prompt"] == _chat_prompt("問我一個問題，讓我選擇實作方式")
         started.set()
         assert resolved.wait(timeout=4)
-        return {
-            "text": "continued after answer",
-            "session_id": "ses-native",
-            "activity": {"tools": [{"name": "read_file", "status": "completed", "rawOutput": "private output"}]},
-        }
+        return {"text": "This response belongs to the stopped call", "session_id": "ses-native"}
 
     service = ChatAgentService(repo, runner=fake_runner)
-    turn_result: list[dict] = []
-    worker = threading.Thread(
-        target=lambda: turn_result.append(service.turn(
-            project,
-            chat,
-            session_id=session_id,
-            message="問我一個問題，讓我選擇實作方式",
-            backend="opencode",
-            request_id="native-turn-1",
-        )),
-        daemon=True,
+    first = service.turn(
+        project, chat, session_id=session_id, message="問我一個問題，讓我選擇實作方式",
+        backend="opencode", request_id="native-turn-1",
     )
-    worker.start()
-    assert started.wait(timeout=2)
-
-    deadline = __import__("time").monotonic() + 4
-    ask = None
-    while __import__("time").monotonic() < deadline:
-        ask = chat.ask(project, session_id)["ask"]
-        if ask and ask["status"] == "waiting":
-            break
-        __import__("time").sleep(0.05)
-    assert ask is not None
+    ask = chat.ask(project, session_id)["ask"]
     assert ask["source"] == "native"
-    monkeypatch.setattr(
-        "ui.chat_agent_service.chat_activity",
-        lambda backend, root, native_session: {"text": "Public reply", "tool": "read"}
-        if (backend, root, native_session) == ("opencode", project, "ses-native") else {},
-    )
-    assert service.status(project, chat, session_id=session_id)["activity"] == {
-        "text": "Public reply", "tool": "read",
-    }
-
-    completed = service.complete_ask(
-        project,
-        chat,
-        session_id=session_id,
-        ask_id=ask["ask_id"],
-        request_id="native-answer-1",
-        answers={"q1": {"value": "Safe"}},
-    )
-    assert completed["ask"]["status"] == "answered"
-    worker.join(timeout=5)
-    assert not worker.is_alive()
-    assert native_calls == [{
-        "answers": {"q1": {"value": "Safe"}},
-        "cancelled": False,
-    }]
-    assert turn_result[0]["status"] == "idle"
+    assert first["status"] == "waiting_ask"
+    assert first["busy"] is False
+    assert first["dispatching"] is None
+    assert native_calls == [{"answers": None, "cancelled": True}]
     assert service.status(project, chat, session_id=session_id)["activity"] == {}
-    assert [row["content"] for row in chat.messages(project, session_id)["messages"]] == [
-        "問我一個問題，讓我選擇實作方式",
-        "continued after answer",
+
+    second = service.turn(
+        project, chat, session_id=session_id, message="", backend="opencode",
+        request_id="native-answer-1", ask_id=ask["ask_id"], answers={"q1": {"value": "Safe"}},
+    )
+    assert second["turn_id"] != first["turn_id"]
+    rows = chat.messages(project, session_id)["messages"]
+    assert [row["content"] for row in rows] == [
+        "問我一個問題，讓我選擇實作方式", "Choose one", "Safe", "Continued in the next turn",
     ]
-    assert chat.messages(project, session_id)["messages"][-1]["activity"] == {
-        "plan": [], "tools": [{"name": "read_file", "status": "completed"}],
-    }
-    assert chat.agent_session(project, session_id, "opencode") == "ses-native"
+    assert rows[1]["activity"]["tools"][0]["name"] == "ask_user_question"
+    assert not rows[-1].get("activity")
 
 
-def test_next_native_ask_waits_for_previous_resolution(tmp_path: Path) -> None:
+def test_form_answer_stops_agent_that_repeats_native_question(tmp_path: Path, monkeypatch) -> None:
+    chat = ChatService()
+    session = chat.sessions(tmp_path)["active_session_id"]
+    questions = [{"id": "kind", "question": "Which test?", "options": ["Smoke test", "Regression test"]}]
+    ask = chat.create_ask(tmp_path, session, request_id="question", questions=questions)["ask"]
+    rejected = []
+    finished = threading.Event()
+    monkeypatch.setattr(
+        "ui.chat_agent_service.chat_features",
+        lambda *_: ChatFeatureSpec(ask=True, ask_transport="question_api"),
+    )
+    monkeypatch.setattr("ui.chat_agent_service.ensure_native_session", lambda *_: "test-session")
+    monkeypatch.setattr("ui.chat_agent_service.pending_native_ask", lambda *_: {"id": str(len(rejected))})
+    monkeypatch.setattr("ui.chat_agent_service.normalize_ask_request", lambda *_: questions)
+
+    def reject(_backend, _project, _session, payload, _answers, *, cancelled):
+        assert cancelled
+        rejected.append(payload["id"])
+        if len(rejected) == 2:
+            finished.set()
+
+    def runner(**kwargs):
+        assert "Question: Which test?\nAnswer: Smoke test" in kwargs["prompt"]
+        assert finished.wait(timeout=5)
+        return {"text": "The stopped Agent attempted to keep asking."}
+
+    monkeypatch.setattr("ui.chat_agent_service.resolve_native_ask", reject)
+    service = ChatAgentService(tmp_path, runner=runner)
+    result = service.turn(
+        tmp_path, chat, session_id=session, backend="qwen", message="",
+        ask_id=ask["ask_id"], answers={"kind": {"value": "Smoke test"}}, request_id="answer",
+    )
+    assert result["status"] == "idle"
+    assert rejected == ["0", "1"]
+    rows = chat.messages(tmp_path, session)["messages"]
+    assert [row["ask"]["ask_id"] for row in rows if row.get("ask")] == [ask["ask_id"]]
+    assert rows[-2]["content"] == "Smoke test"
+    assert "tried to ask again" in rows[-1]["content"]
+
+
+def test_saved_multi_choice_form_can_be_resubmitted_when_idle(tmp_path: Path) -> None:
     chat = ChatService()
     session_id = chat.sessions(tmp_path)["active_session_id"]
-    questions = [{"id": "choice", "question": "Continue?", "options": ["Yes"]}]
-    first = chat.create_ask(
-        tmp_path, session_id, request_id="first-ask", questions=questions, source="native",
-    )["ask"]
-    chat.begin_ask_resolution(
-        tmp_path, session_id, first["ask_id"], {"choice": {"value": "Yes"}},
-        request_id="first-answer",
-    )
+    question = chat.create_ask(tmp_path, session_id, request_id="form", questions=[
+        {"id": "choices", "question": "Pick any", "kind": "multi_choice", "options": ["A", "B", "C"]},
+    ])["ask"]
+    service = ChatAgentService(tmp_path, runner=lambda **_: {"text": "Received"})
 
-    deferred = chat.create_ask(
-        tmp_path, session_id, request_id="next-ask", questions=questions, source="native",
-    )
-    assert deferred["deferred"] is True
-    assert deferred["ask"]["ask_id"] == first["ask_id"]
-    assert chat.finish_ask_resolution(
-        tmp_path, session_id, first["ask_id"], request_id="first-answer",
-    )["ask"]["status"] == "answered"
+    def submit(request, values):
+        return service.turn(
+            tmp_path, chat, session_id=session_id, message="", backend="qwen",
+            request_id=request, ask_id=question["ask_id"], answers={"choices": {"values": values}},
+        )
 
-    second = chat.create_ask(
-        tmp_path, session_id, request_id="next-ask", questions=questions, source="native",
-    )["ask"]
-    assert second["ask_id"] != first["ask_id"]
-    assert second["status"] == "waiting"
+    with service._lock_for(service._turn_key(tmp_path, session_id)):
+        with pytest.raises(ValueError, match="current Chat reply"):
+            submit("too-soon", ["A"])
+    assert chat.queue(tmp_path, session_id)["items"] == []
+    first = submit("first", ["A", "B"])
+    assert submit("first", ["C"])["duplicate"] is True
+    second = submit("second", ["B", "C"])
+    assert first["turn_id"] != second["turn_id"]
+    rows = ChatService().messages(tmp_path, session_id)["messages"]
+    assert [row["content"] for row in rows] == ["Pick any", "A, B", "Received", "B, C", "Received"]
+    assert rows[0]["ask"]["ask_id"] == question["ask_id"]
+    assert rows[-2]["ask_reply"]["answers"]["choices"]["values"] == ["B", "C"]
 
 
 def test_native_ask_cancel_ends_turn_without_using_backend_continuation(tmp_path: Path, monkeypatch) -> None:
@@ -1626,14 +1653,7 @@ def test_native_ask_cancel_ends_turn_without_using_backend_continuation(tmp_path
         "ui.chat_agent_service.pending_native_ask",
         lambda *args, **kwargs: follow_up if rejected.is_set() else payload,
     )
-    completed = service.complete_ask(
-        project,
-        chat,
-        session_id=session_id,
-        ask_id=ask["ask_id"],
-        request_id="native-cancel-1",
-        cancelled=True,
-    )
+    completed = chat.cancel_ask(project, session_id, ask["ask_id"], request_id="native-cancel-1")
     assert completed["ask"]["status"] == "cancelled"
     worker.join(timeout=5)
     assert not worker.is_alive()
@@ -1642,18 +1662,11 @@ def test_native_ask_cancel_ends_turn_without_using_backend_continuation(tmp_path
     assert chat.queue(project, session_id)["items"] == []
     assert [row["content"] for row in chat.messages(project, session_id)["messages"]] == [
         "Ask then cancel",
-        "Agent turn cancelled.",
+        "Continue?",
     ]
-    late = chat.create_ask(
-        project, session_id, request_id="late-ask", turn_id=ask["turn_id"],
-        questions=[{"id": "late", "header": "Again", "question": "Continue?", "kind": "text"}],
-        source="native",
-    )
-    assert late["deferred"] is True
-    assert late["ask"]["status"] == "cancelled"
 
 
-def test_failed_native_ask_turn_is_cancelled_immediately_and_queue_unblocks(
+def test_native_ask_survives_expected_backend_shutdown_after_capture(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1734,16 +1747,6 @@ def test_failed_native_ask_turn_is_cancelled_immediately_and_queue_unblocks(
     worker.start()
     assert started.wait(timeout=2)
 
-    deadline = time.monotonic() + 4
-    ask = None
-    while time.monotonic() < deadline:
-        ask = chat.ask(project, session_id)["ask"]
-        if ask and ask["status"] == "waiting":
-            break
-        time.sleep(0.05)
-    assert ask is not None
-    assert ask["source"] == "native"
-
     chat.enqueue_turn(
         project,
         session_id,
@@ -1751,16 +1754,17 @@ def test_failed_native_ask_turn_is_cancelled_immediately_and_queue_unblocks(
         request_id="after-failed-native-ask",
         backend="qwen",
     )
+    assert native_cancelled.wait(timeout=3)
     release_failure.set()
     worker.join(timeout=5)
     assert not worker.is_alive()
 
-    assert turn_result[0]["status"] == "error"
-    assert "backend died after asking" in turn_result[0]["error"]
-    assert chat.ask(project, session_id)["ask"]["status"] == "cancelled"
+    assert turn_result[0]["status"] == "waiting_ask"
+    assert chat.ask(project, session_id)["ask"]["status"] == "waiting"
     assert native_cancel_calls == [True]
     assert [row["content"] for row in chat.queue(project, session_id)["items"]] == ["later"]
 
+    service.cancel_turn(project, chat, session_id=session_id)
     drained = service.drain(project, chat, session_id=session_id)
     assert drained["status"] == "idle"
     assert chat.queue(project, session_id)["items"] == []
@@ -1768,159 +1772,6 @@ def test_failed_native_ask_turn_is_cancelled_immediately_and_queue_unblocks(
         "later",
         "later reply",
     ]
-
-
-def test_failed_turn_native_ask_cleanup_falls_back_when_provider_bridge_is_gone(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    repo = tmp_path / "repo"
-    project = repo / "project"
-    project.mkdir(parents=True)
-    chat = ChatService()
-    session_id = chat.sessions(project)["active_session_id"]
-    created = chat.create_ask(
-        project,
-        session_id,
-        request_id="failed-turn-native-fallback",
-        turn_id="turn-failed",
-        questions=[{
-            "id": "q1",
-            "header": "Confirm",
-            "question": "Continue?",
-            "options": ["Yes", "No"],
-        }],
-        source="native",
-        backend="qwen",
-        agent_session_id="ses-native",
-        native_request_id="native-failed",
-    )
-    payload = {
-        "id": "native-failed",
-        "questions": [{
-            "header": "Confirm",
-            "question": "Continue?",
-            "options": [{"label": "Yes"}, {"label": "No"}],
-        }],
-    }
-    monkeypatch.setattr(
-        "ui.chat_agent_service.pending_native_ask",
-        lambda *args, **kwargs: payload,
-    )
-    monkeypatch.setattr(
-        "ui.chat_agent_service.resolve_native_ask",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("provider bridge gone")
-        ),
-    )
-    service = ChatAgentService(repo, runner=lambda **kwargs: {})
-
-    assert service._cancel_failed_turn_native_ask(
-        project,
-        chat,
-        session_id=session_id,
-        turn_id="turn-failed",
-    ) == ""
-    current = chat.ask(project, session_id)["ask"]
-    assert current["ask_id"] == created["ask"]["ask_id"]
-    assert current["status"] == "cancelled"
-
-
-def test_failed_turn_cleanup_does_not_cancel_another_turns_native_ask(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    repo = tmp_path / "repo"
-    project = repo / "project"
-    project.mkdir(parents=True)
-    chat = ChatService()
-    session_id = chat.sessions(project)["active_session_id"]
-    created = chat.create_ask(
-        project,
-        session_id,
-        request_id="other-turn-native-ask",
-        turn_id="turn-other",
-        questions=[{
-            "id": "q1",
-            "header": "Confirm",
-            "question": "Continue?",
-            "options": ["Yes", "No"],
-        }],
-        source="native",
-        backend="qwen",
-        agent_session_id="ses-native",
-        native_request_id="native-other",
-    )
-    monkeypatch.setattr(
-        "ui.chat_agent_service.resolve_native_ask",
-        lambda *args, **kwargs: pytest.fail("another turn Ask must not be resolved"),
-    )
-    service = ChatAgentService(repo, runner=lambda **kwargs: {})
-
-    assert service._cancel_failed_turn_native_ask(
-        project,
-        chat,
-        session_id=session_id,
-        turn_id="turn-failed",
-    ) == ""
-    current = chat.ask(project, session_id)["ask"]
-    assert current["ask_id"] == created["ask"]["ask_id"]
-    assert current["status"] == "waiting"
-
-
-def test_native_ask_transport_failure_rolls_back_to_waiting(tmp_path: Path, monkeypatch) -> None:
-    repo = tmp_path / "repo"
-    project = repo / "project"
-    project.mkdir(parents=True)
-    chat = ChatService()
-    session_id = chat.sessions(project)["active_session_id"]
-    created = chat.create_ask(
-        project,
-        session_id,
-        request_id="native-failure-question",
-        turn_id="native-failure-turn",
-        questions=[{
-            "id": "q1",
-            "header": "Confirm",
-            "question": "Continue?",
-            "options": ["Yes", "No"],
-        }],
-        source="native",
-        backend="opencode",
-        agent_session_id="ses-native",
-        native_request_id="native-failure",
-    )
-    payload = {
-        "id": "native-failure",
-        "sessionID": "ses-native",
-        "questions": [{
-            "header": "Confirm",
-            "question": "Continue?",
-            "options": [{"label": "Yes"}, {"label": "No"}],
-        }],
-    }
-    monkeypatch.setattr(
-        "ui.chat_agent_service.pending_native_ask",
-        lambda *args, **kwargs: payload,
-    )
-    monkeypatch.setattr(
-        "ui.chat_agent_service.resolve_native_ask",
-        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("reply failed")),
-    )
-    service = ChatAgentService(repo, runner=lambda **kwargs: {})
-    with pytest.raises(RuntimeError, match="reply failed"):
-        service.complete_ask(
-            project,
-            chat,
-            session_id=session_id,
-            ask_id=created["ask"]["ask_id"],
-            request_id="native-failure-answer",
-            answers={"q1": {"value": "Yes"}},
-        )
-    restored = chat.ask(project, session_id)["ask"]
-    assert restored["status"] == "waiting"
-    context = chat.ask_context(project, session_id, restored["ask_id"])
-    assert context["answers"] is None
 
 
 def test_chat_ask_cancel_and_http_contract(tmp_path: Path) -> None:
@@ -2006,17 +1857,13 @@ def test_native_ask_http_submit_is_idempotent_and_uses_chat_agent_owner(tmp_path
             "options": ["Yes", "No"],
         }],
         source="native",
-        backend="opencode",
-        agent_session_id="ses-native",
-        native_request_id="native-http-request",
     )
     ask_id = created["ask"]["ask_id"]
-    native_calls: list[tuple[str, bool]] = []
-
-    def fake_resolve(project_arg, chat_arg, *, session_id, ask_id, cancelled=False):
-        native_calls.append((ask_id, cancelled))
-
-    server.state.chat_agent.resolve_ask = fake_resolve
+    calls: list[str] = []
+    server.state.project_preferences.update(project, {"agent": "qwen"})
+    server.state.chat_agent._runner = lambda **kwargs: (
+        calls.append(kwargs["prompt"]) or {"text": "Continuing normally"}
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.port}"
@@ -2029,25 +1876,26 @@ def test_native_ask_http_submit_is_idempotent_and_uses_chat_agent_owner(tmp_path
     }
     try:
         first = _json_request(
-            f"{base}/api/chat/ask/submit",
+            f"{base}/api/chat/turn",
             method="POST",
             body=body,
         )
-        assert first["ask"]["status"] == "answered"
+        assert first["status"] == "idle"
         repeated = _json_request(
-            f"{base}/api/chat/ask/submit",
+            f"{base}/api/chat/turn",
             method="POST",
             body=body,
         )
         assert repeated["duplicate"] is True
-        assert native_calls == [(ask_id, False)]
+        assert calls == [_chat_prompt("Yes", ask_enabled=False, question_context="Question: Continue?\nAnswer: Yes")]
+        assert server.state.chat_service.ask(project, session_id)["ask"]["status"] == "answered"
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
 
 
-def test_waiting_ask_blocks_new_turns_into_session_queue_until_resolved(tmp_path: Path) -> None:
+def test_waiting_ask_allows_new_prompt_in_normal_chat_turn(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     project = repo / "project"
     project.mkdir(parents=True)
@@ -2084,27 +1932,11 @@ def test_waiting_ask_blocks_new_turns_into_session_queue_until_resolved(tmp_path
             mode="auto",
             request_id=f"ask-queued-{index}",
         )
-        assert result["status"] == "waiting_ask"
-        assert result["busy"] is True
-
-    assert calls == []
-    status = service.status(project, chat, session_id=session_id)
-    assert status["busy"] is True
-    assert status["status"] == "waiting_ask"
-    assert [row["content"] for row in chat.queue(project, session_id)["items"]] == [
-        "one", "two", "three",
-    ]
-    ask_id = chat.ask(project, session_id)["ask"]["ask_id"]
-    chat.submit_ask(
-        project,
-        session_id,
-        ask_id,
-        {"confirm": {"value": "yes"}},
-        request_id="ask-answer-1",
-    )
-    drained = service.drain(project, chat, session_id=session_id)
-    assert drained["status"] == "idle"
+        assert result["status"] == "idle"
+        assert result["busy"] is False
     assert calls == ["one", "two", "three"]
+    assert chat.ask(project, session_id)["ask"]["status"] == "cancelled"
+    assert chat.messages(project, session_id)["messages"][0]["ask"]["questions"][0]["prompt"] == "Continue?"
     assert chat.queue(project, session_id)["items"] == []
 
 
@@ -2168,6 +2000,13 @@ def test_waiting_ask_timeout_is_durable_and_unblocks_queue(tmp_path: Path, monke
     project.mkdir(parents=True)
     chat = ChatService()
     session_id = chat.sessions(project)["active_session_id"]
+    chat.enqueue_turn(
+        project,
+        session_id,
+        "queued after timeout",
+        request_id="timeout-queued-turn",
+        backend="qwen",
+    )
     created = chat.create_ask(
         project,
         session_id,
@@ -2180,13 +2019,6 @@ def test_waiting_ask_timeout_is_durable_and_unblocks_queue(tmp_path: Path, monke
             "options": ["yes", "no"],
         }],
         timeout_seconds=0.01,
-    )
-    chat.enqueue_turn(
-        project,
-        session_id,
-        "queued after timeout",
-        request_id="timeout-queued-turn",
-        backend="qwen",
     )
     time.sleep(0.02)
 
@@ -2208,6 +2040,7 @@ def test_waiting_ask_timeout_is_durable_and_unblocks_queue(tmp_path: Path, monke
     assert chat.ask(project, session_id)["ask"]["status"] == "cancelled"
     assert chat.queue(project, session_id)["items"] == []
     assert [row["content"] for row in chat.messages(project, session_id)["messages"]] == [
+        "Continue?",
         "Ask timed out; the pending Agent question was cancelled.",
         "queued after timeout",
         "continued after timeout",
@@ -2235,9 +2068,6 @@ def test_expired_native_ask_cancel_is_idempotent_when_agent_request_is_already_g
             "options": ["yes", "no"],
         }],
         source="native",
-        backend="opencode",
-        agent_session_id="ses-native",
-        native_request_id="native-timeout-request",
         timeout_seconds=0.01,
     )
     time.sleep(0.02)
@@ -2261,11 +2091,15 @@ def test_restart_recovers_unowned_inflight_ask_resolution(tmp_path: Path) -> Non
     project.mkdir(parents=True)
     chat = ChatService()
     session_id = chat.sessions(project)["active_session_id"]
+    original = chat.enqueue_turn(
+        project, session_id, "Old question turn", request_id="original-turn", backend="qwen",
+    )
+    assert chat.claim_next(project, session_id)["turn_id"] == original["turn_id"]
     created = chat.create_ask(
         project,
         session_id,
         request_id="restart-question",
-        turn_id="restart-turn",
+        turn_id=original["turn_id"],
         questions=[{
             "id": "confirm",
             "header": "Confirm",
@@ -2273,22 +2107,29 @@ def test_restart_recovers_unowned_inflight_ask_resolution(tmp_path: Path) -> Non
             "options": ["yes", "no"],
         }],
     )
-    chat.begin_ask_resolution(
-        project,
-        session_id,
-        created["ask"]["ask_id"],
-        {"confirm": {"value": "yes"}},
-        request_id="restart-answer",
-    )
+    path = project / ".ai-task-runner" / "ui" / "chat" / "state.json"
+    old_state = json.loads(path.read_text(encoding="utf-8"))
+    old_state["sessions"][0]["ask"].update(status="resolving", answer_request_id="interrupted")
+    path.write_text(json.dumps(old_state), encoding="utf-8")
+    chat._messages_path(project, session_id).write_text("", encoding="utf-8")
 
-    restarted = ChatAgentService(repo, runner=lambda **kwargs: {})
+    calls = []
+    restarted = ChatAgentService(repo, runner=lambda **kwargs: (
+        calls.append(kwargs["prompt"]) or {"text": "New reply"}
+    ))
     status = restarted.status(project, chat, session_id=session_id)
 
     assert status["status"] == "waiting_ask"
     assert status["waiting_ask"] is True
     restored = chat.ask(project, session_id)["ask"]
     assert restored["status"] == "waiting"
-    assert chat.ask_context(project, session_id, restored["ask_id"])["answer_request_id"] == ""
+    restarted.turn(
+        project, chat, session_id=session_id, message="", ask_id=restored["ask_id"], answers={"confirm": {"value": "yes"}},
+        request_id="restart-answer", backend="qwen",
+    )
+    assert calls == [_chat_prompt("yes", ask_enabled=False, question_context="Question: Continue?\nAnswer: yes")]
+    assert chat.queue(project, session_id)["items"] == []
+    assert chat.messages(project, session_id)["messages"][0]["ask"]["ask_id"] == created["ask"]["ask_id"]
 
 
 def test_chat_agent_tool_uses_shared_timeout_contract(tmp_path: Path, monkeypatch) -> None:
