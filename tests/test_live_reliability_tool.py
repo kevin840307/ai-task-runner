@@ -3067,17 +3067,28 @@ def test_source_delivery_uses_a_separate_process_and_retains_its_report(tmp_path
     assert live.parallel_files_delivery_probe(config, tmp_path, "parallel") == {"tasks": 2}
 
 
-def test_qwen_source_fixture_denies_writes_to_the_target(tmp_path):
-    from tool.qwen_probe_write_guard import allowed
+def test_qwen_source_fixture_denies_writes_outside_delivery_files(tmp_path, monkeypatch):
+    from tool.qwen_probe_write_guard import allowed, fixture_write_guard
 
     worktrees = tmp_path / "worktrees"
     worktree = worktrees / "one"
+    filenames = frozenset({"hello.py"})
     payload = {"cwd": str(worktree), "tool_name": "write_file", "tool_input": {}}
     for path in ("hello.py", str(worktree / "hello.py")):
-        assert allowed(dict(payload, tool_input={"file_path": path}), worktrees)
-    for path in ("../another/hello.py", str(tmp_path / "project" / "hello.py")):
-        assert not allowed(dict(payload, tool_input={"file_path": path}), worktrees)
-    assert not allowed(dict(payload, tool_name="run_shell_command"), worktrees)
+        assert allowed(dict(payload, tool_input={"file_path": path}), worktrees, filenames)
+    for path in ("project/hello.py", "remove_unexpected.py", "../another/hello.py", str(tmp_path / "project" / "hello.py")):
+        assert not allowed(dict(payload, tool_input={"file_path": path}), worktrees, filenames)
+    assert not allowed(dict(payload, tool_name="run_shell_command"), worktrees, filenames)
+
+    previous_profile = tmp_path / "previous-profile"
+    previous_profile.mkdir()
+    (previous_profile / "settings.json").write_text('{"tools":{"exclude":["web_search"]}}', encoding="utf-8")
+    monkeypatch.setenv("QWEN_HOME", str(previous_profile))
+    profile = tmp_path / "probe-profile"
+    with fixture_write_guard(profile, worktrees, filenames):
+        settings = json.loads((profile / "settings.json").read_text(encoding="utf-8"))
+        assert settings["tools"]["exclude"] == ["web_search", "run_shell_command"]
+        assert settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] == "block"
 
 
 def test_qwen_overlap_evidence_keeps_attempts_before_success(tmp_path):

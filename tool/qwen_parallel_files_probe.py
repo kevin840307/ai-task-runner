@@ -182,8 +182,8 @@ def _workflow(assets: Path, item: str, project: Path, evidence: Path, timeout: f
             "ready": {"type": "command", "command": command("ready"), "timeout": 100},
             "implement": {"type": "base", "mode": "write", "actor": "executor", "track_changes": True,
                           "session_policy": "fresh", "timeout": timeout, "prompt": prompt.name,
-                          "instructions": "Edit the requested file directly in the current checkout root. Do not create a nested copy. "
-                                          "Use validation feedback to remove only changes introduced by this task outside that file. "
+                          "instructions": "Use write_file or edit with the requested filename at the checkout root. "
+                                          "Address validation feedback in the requested file. "
                                           "Keep the target checkout untouched. Preserve existing work. Do not use Git."},
             "validate": {"type": "command", "result_kind": "validation", "command": command("check"),
                          "routes": {"fail": "implement"}},
@@ -219,7 +219,8 @@ def _qwen_intervals(workspace: Path, qwen_command: str) -> list[tuple[float, flo
 def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "disjoint") -> dict:
     root.mkdir(parents=True, exist_ok=False)
     project = root / "project"
-    with fixture_write_guard(root / "qwen-profile", root / ".worktrees" / project.name) as writes:
+    filenames = frozenset(filename for filename, _ in CASES[variant].tasks.values())
+    with fixture_write_guard(root / "qwen-profile", root / ".worktrees" / project.name, filenames) as writes:
         report = _run_fixture(root, timeout, qwen_command, variant)
     if not writes["allowed"]:
         raise RuntimeError("Qwen did not use the fixture's write guard")
@@ -271,6 +272,7 @@ def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) ->
         return ui.task_runs.start(project, task["task_id"], request_id=f"start-{item}")
 
     deadline = time.monotonic() + max(180, timeout * 3)
+    started = []
     try:
         with ThreadPoolExecutor(max_workers=len(case.tasks)) as pool:
             started = list(pool.map(start, case.tasks))
@@ -335,6 +337,13 @@ def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) ->
         return report
     finally:
         (root / "start").touch()
+        for row in started:
+            task_id = row["task_id"]
+            try:
+                if ui.tasks.get(project, task_id)["status"] == "ongoing":
+                    ui.task_runs.stop(project, task_id)
+            except Exception as exc:
+                print(f"Could not stop fixture task {task_id}: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

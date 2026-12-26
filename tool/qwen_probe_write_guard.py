@@ -12,7 +12,10 @@ from pathlib import Path
 from runner.agent.qwen import qwen_user_settings_path
 
 
-def allowed(payload: dict, worktrees: Path) -> bool:
+SHELL_TOOL = "run_shell_command"
+
+
+def allowed(payload: dict, worktrees: Path, filenames: frozenset[str]) -> bool:
     if payload.get("tool_name") not in {"write_file", "edit"}:
         return False
     cwd = payload.get("cwd")
@@ -21,11 +24,11 @@ def allowed(payload: dict, worktrees: Path) -> bool:
         return False
     root = Path(cwd).resolve()
     target = (root / file_path).resolve()
-    return root.parent == worktrees.resolve() and target.is_relative_to(root)
+    return root.parent == worktrees.resolve() and target.parent == root and target.name in filenames
 
 
 @contextmanager
-def fixture_write_guard(profile: Path, worktrees: Path):
+def fixture_write_guard(profile: Path, worktrees: Path, filenames: frozenset[str]):
     tally = {"allowed": 0, "denied": 0}
     lock = threading.Lock()
 
@@ -33,7 +36,7 @@ def fixture_write_guard(profile: Path, worktrees: Path):
         def do_POST(self):
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                permitted = 0 < size <= 1024 * 1024 and allowed(json.loads(self.rfile.read(size)), worktrees)
+                permitted = 0 < size <= 1024 * 1024 and allowed(json.loads(self.rfile.read(size)), worktrees, filenames)
             except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
                 permitted = False
             decision = "allow" if permitted else "deny"
@@ -41,7 +44,9 @@ def fixture_write_guard(profile: Path, worktrees: Path):
                 tally["allowed" if permitted else "denied"] += 1
             output = json.dumps({"hookSpecificOutput": {
                 "permissionDecision": decision,
-                "permissionDecisionReason": "Use write_file or edit only in the assigned Worktree.",
+                "permissionDecisionReason": (
+                    "Use write_file or edit only at the Worktree root for: " + ", ".join(sorted(filenames))
+                ),
             }}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -54,6 +59,8 @@ def fixture_write_guard(profile: Path, worktrees: Path):
 
     source = qwen_user_settings_path()
     settings = json.loads(source.read_text(encoding="utf-8-sig")) if source.is_file() else {}
+    tools = settings.setdefault("tools", {})
+    tools["exclude"] = list(dict.fromkeys([*(tools.get("exclude") or []), SHELL_TOOL]))
     previous_home = os.environ.get("QWEN_HOME")
     profile.mkdir()
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -61,7 +68,7 @@ def fixture_write_guard(profile: Path, worktrees: Path):
         settings.setdefault("security", {})["allowedHttpHookUrls"] = [url]
         settings["hooks"] = {
             "PreToolUse": [{
-                "matcher": "write_file|edit|run_shell_command",
+                "matcher": f"write_file|edit|{SHELL_TOOL}",
                 "hooks": [{"type": "http", "url": url, "onFailure": "block"}],
             }],
         }
