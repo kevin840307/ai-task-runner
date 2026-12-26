@@ -3114,7 +3114,7 @@ def test_same_function_validates_both_changes_together(tmp_path, monkeypatch):
     from tool import qwen_parallel_files_probe as probe
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(probe, "_git", lambda _project, *args: "commit")
+    monkeypatch.setattr(probe, "_git", lambda _project, *args: "" if args[0] == "status" else "commit")
     source = tmp_path / "shared.py"
     source.write_text('def format_values(values):\n    return ", ".join(value.strip() for value in values if value.strip())\n')
     args = (str(tmp_path), str(tmp_path), "same-file-same-function")
