@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 
 import yaml
@@ -181,8 +182,10 @@ def _workflow(assets: Path, item: str, project: Path, evidence: Path, timeout: f
     return path
 
 
-def _qwen_interval(workspace: Path, qwen_command: str) -> tuple[float, float]:
+def _qwen_intervals(workspace: Path, qwen_command: str) -> list[tuple[float, float]]:
     started = {}
+    intervals = []
+    succeeded = False
     log = workspace / ".ai-task-runner" / "log.txt"
     for line in log.read_text(encoding="utf-8").splitlines():
         try:
@@ -194,9 +197,12 @@ def _qwen_interval(workspace: Path, qwen_command: str) -> tuple[float, float]:
         pid = event.get("pid")
         if event.get("type") == "runner.process.start":
             started[pid] = float(event["timestamp"])
-        elif event.get("type") == "runner.process.exit" and pid in started and event.get("return_code") == 0:
-            return started[pid], float(event["timestamp"])
-    raise RuntimeError(f"No successful Qwen CLI process recorded in {workspace}")
+        elif event.get("type") == "runner.process.exit" and pid in started:
+            intervals.append((started.pop(pid), float(event["timestamp"])))
+            succeeded |= event.get("return_code") == 0
+    if not succeeded:
+        raise RuntimeError(f"No successful Qwen CLI process recorded in {workspace}")
+    return intervals
 
 
 def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "disjoint") -> dict:
@@ -302,8 +308,11 @@ def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) ->
         commits = _git(project, "rev-list", "--merges", f"{base_sha}..HEAD").splitlines()
         if files != sorted({spec[0] for spec in case.tasks.values()}) or len(commits) != len(case.tasks):
             raise RuntimeError(f"Unexpected delivery diff or merge history: {files}, {commits}")
-        intervals = [_qwen_interval(Path(ws["project_root"]), qwen_command) for ws in workspaces]
-        overlap = min(end for _, end in intervals) - max(begin for begin, _ in intervals)
+        attempts = [_qwen_intervals(Path(ws["project_root"]), qwen_command) for ws in workspaces]
+        overlap = max(
+            min(end for _, end in intervals) - max(begin for begin, _ in intervals)
+            for intervals in product(*attempts)
+        )
         if overlap <= 0:
             raise RuntimeError("Qwen CLI processes did not overlap")
         for item, row in zip(case.tasks, started, strict=True):

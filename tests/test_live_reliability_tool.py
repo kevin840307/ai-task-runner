@@ -3065,6 +3065,25 @@ def test_qwen_source_fixture_denies_writes_to_the_target(tmp_path):
     assert not allowed(dict(payload, tool_name="run_shell_command"), worktrees)
 
 
+def test_qwen_overlap_evidence_keeps_attempts_before_success(tmp_path):
+    from tool.qwen_parallel_files_probe import _qwen_intervals
+
+    work = tmp_path / ".ai-task-runner"
+    work.mkdir()
+    events = [
+        ("start", 1, 1, None),
+        ("exit", 1, 5, 1),
+        ("start", 2, 6, None),
+        ("exit", 2, 8, 0),
+    ]
+    (work / "log.txt").write_text("\n".join(
+        json.dumps({"type": f"runner.process.{event}", "pid": pid, "timestamp": timestamp,
+                    "return_code": code, "command": "qwen.cmd"})
+        for event, pid, timestamp, code in events
+    ), encoding="utf-8")
+    assert _qwen_intervals(tmp_path, "qwen.cmd") == [(1, 5), (6, 8)]
+
+
 def test_same_function_validates_both_changes_together(tmp_path, monkeypatch):
     from tool import qwen_parallel_files_probe as probe
 

@@ -78,3 +78,4 @@ def fixture_write_guard(profile: Path, worktrees: Path):
                 os.environ.pop("QWEN_HOME", None)
             else:
                 os.environ["QWEN_HOME"] = previous_home
+            (profile.parent / "write-guard.json").write_text(json.dumps(tally), encoding="utf-8")
