@@ -26,6 +26,8 @@ Chat sessions, messages, turns, Queue items, Ask requests, and TaskDrafts use ba
 
 Chat state is stored per Project under `.ai-task-runner/ui/chat/`. Message history is separate from Runner Task history.
 
+An unnamed Chat uses its first saved user message as its title. An explicit name takes precedence.
+
 ## Main HTTP surfaces
 
 | Capability | Surface |

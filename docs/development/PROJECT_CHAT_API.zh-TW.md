@@ -26,6 +26,8 @@ Chat session、message、turn、Queue item、Ask request、TaskDraft 都使用 B
 
 Chat state 依 Project 儲存在 `.ai-task-runner/ui/chat/`。Message history 與 Runner Task history 分開。
 
+未命名的 Chat 會以第一則已儲存的使用者訊息作為標題。手動指定的名稱優先。
+
 ## 主要 HTTP surfaces
 
 | 能力 | Surface |

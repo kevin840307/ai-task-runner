@@ -7,6 +7,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,6 +72,45 @@ def test_project_chat_sessions_are_durable_and_separate_from_runner_history(tmp_
     assert snapshot["active_session_id"] == second_id
     assert len(snapshot["sessions"]) == 2
     assert restarted.messages(project, second_id)["messages"][0]["content"] == "separate session"
+
+
+def test_chat_title_uses_first_user_prompt_until_manually_named(tmp_path: Path) -> None:
+    chat = ChatService()
+    session_id = chat.sessions(tmp_path)["active_session_id"]
+    chat.append_message(tmp_path, session_id, "assistant", "An opening question?")
+    assert chat.messages(tmp_path, session_id)["title"] == "New Chat"
+    chat.append_message(tmp_path, session_id, "user", "First\n\n  prompt")
+    chat.append_message(tmp_path, session_id, "user", "Second prompt")
+    assert ChatService().messages(tmp_path, session_id)["title"] == "First prompt"
+    chat.rename_session(tmp_path, session_id, "New Chat")
+    chat.append_message(tmp_path, session_id, "user", "Later prompt")
+    assert ChatService().messages(tmp_path, session_id)["title"] == "New Chat"
+
+    named = chat.create_session(tmp_path, title="Manual name", request_id="named")["session_id"]
+    chat.append_message(tmp_path, named, "user", "Regular prompt")
+    assert chat.messages(tmp_path, named)["title"] == "Manual name"
+
+
+def test_chat_legacy_default_title_is_backfilled_from_first_prompt(tmp_path: Path) -> None:
+    chat = ChatService()
+    session_id = chat.sessions(tmp_path)["active_session_id"]
+    chat.append_message(tmp_path, session_id, "user", "長" * 100)
+    path = tmp_path / ".ai-task-runner" / "ui" / "chat" / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    del state["sessions"][0]["title_pending"]
+    state["sessions"][0]["title"] = "New Chat"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    assert ChatService().sessions(tmp_path)["sessions"][0]["title"] == "長" * 79 + "…"
+
+
+def test_chat_activity_only_reads_the_current_native_process(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "ui.chat_agent_service.chat_activity", lambda *_: {"owner_pid": 10, "text": "Native reply"},
+    )
+    native = ("qwen", "resumed-session")
+    assert ChatAgentService._read_activity(tmp_path, native, SimpleNamespace(pid=11)) == {}
+    assert ChatAgentService._read_activity(tmp_path, native, None) == {}
+    assert ChatAgentService._read_activity(tmp_path, native, SimpleNamespace(pid=10)) == {"text": "Native reply"}
 
 
 def test_chat_server_reopen_does_not_touch_runner_runtime_state(tmp_path: Path) -> None:

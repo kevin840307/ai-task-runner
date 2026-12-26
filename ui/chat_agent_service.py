@@ -258,8 +258,9 @@ class ChatAgentService:
             item_id = dispatching["queue_item_id"] if dispatching else ""
             execution_key = (*key, item_id)
             active_native = self._active_native_sessions.get(execution_key)
+            process = self._active_processes.get(execution_key)
             cancelled_activity = self._cancelled_turns.get(execution_key)
-        activity = cancelled_activity if cancelled_activity is not None else self._read_activity(project, active_native)
+        activity = cancelled_activity if cancelled_activity is not None else self._read_activity(project, active_native, process)
         return {
             **snapshot,
             "activity": activity,
@@ -305,18 +306,25 @@ class ChatAgentService:
                 return False, False, None
             execution_key = (*key, active_id)
             duplicate = execution_key in self._cancelled_turns
+            process = self._active_processes.get(execution_key)
             if not duplicate:
                 native = self._active_native_sessions.get(execution_key)
-                self._cancelled_turns[execution_key] = self._read_activity(project, native)
-            return True, duplicate, self._active_processes.get(execution_key)
+                self._cancelled_turns[execution_key] = self._read_activity(project, native, process)
+            return True, duplicate, process
 
     @staticmethod
-    def _read_activity(project: Path, native: tuple[str, str] | None) -> dict[str, Any]:
+    def _read_activity(
+        project: Path, native: tuple[str, str] | None, process: subprocess.Popen[str] | None,
+    ) -> dict[str, Any]:
         if not native:
             return {}
         try:
             backend, session = native
-            return chat_activity(backend, project, session)
+            activity = dict(chat_activity(backend, project, session))
+            owner_pid = activity.pop("owner_pid", None)
+            if owner_pid is not None and owner_pid != getattr(process, "pid", None):
+                return {}
+            return activity
         except Exception:
             # Visibility failures must never prevent stopping the Agent.
             return {}
@@ -621,10 +629,10 @@ class ChatAgentService:
                     seen.add(native_request)
                     continue
                 questions = normalize_ask_request(backend, payload)
-                activity = self._read_activity(project, (backend, native_session))
-                question_reply = {"native_questions": questions, "activity": activity.get("details")}
                 with self._turn_guard:
                     process = self._active_processes.get(execution_key)
+                activity = self._read_activity(project, (backend, native_session), process)
+                question_reply = {"native_questions": questions, "activity": activity.get("details")}
                 if process is not None:
                     signal_chat_process(process)
                 else:

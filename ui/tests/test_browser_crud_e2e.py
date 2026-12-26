@@ -687,6 +687,7 @@ def _bridge_for(state: UIState):
                         )
                         state.chat_service.append_message(
                             project, session_id, "assistant", "Browser Chat reply", turn_id=item["turn_id"],
+                            activity=getattr(state, "_browser_ask_reply_activity", None),
                         )
                         state.chat_service.complete_queue_item(project, session_id, queued["queue_item_id"])
                         queues = getattr(state, "_browser_chat_queue", {})
@@ -4664,7 +4665,11 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
             assert page.locator("#projectChatView").is_visible()
             assert page.locator("#chatView").is_hidden()
 
-            state._browser_ask_activity = {"tools": [{"name": "ask_user_question", "status": "completed"}]}
+            state._browser_ask_activity = {"tools": [{"name": "ask_user_question", "status": "pending"}]}
+            state._browser_ask_reply_activity = {"tools": [
+                {"name": "ask_user_question", "status": "failed"},
+                {"name": "read_file", "status": "failed"},
+            ]}
             page.fill("#projectChatInput", "@ask-demo")
             page.click("#projectChatSendButton")
             page.wait_for_function("document.querySelector('.project-chat-ask') !== null")
@@ -4672,7 +4677,7 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
             ask_card = page.locator(".project-chat-ask")
             assert ask_card.locator(".project-chat-activity").count() == 0
             activity = page.locator(".project-chat-answer:has(+ .project-chat-ask) .project-chat-activity")
-            activity.get_by_text("ask_user_question", exact=True).wait_for()
+            activity.locator("li[data-status='completed']").get_by_text("ask_user_question", exact=True).wait_for()
             assert page.locator("#projectChatTurnLabel, #projectChatRunbar").count() == 0
             assert page.locator("#projectChatSendButton").inner_text() == "Send"
             assert page.locator("#projectChatSendButton").is_enabled()
@@ -4820,6 +4825,11 @@ def test_browser_workflow_settings_manager_and_prompt_crud(monkeypatch) -> None:
                 "2. Features: Queue, Ask, Docs",
                 "3. Reason: Browser reason",
             ]
+            reply_activity = page.locator(".project-chat-activity").filter(
+                has=page.locator("li[data-status='skipped']").get_by_text("ask_user_question", exact=True),
+            )
+            assert reply_activity.locator("li[data-status='skipped']").get_by_text("Skipped", exact=True).is_visible()
+            assert reply_activity.locator("li[data-status='failed']").get_by_text("read_file", exact=True).is_visible()
             page.evaluate("""() => {
                 const fetch = window.fetch;
                 window.fetch = async (url, options) => {
@@ -5239,7 +5249,11 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
             assert page.locator("#projectChatTurnLabel, #projectChatRunbar").count() == 0
             assert page.locator("#projectChatLiveReply").is_hidden()
             activity_panel = page.locator("#projectChatLiveActivity")
+            assert activity_panel.is_hidden()
+            state.chat_service.append_message(root, session, "user", "Check the project", turn_id=turn)
             activity_panel.get_by_text("Agent is working", exact=False).wait_for()
+            assert activity_panel.evaluate("panel => panel.previousElementSibling.matches('.project-chat-message.user')")
+            assert page.locator("#projectChatSessionSelect option:checked").inner_text() == "Check the project"
             assert "project-chat-working" in activity_panel.get_attribute("class")
             assert activity_panel.locator("summary").evaluate(
                 "el => getComputedStyle(el, '::after').animationName"

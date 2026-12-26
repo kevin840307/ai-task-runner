@@ -1539,6 +1539,8 @@ class QwenBackend(BaseBackend):
             "text": str(activity.get("text") or "")[-4096:],
             "tool": str(activity.get("tool") or "")[:40],
         }
+        if type(bridge.get("ownerPid")) is int:
+            result["owner_pid"] = bridge["ownerPid"]
         if activity.get("phase") == "thinking":
             result["phase"] = "thinking"
         details = public_chat_activity(bridge.get("details"))

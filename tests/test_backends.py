@@ -1,5 +1,6 @@
-import sys
 import json
+import os
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -1749,7 +1750,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
             },
         }
         assert QwenBackend.chat_activity(tmp_path, session_id) == {
-            "text": "", "tool": "", "phase": "thinking",
+            "text": "", "tool": "", "phase": "thinking", "owner_pid": os.getpid(),
         }
         yield {
             "type": "session_update",
@@ -1762,7 +1763,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
                 },
             },
         }
-        assert QwenBackend.chat_activity(tmp_path, session_id) == {"text": "", "tool": "read"}
+        assert QwenBackend.chat_activity(tmp_path, session_id) == {"text": "", "tool": "read", "owner_pid": os.getpid()}
         yield {
             "type": "session_update",
             "data": {
@@ -1772,7 +1773,7 @@ def test_qwen_project_chat_uses_daemon_session_and_keeps_runner_path_separate(
                 },
             },
         }
-        assert QwenBackend.chat_activity(tmp_path, session_id) == {"text": "daemon ", "tool": ""}
+        assert QwenBackend.chat_activity(tmp_path, session_id) == {"text": "daemon ", "tool": "", "owner_pid": os.getpid()}
         for update in (
             {"sessionUpdate": "plan", "entries": [{"content": "Read the project overview", "status": "in_progress"}]},
             {"sessionUpdate": "tool_call", "toolCallId": "read-1", "kind": "read",

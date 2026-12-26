@@ -31,6 +31,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   let queueItems = [];
   let queueBusy = false;
   let activeActivity = null;
+  let queueRevision = 0;
   const activityExpansion = new Map();
   let turnCancelPending = false;
   let queuePollTimer = 0;
@@ -112,6 +113,9 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     if (sessionId === activeSessionId) return;
     setComposerExpanded(false);
     activeSessionId = sessionId;
+    queueRevision += 1;
+    queueBusy = false;
+    activeActivity = null;
     renderedMessageScope = "";
     queueExpanded = false;
     messageRows = [];
@@ -726,6 +730,23 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     };
   }
 
+  function askActivity(details, { published = false, answered = false } = {}) {
+    if (!Array.isArray(details?.tools) || (!published && !answered)) return details;
+    return {
+      ...details,
+      tools: details.tools.map((tool) => {
+        if (tool.name !== "ask_user_question" && tool.name !== "question") return tool;
+        if (published && (tool.status === "pending" || tool.status === "in_progress")) {
+          return { ...tool, status: "completed" };
+        }
+        if (answered && tool.status === "failed") {
+          return { name: tool.name, status: "skipped" };
+        }
+        return tool;
+      }),
+    };
+  }
+
   function renderActivityPanel(panel, details, status = "") {
     const { plan, tools } = activityRows(details);
     const summary = panel.querySelector("summary");
@@ -755,6 +776,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       in_progress: tr("chat.activity_running", "Running"),
       completed: tr("chat.activity_completed", "Completed"),
       failed: tr("chat.activity_failed", "Failed"),
+      skipped: tr("chat.activity_skipped", "Skipped"),
     };
     const snapshot = JSON.stringify([sections, statusLabels]);
     if (panel.dataset.snapshot === snapshot) return;
@@ -814,9 +836,12 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const activity = activeActivity?.project === projectPath()
       && activeActivity.session === activeSessionId ? activeActivity : null;
     const turn = activity?.turn || "";
-    const replySaved = turn && messageRows.some((row) => row.role === "assistant" && row.turn_id === turn);
-    const live = queueBusy && !replySaved;
     const history = byId("projectChatMessages");
+    const promptVisible = turn
+      ? messageRows.some((row) => row.role === "user" && row.turn_id === turn)
+      : !!history.querySelector(".project-chat-pending.user");
+    const replySaved = turn && messageRows.some((row) => row.role === "assistant" && row.turn_id === turn);
+    const live = queueBusy && promptVisible && !replySaved;
     const height = history.scrollHeight;
     const follow = height - history.scrollTop - history.clientHeight < 96;
     const panel = byId("projectChatLiveActivity");
@@ -836,7 +861,8 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         : activity?.tool ? trf("chat.turn_using_tool", { tool: activity.tool }, "Agent is using {tool}")
         : activity?.text ? tr("chat.turn_responding", "Writing a reply")
         : tr("chat.turn_working", "Agent is working");
-      renderActivityPanel(panel, activity?.details, status);
+      const answered = !!turn && messageRows.some((row) => row.turn_id === turn && row.ask_reply);
+      renderActivityPanel(panel, askActivity(activity?.details, { answered }), status);
     }
     const liveReply = byId("projectChatLiveReply");
     const liveReplyText = byId("projectChatLiveReplyText");
@@ -999,13 +1025,13 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const activity = data.activity;
     const turn = String(data.dispatching?.turn_id || "");
     const sameTurn = activeActivity?.project === projectPath() && activeActivity.session === activeSessionId
-      && (!turn || activeActivity.turn === turn);
+      && activeActivity.turn === turn;
     const hasUpdate = activity && (activity.text || activity.tool || activity.phase || activity.details);
-    if (!queueBusy) activeActivity = null;
-    else if (hasUpdate || (!sameTurn && (activity || turn))) activeActivity = {
+    if (!queueBusy || !turn) activeActivity = null;
+    else if (hasUpdate || !sameTurn) activeActivity = {
       project: projectPath(),
       session: activeSessionId,
-      turn: turn || (sameTurn ? activeActivity.turn : ""),
+      turn,
       text: String(activity?.text || ""),
       tool: String(activity?.tool || ""),
       phase: String(activity?.phase || ""),
@@ -1026,15 +1052,19 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     }
     const expectedProject = path;
     const expectedSession = activeSessionId;
+    const revision = queueRevision;
     const data = await api(
       "/api/chat/queue?project=" + encodeURIComponent(path) +
       "&session_id=" + encodeURIComponent(expectedSession),
       { timeoutMs: 15000 }
     );
-    if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
-    if (queueBusy && !data.busy && activeActivity?.text) {
+    const current = () => projectPath() === expectedProject && activeSessionId === expectedSession && revision === queueRevision;
+    if (!current()) return;
+    const turn = data.dispatching?.turn_id;
+    const promptMissing = data.busy && turn && !messageRows.some((row) => row.role === "user" && row.turn_id === turn);
+    if (promptMissing || (queueBusy && !data.busy && activeActivity?.text)) {
       await refreshMessages().catch(() => {});
-      if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
+      if (!current()) return;
     }
     applyQueueState(data);
   }
@@ -1076,7 +1106,8 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
   function renderSessions() {
     const select = byId("projectChatSessionSelect");
     if (select) {
-      select.innerHTML = "";
+      const trigger = select.querySelector(":scope > button");
+      select.replaceChildren(...(trigger ? [trigger] : []));
       for (const session of sessions) {
         const option = document.createElement("option");
         option.value = session.session_id;
@@ -1085,6 +1116,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
         select.appendChild(option);
       }
       if (activeSessionId) select.value = activeSessionId;
+      select.title = select.selectedOptions[0]?.textContent || "";
       select.disabled = !project || sessions.length === 0;
     }
     const current = activeSession();
@@ -1680,18 +1712,28 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const drafts = activeDrafts();
     const livePanel = byId("projectChatLiveActivity");
     const replies = new Map();
+    const answeredTurns = new Set();
     for (const message of messageRows) {
-      if (message.ask_reply) replies.set(message.ask_reply.ask_id, message.ask_reply.answers);
+      if (message.ask_reply) {
+        replies.set(message.ask_reply.ask_id, message.ask_reply.answers);
+        if (message.turn_id) answeredTurns.add(message.turn_id);
+      }
     }
     const rowsToRender = [];
     for (const message of messageRows) {
       const { ask, ...reply } = message;
       if (!ask) {
-        rowsToRender.push(message);
+        if (message.role === "assistant" && answeredTurns.has(message.turn_id)) {
+          reply.activity = askActivity(reply.activity, { answered: true });
+          rowsToRender.push(reply);
+        } else {
+          rowsToRender.push(message);
+        }
         continue;
       }
       const formText = ask.questions.map((question) => question.prompt).join("\n\n");
       if (reply.content === formText) reply.content = "";
+      reply.activity = askActivity(reply.activity, { published: true });
       if (reply.content || reply.activity) rowsToRender.push(reply);
       rowsToRender.push({ message_id: ask.ask_id, ask });
     }
@@ -1770,12 +1812,18 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     if (!path || !activeSessionId) return renderMessages([]);
     const expectedProject = path;
     const expectedSession = activeSessionId;
+    const expectedTitle = activeSession()?.title;
     const data = await api(
       "/api/chat/messages?project=" + encodeURIComponent(path) +
       "&session_id=" + encodeURIComponent(expectedSession),
       { timeoutMs: 15000 }
     );
     if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
+    const session = activeSession();
+    if (session && session.title === expectedTitle && typeof data.title === "string" && data.title !== session.title) {
+      session.title = data.title;
+      renderSessions();
+    }
     const rows = Array.isArray(data.messages) ? data.messages : [];
     if (renderedMessageScope !== composerDraftKey() || JSON.stringify(rows) !== JSON.stringify(messageRows)) {
       renderMessages(rows, { preserveAsk: true });
@@ -2044,12 +2092,13 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
     const input = byId("projectChatInput");
     const expectedProject = projectPath();
     const expectedSession = activeSessionId;
-    if (payload.message) renderPendingUser(payload.message);
+    if (payload.message && !queueBusy) renderPendingUser(payload.message);
     else {
       const thread = byId("projectChatMessages");
       if (thread) thread.scrollTop = thread.scrollHeight;
     }
-    activeActivity = null;
+    queueRevision += 1;
+    if (!queueBusy) activeActivity = null;
     queueBusy = true;
     renderTurnState();
     try {
@@ -2066,6 +2115,7 @@ export function createProjectChatController({ api, inputDialog, confirmDialog, s
       const savedReply = !data.busy && activeActivity?.text ? refreshMessages() : null;
       if (savedReply) await savedReply.catch(() => {});
       if (projectPath() !== expectedProject || activeSessionId !== expectedSession) return;
+      queueRevision += 1;
       applyQueueState(data);
       await Promise.all([savedReply || refreshMessages(), refreshAsk()]);
       if (data.status === "error" && data.error) {

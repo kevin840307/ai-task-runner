@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,8 @@ class ChatService:
         with self._lock:
             state = self._load(project)
             changed = self._ensure_session(state)
+            for session in state["sessions"]:
+                changed = self._name_chat_from_history(project, session) or changed
             if changed:
                 self._write(project, state)
             return self._snapshot(state)
@@ -104,6 +107,7 @@ class ChatService:
             state = self._load(project)
             session = self._require_session(state, session_id)
             session["title"] = label
+            session["title_pending"] = False
             session["updated_at"] = time.time()
             self._write(project, state)
             return self._snapshot(state, session_id=session["session_id"])
@@ -143,27 +147,46 @@ class ChatService:
                 self._write(project, state)
             resolved = session_id or state["active_session_id"]
             session = self._require_session(state, resolved)
-            rows: list[dict[str, Any]] = []
-            path = self._messages_path(project, session["session_id"])
-            if path.is_file():
-                try:
-                    for line in path.read_text(encoding="utf-8").splitlines():
-                        try:
-                            row = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if (
-                            isinstance(row, dict)
-                            and _MESSAGE_ID.fullmatch(str(row.get("message_id") or ""))
-                            and row.get("role") in {"user", "assistant", "system"}
-                        ):
-                            rows.append(row)
-                except OSError as exc:
-                    raise ValueError(f"Chat messages unavailable: {exc}") from exc
+            rows = list(self._message_rows(self._messages_path(project, session["session_id"])))
             return {
                 "session_id": session["session_id"],
+                "title": session["title"],
                 "messages": rows[-MESSAGE_READ_LIMIT:],
             }
+
+    @staticmethod
+    def _message_rows(path: Path) -> Iterator[dict[str, Any]]:
+        if not path.is_file():
+            return
+        try:
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(row, dict)
+                        and _MESSAGE_ID.fullmatch(str(row.get("message_id") or ""))
+                        and row.get("role") in {"user", "assistant", "system"}
+                    ):
+                        yield row
+        except OSError as exc:
+            raise ValueError(f"Chat messages unavailable: {exc}") from exc
+
+    def _name_chat_from_history(self, project: Path, session: dict[str, Any]) -> bool:
+        if not session["title_pending"]:
+            return False
+        rows = self._message_rows(self._messages_path(project, session["session_id"]))
+        for row in rows:
+            if row["role"] != "user":
+                continue
+            title = " ".join(str(row.get("content") or "").split())
+            if title:
+                session["title"] = self._title(title[:79].rstrip() + "…" if len(title) > 80 else title)
+                session["title_pending"] = False
+                return True
+        return False
 
     def append_message(
         self,
@@ -188,6 +211,8 @@ class ChatService:
             state = self._load(project)
             session = self._require_session(state, session_id)
             row = self._append_session_message(project, session, role, text, turn, activity=activity, ask_reply=ask_reply)
+            if role == "user":
+                self._name_chat_from_history(project, session)
             self._write(project, state)
             return dict(row)
 
@@ -748,6 +773,7 @@ class ChatService:
             normalized.append({
                 "session_id": session_id,
                 "title": self._title(str(row.get("title") or "")),
+                "title_pending": row.get("title_pending", row.get("title") in ("", None, "New Chat")) is True,
                 "created_at": float(row.get("created_at") or 0),
                 "updated_at": float(row.get("updated_at") or 0),
                 "agent_backend": str(row.get("agent_backend") or ""),
@@ -843,6 +869,7 @@ class ChatService:
         return {
             "session_id": f"chat-{uuid.uuid4().hex}",
             "title": self._title(title),
+            "title_pending": not str(title or "").strip(),
             "created_at": now,
             "updated_at": now,
             "agent_backend": "",
