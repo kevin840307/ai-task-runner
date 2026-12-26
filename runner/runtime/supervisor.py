@@ -119,7 +119,7 @@ def _supervise_workers(
         worker = subprocess.Popen(
             [sys.executable, str(Path(worker_script).resolve()), *worker_args],
             env=env,
-            **process_launch_options(),
+            **process_launch_options(forward_stdio=True),
         )
         try:
             _write_runtime_marker(runtime_marker, request, started_at, worker_pid=worker.pid)

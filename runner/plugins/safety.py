@@ -115,7 +115,7 @@ def _guard_main() -> int:
     if subcommand in BLOCKED_GIT_SUBCOMMANDS:
         print(f"AI Task Runner blocked 'git {subcommand}': human review is required.", file=sys.stderr)
         return 126
-    return subprocess.run([real_git, *args], check=False, **process_launch_options()).returncode
+    return subprocess.run([real_git, *args], check=False, **process_launch_options(forward_stdio=True)).returncode
 
 
 def runner_source_files() -> list[Path]:

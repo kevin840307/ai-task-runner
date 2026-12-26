@@ -25,10 +25,17 @@ def test_reliability_children_keep_stdout_without_opening_a_console(tmp_path, mo
     probe = """
 import ctypes
 from pathlib import Path
+import subprocess
 import sys
+from process_launch import process_launch_options
 from runner.runtime.process_runner import run_process
 
-print(f"harness child console={ctypes.windll.kernel32.GetConsoleCP()}")
+print(f"harness child console={ctypes.windll.kernel32.GetConsoleCP()}", flush=True)
+subprocess.run(
+    [sys.executable, "-c", "import ctypes, sys; print(f'forwarded console={ctypes.windll.kernel32.GetConsoleCP()}'); print('forwarded stderr', file=sys.stderr, flush=True)"],
+    check=True,
+    **process_launch_options(forward_stdio=True),
+)
 result = run_process(
     [sys.executable, "-c", "import ctypes; print(ctypes.windll.kernel32.GetConsoleCP())"],
     Path.cwd(),
@@ -38,10 +45,12 @@ print(f"runner child console={result.output.strip()}")
 raise SystemExit(result.return_code)
 """
     assert live.run_command([sys.executable, "-c", probe], log, timeout=30) == 0
-    assert log.read_text(encoding="utf-8").splitlines() == [
+    assert sorted(log.read_text(encoding="utf-8").splitlines()) == sorted([
         "harness child console=0",
+        "forwarded console=0",
+        "forwarded stderr",
         "runner child console=0",
-    ]
+    ])
 
 
 def test_live_endpoint_uses_and_restores_the_qwen_home_profile(tmp_path, monkeypatch):
