@@ -3052,6 +3052,19 @@ def test_source_delivery_uses_a_separate_process_and_retains_its_report(tmp_path
     assert live.parallel_files_delivery_probe(config, tmp_path, "parallel") == {"tasks": 2}
 
 
+def test_qwen_source_fixture_denies_writes_to_the_target(tmp_path):
+    from tool.qwen_probe_write_guard import allowed
+
+    worktrees = tmp_path / "worktrees"
+    worktree = worktrees / "one"
+    payload = {"cwd": str(worktree), "tool_name": "write_file", "tool_input": {}}
+    for path in ("hello.py", str(worktree / "hello.py")):
+        assert allowed(dict(payload, tool_input={"file_path": path}), worktrees)
+    for path in ("../another/hello.py", str(tmp_path / "project" / "hello.py")):
+        assert not allowed(dict(payload, tool_input={"file_path": path}), worktrees)
+    assert not allowed(dict(payload, tool_name="run_shell_command"), worktrees)
+
+
 def test_same_function_validates_both_changes_together(tmp_path, monkeypatch):
     from tool import qwen_parallel_files_probe as probe
 

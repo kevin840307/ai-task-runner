@@ -1,0 +1,80 @@
+"""Loopback Qwen PreToolUse hook for the isolated source-delivery fixtures."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from runner.agent.qwen import qwen_user_settings_path
+
+
+def allowed(payload: dict, worktrees: Path) -> bool:
+    if payload.get("tool_name") not in {"write_file", "edit"}:
+        return False
+    cwd = payload.get("cwd")
+    file_path = (payload.get("tool_input") or {}).get("file_path")
+    if not cwd or not file_path:
+        return False
+    root = Path(cwd).resolve()
+    target = (root / file_path).resolve()
+    return root.parent == worktrees.resolve() and target.is_relative_to(root)
+
+
+@contextmanager
+def fixture_write_guard(profile: Path, worktrees: Path):
+    tally = {"allowed": 0, "denied": 0}
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                permitted = 0 < size <= 1024 * 1024 and allowed(json.loads(self.rfile.read(size)), worktrees)
+            except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+                permitted = False
+            decision = "allow" if permitted else "deny"
+            with lock:
+                tally["allowed" if permitted else "denied"] += 1
+            output = json.dumps({"hookSpecificOutput": {
+                "permissionDecision": decision,
+                "permissionDecisionReason": "Use write_file or edit only in the assigned Worktree.",
+            }}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(output)))
+            self.end_headers()
+            self.wfile.write(output)
+
+        def log_message(self, *_args):
+            pass
+
+    source = qwen_user_settings_path()
+    settings = json.loads(source.read_text(encoding="utf-8-sig")) if source.is_file() else {}
+    previous_home = os.environ.get("QWEN_HOME")
+    profile.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/pre-tool-use"
+        settings.setdefault("security", {})["allowedHttpHookUrls"] = [url]
+        settings["hooks"] = {
+            "PreToolUse": [{
+                "matcher": "write_file|edit|run_shell_command",
+                "hooks": [{"type": "http", "url": url, "onFailure": "block"}],
+            }],
+        }
+        (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        os.environ["QWEN_HOME"] = str(profile)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield tally
+        finally:
+            server.shutdown()
+            thread.join()
+            if previous_home is None:
+                os.environ.pop("QWEN_HOME", None)
+            else:
+                os.environ["QWEN_HOME"] = previous_home

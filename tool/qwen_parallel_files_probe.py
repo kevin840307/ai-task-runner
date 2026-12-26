@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 from process_launch import process_launch_options
 from runner.agent.qwen import ensure_qwen_rules
+from tool.qwen_probe_write_guard import fixture_write_guard
 
 FILES = {
     "sorting": ("bubble_sort.py", "Define bubble_sort(values) using adjacent swaps. Return a new "
@@ -199,10 +200,21 @@ def _qwen_interval(workspace: Path, qwen_command: str) -> tuple[float, float]:
 
 
 def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "disjoint") -> dict:
+    root.mkdir(parents=True, exist_ok=False)
+    project = root / "project"
+    with fixture_write_guard(root / "qwen-profile", root / ".worktrees" / project.name) as writes:
+        report = _run_fixture(root, timeout, qwen_command, variant)
+    if not writes["allowed"]:
+        raise RuntimeError("Qwen did not use the fixture's write guard")
+    report["guarded_writes"] = writes
+    (root / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) -> dict:
     from ui.server import UIState
 
     case = CASES[variant]
-    root.mkdir(parents=True, exist_ok=False)
     project, app = root / "project", root / "app"
     project.mkdir()
     assets = app / "runner" / "assets" / "workflows"
@@ -300,7 +312,6 @@ def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "
         report = {"variant": variant, "tasks": len(case.tasks), "files": files, "merge_commits": commits,
                   "merge_checks": checks, "recoveries": recoveries,
                   "overlap_seconds": round(overlap, 3)}
-        (root / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         return report
     finally:
         (root / "start").touch()
