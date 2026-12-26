@@ -244,6 +244,8 @@ There is no System/Custom split and no read-only built-in asset class.
 
 When **To Do** is empty, select **New Task** in the column to open the task creation menu.
 
+**Task Info → Overview** shows the recorded execution directory when a Task has a run. Right-click a project in the sidebar to rename its display name, copy its directory path, or remove it from the sidebar.
+
 ![Tasks Board with the New Task button in the empty To Do column](docs/images/tasks-board.png)
 
 ### Ralphy Workflow

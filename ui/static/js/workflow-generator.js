@@ -1,3 +1,5 @@
+import { copyText } from "./clipboard.js";
+
 export function createWorkflowGenerator(deps) {
   const {
     state, $, api, showToast, showActionError, confirmDialog, confirmDiscardStudio,
@@ -16,11 +18,10 @@ export function createWorkflowGenerator(deps) {
     const text = String(value || "").trim();
     if (!text || text === "—" || text === "Created after Generate") return;
     try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
-      else throw new Error("Clipboard API unavailable");
+      await copyText(text);
     } catch (_) {
-      const helper = document.createElement("textarea"); helper.value = text; helper.setAttribute("readonly", ""); helper.style.position = "fixed"; helper.style.opacity = "0"; document.body.appendChild(helper); helper.select();
-      const copied = document.execCommand("copy"); helper.remove(); if (!copied) { showToast("Unable to copy temporary workspace", "error", 3200); return; }
+      showToast("Unable to copy temporary workspace", "error", 3200);
+      return;
     }
     showToast("Temporary workspace copied");
   }

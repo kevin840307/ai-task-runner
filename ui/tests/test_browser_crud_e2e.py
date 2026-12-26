@@ -84,7 +84,7 @@ def _install_main_ui_styles(page, static_root: Path) -> None:
 def _install_main_ui_scripts(page, static_root: Path) -> None:
     # app.js is a real ES module. Route the module graph through the same HTTP
     # origin as the document instead of injecting app.js as a classic script.
-    for relative in ("app.js", "js/ui-lifecycle.js", "js/workflow-generator.js", "js/project-chat.js", "js/chat-message-format.js", "js/task-workspace.js", "js/task-runtime-panel.js", "js/runtime-status.js", "js/tasks-board.js"):
+    for relative in ("app.js", "js/ui-lifecycle.js", "js/workflow-generator.js", "js/project-chat.js", "js/chat-message-format.js", "js/task-workspace.js", "js/task-runtime-panel.js", "js/runtime-status.js", "js/tasks-board.js", "js/clipboard.js"):
         source = static_root / relative
         page.route(
             f"http://local.test/{relative}",
@@ -2034,14 +2034,32 @@ def test_reload_core_task_and_project_entrypoints_have_zero_page_errors() -> Non
             page.click("#taskWorkspaceClose")
             page.wait_for_function("document.querySelector('#taskWorkspaceOverlay')?.hidden === true")
 
+            page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+                value: {writeText: async (text) => { window.copiedProjectPath = text; }},
+            })""")
+            second_row = page.locator(".project-row").filter(has_text="Second Project")
+            menu = page.locator(".project-action-menu-portal")
+            second_row.locator(".project-root").click(button="right")
+            menu.get_by_role("button", name="Copy project path").click()
+            assert page.evaluate("window.copiedProjectPath") == str(second)
+            assert page.locator("#projectName").inner_text() == "Fixture Project"
+
+            second_row.locator(".project-root").click(button="right")
+            menu.get_by_role("button", name="Rename project").click()
+            page.locator(".ui-dialog-input").fill("Renamed Project")
+            page.locator("[data-dialog-ok]").click()
+            page.locator(".project-row").filter(has_text="Renamed Project").wait_for()
+
             # Removing the last visible Project must fail open to an empty app,
             # not leave a stale active Project or throw a page error.
-            for project_name in ("Second Project", "Fixture Project"):
+            for project_name in ("Renamed Project", "Fixture Project"):
                 row = page.locator(".project-row").filter(has_text=project_name)
-                row.locator(".project-menu-button").click()
-                page.locator(".project-action-menu-portal").get_by_role(
-                    "button", name="Remove project"
-                ).click()
+                if project_name == "Renamed Project":
+                    row.locator(".project-root").click(button="right")
+                else:
+                    row.locator(".project-menu-button").click()
+                    assert menu.get_by_role("button", name="Copy project path").is_visible()
+                menu.get_by_role("button", name="Remove project").click()
                 page.locator(".ui-dialog-card").wait_for(state="visible")
                 page.locator("[data-dialog-ok]").click()
                 page.wait_for_function(
@@ -2050,6 +2068,7 @@ def test_reload_core_task_and_project_entrypoints_have_zero_page_errors() -> Non
                 )
 
             assert page.locator(".project-row").count() == 0
+            assert second.is_dir()
             assert errors == []
             browser.close()
 
@@ -3325,7 +3344,10 @@ def test_task_info_explains_non_new_edit_and_delete_block() -> None:
             page.locator("#tasksBoardOngoing .tasks-board-card").click()
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK INFO'")
             assert page.locator(".task-workspace-tab").all_inner_texts() == ["Overview", "Runtime", "Output", "History"]
-            assert page.locator(".task-workspace-meta-grid dt").all_inner_texts() == ["Project", "Task ID", "Type", "Items"]
+            assert page.locator(".task-workspace-meta-grid dt").all_inner_texts() == [
+                "Project", "Execution directory", "Task ID", "Type", "Items",
+            ]
+            assert page.locator("#taskWorkspaceExecutionDirectory").inner_text() == "—"
             page.evaluate("window.__taskShell = document.querySelector('#taskWorkspaceShell')")
             normal_shell = page.locator("#taskWorkspaceShell").bounding_box()
             assert normal_shell
@@ -3354,7 +3376,9 @@ def test_task_info_explains_non_new_edit_and_delete_block() -> None:
             page.evaluate("window.I18n.setLanguage('zh-TW')")
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === '任務資訊'")
             assert page.locator(".task-workspace-tab").all_inner_texts() == ["總覽", "執行狀態", "輸出", "歷史"]
-            assert page.locator(".task-workspace-meta-grid dt").all_inner_texts() == ["專案", "任務 ID", "類型", "項目"]
+            assert page.locator(".task-workspace-meta-grid dt").all_inner_texts() == [
+                "專案", "實際執行目錄", "任務 ID", "類型", "項目",
+            ]
             assert page.locator("#taskWorkspaceExpand").get_attribute("title") == "展開任務工作區"
             assert page.locator("#taskWorkspaceClose").get_attribute("aria-label") == "關閉任務工作區"
             page.get_by_role("button", name="執行狀態", exact=True).click()
@@ -3446,6 +3470,7 @@ def test_task_info_tabs_render_canonical_runtime_output_and_history() -> None:
             project_id=project_row["project_id"],
         )
         projected = json.loads(json.dumps(created))
+        execution_directory = root / "task worktree" / "nested project"
         projected.update({
             "status": "ongoing",
             "completed_item_count": 1,
@@ -3480,6 +3505,7 @@ def test_task_info_tabs_render_canonical_runtime_output_and_history() -> None:
                 "run_number": 2,
                 "item_index": 1,
                 "phase": "running",
+                "workspace": {"project_root": str(execution_directory), "worktree_path": str(execution_directory.parent)},
                 "started_at": 1_700_000_020,
                 "updated_at": 1_700_000_030,
                 "error": "",
@@ -3553,6 +3579,7 @@ def test_task_info_tabs_render_canonical_runtime_output_and_history() -> None:
             assert page.locator(".task-workspace-status .task-workspace-status-pill").is_visible()
             assert overview.locator("dd").first.evaluate("(value) => getComputedStyle(value).fontSize") == "16px"
             assert "Task ID" in page.locator(".task-workspace-meta-grid").inner_text()
+            assert page.locator("#taskWorkspaceExecutionDirectory").inner_text() == str(execution_directory)
             page.get_by_role("button", name="Runtime", exact=True).click()
             page.wait_for_selector("#taskWorkspaceRuntimePanel")
             runtime_text = page.locator("#taskWorkspaceRuntimePanel").inner_text()

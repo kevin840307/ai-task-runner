@@ -4,6 +4,7 @@ import { createWorkflowGenerator } from "./js/workflow-generator.js";
 import { createProjectChatController } from "./js/project-chat.js";
 import { createTaskWorkspaceController } from "./js/task-workspace.js";
 import { createTasksBoardController } from "./js/tasks-board.js";
+import { copyText } from "./js/clipboard.js";
 const $ = (id) => document.getElementById(id);
 const t = (key, fallback = "") => window.I18n?.t(key, fallback) ?? fallback ?? key;
 const tf = (key, values = {}, fallback = "") => window.I18n?.format?.(key, values, fallback) ?? fallback ?? key;
@@ -698,23 +699,25 @@ function restoreProjectMenu(menu) {
 function closeProjectMenus(except = null) {
   document.querySelectorAll(".project-action-menu").forEach((menu) => {
     if (menu === except) return;
+    const focusedAnchor = menu.contains(document.activeElement) ? projectMenuOwners.get(menu)?.anchor : null;
     menu.hidden = true; restoreProjectMenu(menu);
+    focusedAnchor?.focus({ preventScroll: true });
   });
 }
-function positionProjectMenu(menu, anchor) {
+function positionProjectMenu(menu, { anchor, point }) {
   if (!menu || !anchor || menu.hidden || !anchor.isConnected) return;
   const anchorRect = anchor.getBoundingClientRect(), menuRect = menu.getBoundingClientRect(), pad = 8, gap = 6;
   const maxLeft = Math.max(pad, window.innerWidth - menuRect.width - pad);
-  const left = Math.min(maxLeft, Math.max(pad, anchorRect.right - menuRect.width));
-  let top = anchorRect.bottom + gap;
-  if (top + menuRect.height > window.innerHeight - pad) top = anchorRect.top - menuRect.height - gap;
+  const left = Math.min(maxLeft, Math.max(pad, point?.x ?? (anchorRect.right - menuRect.width)));
+  let top = point?.y ?? (anchorRect.bottom + gap);
+  if (top + menuRect.height > window.innerHeight - pad) top = (point?.y ?? (anchorRect.top - gap)) - menuRect.height;
   top = Math.min(Math.max(pad, top), Math.max(pad, window.innerHeight - menuRect.height - pad));
   menu.style.left = `${Math.round(left)}px`; menu.style.top = `${Math.round(top)}px`; menu.style.right = "auto"; menu.style.bottom = "auto";
 }
-function openProjectMenu(menu, anchor, row) {
-  closeProjectMenus(); projectMenuOwners.set(menu, { anchor, row });
+function openProjectMenu(menu, owner) {
+  closeProjectMenus(); projectMenuOwners.set(menu, owner);
   menu.hidden = false; menu.classList.add("project-action-menu-portal"); document.body.appendChild(menu);
-  positionProjectMenu(menu, anchor);
+  positionProjectMenu(menu, owner);
 }
 const PROJECT_RUNTIME_LABELS = { running: "Running", recovering: "Recovering", completed: "Completed", needs_attention: "Needs Attention", stopped: "Stopped", idle: "Idle", missing: "Missing" };
 function projectRuntimeStatus(project) { return project.exists === false ? "missing" : (project.runtime_status || "idle"); }
@@ -764,13 +767,29 @@ function createProjectRow(project) {
   const menuButton = document.createElement("button"); menuButton.className = "project-menu-button"; menuButton.type = "button"; menuButton.title = t("project.actions", "Project actions"); menuButton.setAttribute("aria-label", `${t("project.actions", "Project actions")} · ${project.name}`); menuButton.innerHTML = "<span aria-hidden=\"true\"></span>"; menuButton.disabled = removing;
   const menu = document.createElement("div"); menu.className = "project-action-menu"; menu.hidden = true;
   const rename = document.createElement("button"); rename.type = "button"; rename.textContent = t("project.rename", "Rename project");
+  const copyPath = document.createElement("button"); copyPath.type = "button"; copyPath.textContent = t("project.copy_path", "Copy project path");
   const remove = document.createElement("button"); remove.type = "button"; remove.className = "danger-text"; remove.textContent = t("project.remove", "Remove project");
-  menu.append(rename, remove);
+  menu.append(rename, copyPath, remove);
   menuButton.onclick = (event) => {
     event.stopPropagation();
     if (state.projectSwitching) return;
-    const open = menu.hidden;
-    if (open) openProjectMenu(menu, menuButton, row); else closeProjectMenus();
+    if (menu.hidden) openProjectMenu(menu, { anchor: menuButton, row }); else closeProjectMenus();
+  };
+  row.oncontextmenu = (event) => {
+    event.preventDefault();
+    if (removing || state.projectSwitching) return;
+    const point = event.button === 2 || event.pointerType === "touch" ? { x: event.clientX, y: event.clientY } : null;
+    openProjectMenu(menu, { anchor: button, row, point });
+    rename.focus({ preventScroll: true });
+  };
+  copyPath.onclick = async () => {
+    closeProjectMenus();
+    try {
+      await copyText(project.path);
+      showToast(t("project.path_copied", "Project path copied"));
+    } catch (_) {
+      showToast(t("project.path_copy_failed", "Unable to copy project path"), "error");
+    }
   };
   remove.onclick = async (event) => {
     event.stopPropagation();
@@ -2832,11 +2851,11 @@ $("promptReferenceTabs").onkeydown = (event) => {
 $("validationDetailsClose").onclick = closeValidationDetails;
 $("validationDetailsOk").onclick = closeValidationDetails;
 $("validationDetailsBackdrop").onclick = (event) => { if (event.target === $("validationDetailsBackdrop")) closeValidationDetails(); };
-$("validationDetailsCopy").onclick = async () => { try { await navigator.clipboard.writeText(state.validationDetail || ""); showToast("Validation details copied"); } catch (_) { showToast("Unable to copy validation details", "error"); } };
+$("validationDetailsCopy").onclick = async () => { try { await copyText(state.validationDetail || ""); showToast("Validation details copied"); } catch (_) { showToast("Unable to copy validation details", "error"); } };
 $("errorDetailsClose").onclick = closeErrorDetails;
 $("errorDetailsOk").onclick = closeErrorDetails;
 $("errorDetailsBackdrop").onclick = (event) => { if (event.target === $("errorDetailsBackdrop")) closeErrorDetails(); };
-$("errorDetailsCopy").onclick = async () => { try { await navigator.clipboard.writeText(state.errorDetailsModalText || state.lastErrorDetail || state.studioErrorDetail || ""); showToast("Error details copied"); } catch (_) { showToast("Unable to copy error details", "error"); } };
+$("errorDetailsCopy").onclick = async () => { try { await copyText(state.errorDetailsModalText || state.lastErrorDetail || state.studioErrorDetail || ""); showToast("Error details copied"); } catch (_) { showToast("Unable to copy error details", "error"); } };
 
 $("stopButton").onclick = async () => { await withButtonBusy($("stopButton"), "Stopping…", async () => { try { await api("/api/project/stop", { method: "POST", body: JSON.stringify(payload()) }); showToast("Stop requested"); setTimeout(refreshRuntime, 250); } catch (error) { $("errorText").textContent = error.message; showActionError(error.message, "Stop failed"); } }); };
 $("resumeButton").onclick = async () => { await withButtonBusy($("resumeButton"), "Continuing…", async () => { try { await api("/api/project/resume", { method: "POST", body: JSON.stringify(payload()) }); showToast("Task continued"); setTimeout(refreshRuntime, 250); } catch (error) { $("errorText").textContent = error.message; showActionError(error.message, "Continue failed"); } }); };
@@ -2884,7 +2903,7 @@ showEmpty(); resizeComposerInput(); renderRunConfigurationLock(); if (window.Res
 window.addEventListener("resize", () => {
   syncComposerReserve(); positionWorkflowDropdown(); if (!$("backendDropdownMenu").hidden) positionUpwardDropdown($("backendDropdownMenu"), $("backendDropdownButton"), $("backendDropdownMenu").children.length, 70);
   const menu = document.querySelector(".project-action-menu.project-action-menu-portal:not([hidden])"), owner = menu ? projectMenuOwners.get(menu) : null;
-  if (menu && owner?.anchor) positionProjectMenu(menu, owner.anchor);
+  if (owner) positionProjectMenu(menu, owner);
 }); Promise.allSettled([loadGlobalSettings(), refreshBackends(), refreshWorkflowCatalog(), loadProjects()]).then(async () => {
   await restoreViewNavigation();
   await restoreActiveWorkflowGenerator();

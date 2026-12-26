@@ -29,6 +29,7 @@
 .task-workspace-meta-grid{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 12px;margin:0;padding:10px 11px;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--panel-2)}
 .task-workspace-meta-grid dt{color:var(--muted);font-size:9px;font-weight:800}
 .task-workspace-meta-grid dd{min-width:0;margin:0;overflow:hidden;color:var(--text);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
+#taskWorkspaceExecutionDirectory{white-space:normal;overflow-wrap:anywhere}
 .task-workspace-info-row{grid-template-columns:auto minmax(0,1fr)}
 .task-workspace-empty-panel{display:grid;gap:6px;place-items:center;min-height:190px;padding:24px;border:1px dashed var(--line);border-radius:var(--radius-md);background:var(--panel-2);text-align:center}
 .task-workspace-empty-panel strong{color:var(--text);font-size:12px}

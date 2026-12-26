@@ -3093,14 +3093,16 @@ export function createTaskWorkspaceController({ api, confirmDialog, showError, o
 
     const meta = document.createElement("dl");
     meta.className = "task-workspace-meta-grid";
-    for (const [label, value] of [
+    for (const [label, value, id] of [
       [tr("task.meta_project", "Project"), String(task.project || "")],
+      [tr("task.meta_execution_directory", "Execution directory"), String(task.run?.workspace?.project_root || "—"), "taskWorkspaceExecutionDirectory"],
       [tr("task.meta_id", "Task ID"), String(task.task_id || "")],
       [tr("task.meta_type", "Type"), task.kind === "task_list" ? tr("task.type_list", "Task List") : tr("task.type_task", "Task")],
       [tr("task.meta_items", "Items"), String(Array.isArray(task.items) ? task.items.length : 0)],
     ]) {
       const dt = document.createElement("dt"); dt.textContent = label;
       const dd = document.createElement("dd"); dd.textContent = value;
+      if (id) dd.id = id;
       meta.append(dt, dd);
     }
     const heading = document.createElement("div");
