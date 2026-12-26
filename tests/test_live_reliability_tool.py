@@ -3044,6 +3044,16 @@ def test_same_function_validates_both_changes_together(tmp_path, monkeypatch):
     probe._fixture_stage("check", "sort", *args)
     assert probe._merge_checks(tmp_path)[-1]["checked"] == ["normalize", "sort"]
 
+    recovery = tmp_path / "recovery"
+    recovery.mkdir()
+    monkeypatch.chdir(recovery)
+    (recovery / source.name).write_text(
+        'def format_values(values):\n    return ", ".join(value.strip() for value in values if value.strip())\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="sort ascending"):
+        probe._fixture_stage("check", "normalize", *args)
+
 
 def test_soak_frontloads_mixed_final_ai_coverage():
     assert live.soak_mixed_final_ai_enabled(8, 1) is True

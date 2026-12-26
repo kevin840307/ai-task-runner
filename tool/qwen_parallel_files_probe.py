@@ -138,7 +138,11 @@ def _fixture_stage(action: str, item: str, target: str, probe: str, variant: str
     if merged:
         _git(project, "rev-parse", "--verify", "MERGE_HEAD")
     case = CASES[variant]
-    previous_tasks = {check["item"] for check in _merge_checks(evidence)} if merged else set()
+    checks = _merge_checks(evidence)
+    # A recovery Worktree starts above prior deliveries. An initial concurrent
+    # Worktree still starts at the shared base and must validate its own work.
+    ancestors = set(_git(project, "rev-list", "HEAD").splitlines()) if checks else set()
+    previous_tasks = {check["item"] for check in checks if check["candidate"] in ancestors}
     checked = []
     for name, (filename, _) in case.tasks.items():
         if name == item or name in previous_tasks or (
@@ -220,7 +224,7 @@ def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "
     ui = UIState(app)
     ui.add_project(str(project))
     ui.project_preferences.update(project, {"agent": "qwen"})
-    ui.global_settings.update({"execution": {"workflow_repair_limit": 1, "auto_merge_worktree": True}})
+    ui.global_settings.update({"execution": {"auto_merge_worktree": True}})
 
     def start(item: str) -> dict:
         asset = _workflow(assets, item, project, root, timeout, variant)
@@ -246,7 +250,10 @@ def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "
 
         def completed(task_id):
             task = ui.task_runs.get(project, task_id)
-            return task if task["status"] in {"closed", "paused"} else None
+            run = task["run"]
+            if task["status"] in {"closed", "paused"} or (run["workspace_result"] or {}).get("delivery_fallback"):
+                return task
+            return None
 
         recoveries = []
         for row in started:

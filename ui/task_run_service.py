@@ -1289,6 +1289,8 @@ class TaskRunService:
             "Work incrementally in this latest-target-based workspace. Read the current contents of "
             "each affected file alongside its committed Task diff before editing. Preserve the latest "
             "target changes as you port the Task behavior and resolve the integration differences. "
+            "When both changes touch the same function, compose the Task behavior with the current "
+            "target implementation so both behaviors still work. "
             "If the committed diff no longer applies cleanly, implement the remaining Task behavior "
             "directly on this base and keep any equivalent changes already present. "
             "Do not replace the whole tree, re-clone, re-pull, or restart full feature development. "
