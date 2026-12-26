@@ -3044,6 +3044,7 @@ def test_parallel_files_checks_every_delivered_file_on_merge(tmp_path, monkeypat
     record = json.loads((tmp_path / "merge-checks.jsonl").read_text(encoding="utf-8"))
     assert set(record["checked"]) == {"sorting", "greeting"}
     greeting.write_text("print('Wrong output')\n", encoding="utf-8")
+    status = "A  bubble_sort.py\0"
     with pytest.raises(ValueError, match="Unexpected greeting"):
         probe._fixture_stage("check", "sorting", str(tmp_path), str(tmp_path))
     assert len((tmp_path / "merge-checks.jsonl").read_text(encoding="utf-8").splitlines()) == 1
