@@ -211,6 +211,20 @@ Prompt reference 使用分類相對 key，例如 `common/review.md`。未來可�
 
 ## Workflow UI
 
+### 任務看板
+
+**待辦**欄沒有任務時，可直接點選欄內的**新增任務**，開啟任務建立選單。
+
+![任務看板的空白待辦欄顯示新增任務按鈕](docs/images/tasks-board.png)
+
+### Ralphy 工作流程
+
+在 Workflow Editor 開啟 `ralphy_ai_validate.yaml`，即可查看執行與獨立 AI 驗證兩個階段。驗證失敗時會回到執行階段。
+
+![Ralphy 在 Workflow Editor 中的流程圖，顯示 AI 驗證失敗時回到執行階段](docs/images/ralphy-workflow.png)
+
+### 編輯工作流程
+
 Project Chat 仍是主要執行介面。Workflow UI 收斂成單一路徑：
 
 - **Workflows** 是 Workflow 資產庫（搜尋、建立、Import、Rename、Duplicate、Export、Delete），點選後進入獨立 Workflow Editor。

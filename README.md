@@ -240,6 +240,20 @@ There is no System/Custom split and no read-only built-in asset class.
 
 ## Workflow UI
 
+### Tasks Board
+
+When **To Do** is empty, select **New Task** in the column to open the task creation menu.
+
+![Tasks Board with the New Task button in the empty To Do column](docs/images/tasks-board.png)
+
+### Ralphy Workflow
+
+Open `ralphy_ai_validate.yaml` in the Workflow Editor to see the execution and independent AI validation stages. A validation failure routes back to the execution stage.
+
+![Ralphy in the Workflow Editor with an AI validation failure route back to execution](docs/images/ralphy-workflow.png)
+
+### Workflow editing
+
 Project Chat remains the primary run surface. Workflow editing is intentionally converged:
 
 - **Workflows** is the Workflow asset library (search/create/import/rename/duplicate/export/delete) and opens the dedicated Workflow Editor.
