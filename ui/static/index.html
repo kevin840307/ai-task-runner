@@ -170,7 +170,11 @@
       </div>
       <div class="tasks-board-content" role="region" tabindex="0" aria-labelledby="tasksBoardTitle">
         <div id="tasksBoardColumns" class="tasks-board-columns">
-          <section class="tasks-board-column" data-status="new"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_todo">To Do</strong><span id="tasksBoardNewCount">0</span><button id="tasksNewColumnButton" class="tasks-column-add" type="button" aria-label="New Task">+</button></div><div id="tasksBoardNew" class="tasks-board-dropzone"></div></section>
+          <section class="tasks-board-column" data-status="new">
+            <div class="tasks-board-column-head"><strong data-i18n="tasks.column_todo">To Do</strong><span id="tasksBoardNewCount">0</span><button id="tasksNewColumnButton" class="tasks-column-add" type="button" data-tasks-column-create aria-label="New Task" data-i18n-aria="chat.new_task">+</button></div>
+            <button id="tasksNewEmptyButton" class="tasks-column-empty-add" type="button" data-tasks-column-create hidden><span aria-hidden="true">+</span> <span data-i18n="chat.new_task">New Task</span></button>
+            <div id="tasksBoardNew" class="tasks-board-dropzone"></div>
+          </section>
           <section class="tasks-board-column" data-status="ongoing"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_doing">In Progress</strong><span id="tasksBoardOngoingCount">0</span></div><div id="tasksBoardOngoing" class="tasks-board-dropzone"></div></section>
           <section class="tasks-board-column" data-status="paused"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_paused">Paused</strong><span id="tasksBoardPausedCount">0</span></div><div id="tasksBoardPaused" class="tasks-board-dropzone"></div></section>
           <section class="tasks-board-column" data-status="closed"><div class="tasks-board-column-head"><strong data-i18n="tasks.column_done">Done</strong><span id="tasksBoardClosedCount">0</span></div><div id="tasksBoardClosed" class="tasks-board-dropzone"></div></section>

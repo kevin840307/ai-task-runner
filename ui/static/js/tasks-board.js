@@ -498,6 +498,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
 
   function renderBoard() {
     const visible = visibleTasks();
+    const emptyCreate = byId("tasksNewEmptyButton");
     for (const status of LIFECYCLES) {
       const zone = byId("tasksBoard" + status[0].toUpperCase() + status.slice(1));
       const count = byId("tasksBoard" + status[0].toUpperCase() + status.slice(1) + "Count");
@@ -505,6 +506,7 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       zone.innerHTML = "";
       const rows = visible.filter((task) => String(task.status || "new") === status);
       if (count) count.textContent = String(rows.length);
+      if (status === "new" && emptyCreate) emptyCreate.hidden = rows.length !== 0;
       for (const task of rows) zone.appendChild(taskCard(task));
     }
     const empty = byId("tasksBoardEmpty");
@@ -650,13 +652,13 @@ export function createTasksBoardController({ api, openTask, openCreateMenu, clos
       runningOnly = !runningOnly;
       render();
     });
-    byId("tasksNewColumnButton")?.addEventListener("click", (event) => {
+    document.querySelectorAll("[data-tasks-column-create]").forEach((button) => button.addEventListener("click", (event) => {
       if (typeof openCreateMenu === "function") {
         void openCreateMenu(event.currentTarget);
         return;
       }
       byId("tasksNewButton")?.click();
-    });
+    }));
     document.querySelectorAll(".tasks-board-column").forEach((column) => {
       const zone = column.querySelector(".tasks-board-dropzone");
       if (!zone) return;
