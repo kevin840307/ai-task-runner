@@ -4229,6 +4229,22 @@ def test_api_recovery_probe_disables_qwen_persistent_retry():
 
 
 
+def test_soak_scans_logs_and_process_markers_below_long_windows_paths(tmp_path):
+    from filesystem_paths import windows_extended_path
+
+    deep = windows_extended_path(tmp_path) / ("level-" + "x" * 75) / ("level-" + "y" * 75) / ("level-" + "z" * 75)
+    work = deep / ".ai-task-runner"
+    work.mkdir(parents=True)
+    (work / "log.txt").write_text(
+        '{"type":"runner.recovery","action":"retry","wait_seconds":2}\n',
+        encoding="utf-8",
+    )
+    (work / live.ACTIVE_PROCESS_FILE).write_text("123 456", encoding="ascii")
+    assert live.recovery_backoff_observation(tmp_path)["count"] == 1
+    assert live.resource_snapshot(tmp_path, include_active_process_markers=True)["active_process_markers"] == 1
+    assert live._tree_bytes(tmp_path) > 0
+
+
 def test_recovery_backoff_observation_is_bounded_and_reports_cap(tmp_path: Path):
     first = tmp_path / "a" / ".ai-task-runner"
     second = tmp_path / "b" / ".ai-task-runner"

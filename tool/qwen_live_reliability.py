@@ -30,6 +30,7 @@ DEFAULT_EXAMPLE_SMOKE_PROJECT = ROOT / "examples" / "01_basic_command_validator"
 LIVE_CONCURRENT_CONFLICT_DEMO = ROOT / "examples" / "13_concurrent_worktree_conflict" / "live_qwen_demo.py"
 EXPECTED = "AI Task Runner live probe passed."
 
+from filesystem_paths import windows_extended_path
 from process_launch import HIDE_CHILD_CONSOLES_ENV, process_launch_options
 from runner.agent.qwen import qwen_user_settings_path
 from runner.config.defaults import DEFAULT_PER_SESSION_ATTEMPTS, DEFAULT_STAGE_RETRIES, MAX_TRANSITION_HISTORY
@@ -4518,7 +4519,7 @@ def _structured_recovery_event(event: dict[str, object]) -> bool:
 def recovery_backoff_observation(root: Path) -> dict[str, object]:
     """Summarize durable StageExecutor retry waits without retaining retry history."""
     waits: list[float] = []
-    for path in root.rglob("log.txt"):
+    for path in windows_extended_path(root.resolve()).rglob("log.txt"):
         if path.parent.name != ".ai-task-runner":
             continue
         try:
@@ -5041,7 +5042,7 @@ def _handle_count() -> int:
 def _tree_bytes(root: Path) -> int:
     total = 0
     try:
-        files = root.rglob("*")
+        files = windows_extended_path(root.resolve()).rglob("*")
         for path in files:
             try:
                 if path.is_file():
@@ -5055,7 +5056,8 @@ def _tree_bytes(root: Path) -> int:
 
 def _active_process_marker_count(root: Path) -> int:
     return sum(
-        1 for path in root.rglob(ACTIVE_PROCESS_FILE) if path.is_file()
+        1 for path in windows_extended_path(root.resolve()).rglob(ACTIVE_PROCESS_FILE)
+        if path.is_file()
     )
 
 
