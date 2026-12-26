@@ -5049,6 +5049,13 @@ def test_project_chat_keeps_native_goal_in_chat_and_queues_explicit_runner_reque
 
             page.fill("#projectChatInput", "請建立並執行任務清單：Tackle both requests")
             page.click("#projectChatSendButton")
+            badge = page.locator("#projectChatRunningTasksBadge[data-state='queued']")
+            badge.wait_for()
+            assert page.locator("#taskWorkspaceEyebrow").count() == 0
+            badge.click()
+            drawer = page.locator("#projectChatTaskDrawer")
+            drawer.wait_for()
+            drawer.get_by_role("button", name="View task", exact=True).click()
             page.wait_for_function("document.querySelector('#taskWorkspaceEyebrow')?.textContent === 'TASK INFO'")
             tasks = state.tasks.list(root)["tasks"]
             assert len(tasks) == 1
@@ -5744,6 +5751,7 @@ def test_global_settings_and_project_chat_composer_browser_contract(monkeypatch)
                 "merge_failure_limit": 99,
                 "allow_concurrent_main_tasks": True,
                 "auto_merge_worktree": True,
+                "workflow_repair_limit": -1,
             }
             assert not errors
             browser.close()

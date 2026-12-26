@@ -5,6 +5,7 @@ belongs to ChatService; Agent-specific question transport belongs to adapters.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 MODEL_ASK_SOURCE = "agent_form"
@@ -199,6 +200,56 @@ def format_ask_reply(
         else:
             lines.append(f"{index}. {question['header']}: {text}" if len(questions) > 1 else text)
     return "\n".join(lines)
+
+
+_ASK_INVITATION = re.compile(
+    r"^(?:(?:請|请|現在|现在|先|你可以|你能不能)\s*)*(?:(?:隨便|随便|任意|隨機|随机|直接|來|来)\s*)?"
+    r"問我(?=\s|[一兩两幾几个個題题問问题些]|[，。！!？?、]|$)"
+    r"|^(?:(?:please|can you|could you)\s+)?ask me(?:\s+(?:a|one|any|some|anything|something|\d+)\b|[.!?]|$)",
+    re.IGNORECASE,
+)
+
+
+_ASK_LIST_ITEM = re.compile(r"^(?:[-+*]\s+|(?:\d+|[A-Za-z])[.)）、]\s*)(.+)$")
+_ASK_INLINE_PAIR = re.compile(r"\*\*([^*\n]+)\*\*\s*(?:\bor\b|或者?|／)\s*\*\*([^*\n]+)\*\*", re.IGNORECASE)
+_ASK_MULTIPLE = re.compile(r"多[選选]|[複复][選选]|\b(?:multi[- ](?:select|choice)|(?:choose|select) multiple)\b", re.IGNORECASE)
+
+
+def invited_plain_questions(message: str, answer: str) -> list[dict[str, Any]] | None:
+    """Recover explicitly requested questions and their visible Markdown options."""
+    if not _ASK_INVITATION.match(message.strip().replace("问", "問")):
+        return None
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    prompts = []
+    for index, line in enumerate(lines):
+        item = _ASK_LIST_ITEM.fullmatch(line)
+        text = (item[1] if item else line).strip("*_").strip()
+        if text.endswith(("?", "？")) and len(text) <= MAX_PROMPT:
+            prompts.append((index, text))
+
+    questions = []
+    for number, (index, prompt) in enumerate(prompts[:MAX_QUESTIONS], start=1):
+        end = prompts[number][0] if number < len(prompts) else len(lines)
+        labels = []
+        for line in lines[index + 1:end]:
+            option = _ASK_LIST_ITEM.fullmatch(line)
+            if option is None:
+                break
+            labels.append(option[1].strip("*_").strip())
+        if not labels:
+            pairs = _ASK_INLINE_PAIR.findall(prompt)
+            if len(pairs) == 1:
+                labels = [label.strip() for label in pairs[0]]
+        labels = list(dict.fromkeys(labels))
+        question: dict[str, Any] = {
+            "id": f"q{number}", "header": "提問" if re.search(r"[㐀-鿿]", prompt) else "Question",
+            "question": prompt, "kind": "text",
+        }
+        if 1 < len(labels) <= MAX_OPTIONS and all(0 < len(label) <= MAX_OPTION_TEXT for label in labels):
+            question["kind"] = "multi_choice" if _ASK_MULTIPLE.search(f"{message}\n{prompt}") else "choice"
+            question["options"] = [{"value": label, "label": label} for label in labels]
+        questions.append(question)
+    return questions or None
 
 
 def normalize_agent_questions(raw: Any) -> list[dict[str, Any]]:

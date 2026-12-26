@@ -55,7 +55,7 @@ Queue order is intentionally service-owned FIFO. Edit/delete are public operatio
 
 An interactive question completes the Agent turn and stays in the transcript as an assistant message with its form. Selecting single or multiple options and submitting sends a normal new user turn through `/api/chat/turn` with `ask_id` and `answers`. The composer also starts a normal turn while a question is waiting. The form remains available for another submission when Chat is idle. The Analysis and tools panel stays with the reply for its own turn.
 
-When the user explicitly asks to be questioned, a plain Agent reply with a question and a Markdown list of choices can also render as an interactive form.
+When the user explicitly asks to be questioned, a plain Agent reply can also render as an interactive form. Chat preserves choices the Agent explicitly marks in a Markdown list or as two bold alternatives joined by “or”.
 
 When a form answer starts a turn, the Agent receives the original questions along with the selected answers. The transcript displays the user's answers. Interactive questions are disabled for that reply so an answered question cannot open the same form again.
 

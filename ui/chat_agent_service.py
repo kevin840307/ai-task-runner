@@ -26,11 +26,8 @@ from tool.chat_agent import (
 )
 
 from .chat_ask import (
-    MAX_OPTION_TEXT,
-    MAX_OPTIONS,
-    MAX_PROMPT,
-    MAX_QUESTIONS,
     MODEL_ASK_SOURCE,
+    invited_plain_questions,
     normalize_agent_questions,
 )
 from .chat_service import ChatService
@@ -63,50 +60,6 @@ _ASK_PREVIEW = re.compile(
     r'^\x60{3}chat_ask\b|^(?:\x60{3}json[^\S\n]*\n\s*)?\{\s*"type"\s*:\s*"chat_ask"',
     re.IGNORECASE,
 )
-
-
-_ASK_INVITATION = re.compile(
-    r"^(?:(?:請|请|現在|现在|先|你可以|你能不能)\s*)*(?:(?:隨便|随便|任意|隨機|随机|直接|來|来)\s*)?"
-    r"問我(?=\s|[一兩两幾几个個題题問问题些]|[，。！!？?、]|$)"
-    r"|^(?:(?:please|can you|could you)\s+)?ask me(?:\s+(?:a|one|any|some|anything|something|\d+)\b|[.!?]|$)",
-    re.IGNORECASE,
-)
-
-
-_ASK_LIST_ITEM = re.compile(r"^(?:[-+*]\s+|(?:\d+|[A-Za-z])[.)）、]\s*)(.+)$")
-_ASK_MULTIPLE = re.compile(r"多[選选]|[複复][選选]|\b(?:multi[- ](?:select|choice)|(?:choose|select) multiple)\b", re.IGNORECASE)
-
-
-def _invited_plain_questions(message: str, answer: str) -> list[dict[str, Any]] | None:
-    """Recover explicitly requested questions and their visible Markdown options."""
-    if not _ASK_INVITATION.match(message.strip().replace("问", "問")):
-        return None
-    lines = [line.strip() for line in answer.splitlines() if line.strip()]
-    prompts = []
-    for index, line in enumerate(lines):
-        item = _ASK_LIST_ITEM.fullmatch(line)
-        text = (item[1] if item else line).strip("*_").strip()
-        if text.endswith(("?", "？")) and len(text) <= MAX_PROMPT:
-            prompts.append((index, text))
-
-    questions = []
-    for number, (index, prompt) in enumerate(prompts[:MAX_QUESTIONS], start=1):
-        end = prompts[number][0] if number < len(prompts) else len(lines)
-        labels = []
-        for line in lines[index + 1:end]:
-            option = _ASK_LIST_ITEM.fullmatch(line)
-            if option is None:
-                break
-            labels.append(option[1].strip("*_").strip())
-        question: dict[str, Any] = {
-            "id": f"q{number}", "header": "提問" if re.search(r"[㐀-鿿]", prompt) else "Question",
-            "question": prompt, "kind": "text",
-        }
-        if 1 < len(labels) <= MAX_OPTIONS and all(0 < len(label) <= MAX_OPTION_TEXT for label in labels):
-            question["kind"] = "multi_choice" if _ASK_MULTIPLE.search(f"{message}\n{prompt}") else "choice"
-            question["options"] = [{"value": label, "label": label} for label in dict.fromkeys(labels)]
-        questions.append(question)
-    return questions or None
 
 
 def _chat_prompt(message: str, *, ask_enabled: bool = True, question_context: str = "") -> str:
@@ -523,7 +476,7 @@ class ChatAgentService:
         if not form and not native_questions and ask_enabled and not item.get("ask_reply"):
             current_ask = chat.ask(project, session_id).get("ask")
             if not current_ask or current_ask["turn_id"] != turn_id:
-                raw_questions = _invited_plain_questions(str(item["content"]), answer)
+                raw_questions = invited_plain_questions(str(item["content"]), answer)
         questions = native_questions if native_questions else (
             normalize_agent_questions(raw_questions) if raw_questions is not None else None
         )

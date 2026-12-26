@@ -1425,6 +1425,11 @@ def test_plain_agent_question_opens_form_only_when_invited(
 
 @pytest.mark.parametrize(("message", "answer", "kinds", "choices"), [
     (
+        "Ask me one question with two output format options",
+        "Would you prefer the output in **Markdown** or **YAML** format?",
+        ["choice"], ["Markdown", "YAML"],
+    ),
+    (
         "問我一個問題讓我選",
         "我想先確認方向。\n\n**你想先做什麼？**\n\n1. 新增測試\n2. 改善文件\n\n請選一項。",
         ["choice"], ["新增測試", "改善文件"],
