@@ -1430,6 +1430,11 @@ def test_plain_agent_question_opens_form_only_when_invited(
         ["choice"], ["Markdown", "YAML"],
     ),
     (
+        "Ask me one follow-up question with two choices",
+        "Would you like it in **Markdown** format or **YAML** format?",
+        ["choice"], ["Markdown", "YAML"],
+    ),
+    (
         "問我一個問題讓我選",
         "我想先確認方向。\n\n**你想先做什麼？**\n\n1. 新增測試\n2. 改善文件\n\n請選一項。",
         ["choice"], ["新增測試", "改善文件"],
@@ -1460,6 +1465,7 @@ def test_invited_plain_questions_keep_visible_choices(
     form = chat.messages(tmp_path, session)["messages"][-1]["ask"]
     assert [question["kind"] for question in form["questions"]] == kinds
     assert [option["label"] for option in form["questions"][0]["options"]] == choices
+    assert all("**" not in question["prompt"] for question in form["questions"])
 
 
 def test_invited_plain_question_keeps_list_option_descriptions(tmp_path: Path, chat_without_native_ask) -> None:

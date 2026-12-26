@@ -211,8 +211,12 @@ _ASK_INVITATION = re.compile(
 
 
 _ASK_LIST_ITEM = re.compile(r"^(?:[-+*]\s+|(?:\d+|[A-Za-z])[.)）、]\s*)(.+)$")
-_ASK_DESCRIBED_OPTION = re.compile(r"\*\*([^*\n]+)\*\*\s*(?:[-–—:：])\s*(\S.*)")
-_ASK_INLINE_PAIR = re.compile(r"\*\*([^*\n]+)\*\*\s*(?:\bor\b|或者?|／)\s*\*\*([^*\n]+)\*\*", re.IGNORECASE)
+_ASK_BOLD = r"\*\*([^*\n]+)\*\*"
+_ASK_DESCRIBED_OPTION = re.compile(_ASK_BOLD + r"\s*[-–—:：]\s*(\S.*)")
+_ASK_INLINE_PAIR = re.compile(
+    _ASK_BOLD + r"(?:\s+[\w-]+){0,2}\s*(?:\bor\b|或者?|／)\s*" + _ASK_BOLD,
+    re.IGNORECASE,
+)
 _ASK_MULTIPLE = re.compile(r"多[選选]|[複复][選选]|\b(?:multi[- ](?:select|choice)|(?:choose|select) multiple)\b", re.IGNORECASE)
 
 
@@ -248,7 +252,7 @@ def invited_plain_questions(message: str, answer: str) -> list[dict[str, Any]] |
                 options = {label.strip(): "" for label in pairs[0]}
         question: dict[str, Any] = {
             "id": f"q{number}", "header": "提問" if re.search(r"[㐀-鿿]", prompt) else "Question",
-            "question": prompt, "kind": "text",
+            "question": re.sub(_ASK_BOLD, r"\1", prompt), "kind": "text",
         }
         if 1 < len(options) <= MAX_OPTIONS and all(
             0 < len(label) <= MAX_OPTION_TEXT and len(description) <= MAX_OPTION_TEXT
