@@ -3024,7 +3024,21 @@ def test_parallel_files_checks_every_delivered_file_on_merge(tmp_path, monkeypat
     greeting = tmp_path / "hello.py"
     greeting.write_text("print('Hello, world!')\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(probe, "_git", lambda _project, *args: "candidate" if args[-1] == "MERGE_HEAD" else "head")
+    status = ""
+
+    def git(_project, *args):
+        if args[0] == "status":
+            return status
+        return "candidate" if args[-1] == "MERGE_HEAD" else "head"
+
+    monkeypatch.setattr(probe, "_git", git)
+    for unexpected in ("?? project/bubble_sort.py", "A  project/bubble_sort.py"):
+        status = f"{unexpected}\0?? .ai-task-runner/state.json\0"
+        with pytest.raises(ValueError, match="remove unintended paths: project/bubble_sort.py"):
+            probe._fixture_stage("check", "sorting", str(tmp_path), str(tmp_path))
+        assert not (tmp_path / "merge-checks.jsonl").exists()
+
+    status = "A  hello.py\0?? .ai-task-runner/state.json\0"
     probe._fixture_stage("check", "greeting", str(tmp_path), str(tmp_path))
 
     record = json.loads((tmp_path / "merge-checks.jsonl").read_text(encoding="utf-8"))

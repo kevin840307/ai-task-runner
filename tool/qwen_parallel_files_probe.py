@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 
 from process_launch import process_launch_options
 from runner.agent.qwen import ensure_qwen_rules
+from runner.workspace import is_technical_artifact
 from tool.qwen_probe_write_guard import fixture_write_guard
 
 FILES = {
@@ -40,7 +41,8 @@ class DeliveryCase:
 
 
 def _git(project: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(project), *args], encoding="utf-8", **process_launch_options()).strip()
+    output = subprocess.check_output(["git", "-C", str(project), *args], encoding="utf-8", **process_launch_options())
+    return output if "-z" in args else output.strip()
 
 
 def _check_disjoint_file(project: Path, item: str) -> None:
@@ -139,6 +141,14 @@ def _fixture_stage(action: str, item: str, target: str, probe: str, variant: str
     if merged:
         _git(project, "rev-parse", "--verify", "MERGE_HEAD")
     case = CASES[variant]
+    allowed_file = case.tasks[item][0]
+    status = _git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+    unexpected = sorted(
+        entry[3:] for entry in status.split("\0") if entry and entry[3:] != allowed_file
+        and not (entry.startswith("?? ") and is_technical_artifact(entry[3:]))
+    )
+    if unexpected:
+        raise ValueError(f"Change only {allowed_file} in the checkout root; remove unintended paths: {', '.join(unexpected)}")
     checks = _merge_checks(evidence)
     # A recovery Worktree starts above prior deliveries. An initial concurrent
     # Worktree still starts at the shared base and must validate its own work.
@@ -172,7 +182,8 @@ def _workflow(assets: Path, item: str, project: Path, evidence: Path, timeout: f
             "ready": {"type": "command", "command": command("ready"), "timeout": 100},
             "implement": {"type": "base", "mode": "write", "actor": "executor", "track_changes": True,
                           "session_policy": "fresh", "timeout": timeout, "prompt": prompt.name,
-                          "instructions": "Use project-relative paths when editing the requested source file. "
+                          "instructions": "Edit the requested file directly in the current checkout root. Do not create a nested copy. "
+                                          "Use validation feedback to remove only changes introduced by this task outside that file. "
                                           "Keep the target checkout untouched. Preserve existing work. Do not use Git."},
             "validate": {"type": "command", "result_kind": "validation", "command": command("check"),
                          "routes": {"fail": "implement"}},
