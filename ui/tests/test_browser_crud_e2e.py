@@ -14,12 +14,13 @@ from ui.chat_ask import demo_questions
 from ui.server import UIState
 from ui.task_draft_service import TaskDraftService
 
+BROWSER_REQUIRED = os.environ.get("AI_TASK_RUNNER_BROWSER_REQUIRED") == "1"
 try:
     from playwright.sync_api import sync_playwright
 except ImportError:  # pragma: no cover
+    if BROWSER_REQUIRED:
+        raise
     sync_playwright = None
-
-BROWSER_REQUIRED = os.environ.get("AI_TASK_RUNNER_BROWSER_REQUIRED") == "1"
 BROWSER_DEFAULT_TIMEOUT_MS = 8_000
 
 

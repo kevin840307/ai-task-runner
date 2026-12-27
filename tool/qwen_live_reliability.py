@@ -516,6 +516,11 @@ def arguments() -> argparse.Namespace:
         help="fail unless a real transient API recovery appears in logs",
     )
     parser.add_argument(
+        "--regression-preflight",
+        action="store_true",
+        help="run the Runner, Git delivery, Chat and headless browser regression tests before the live probes",
+    )
+    parser.add_argument(
         "--start-probe",
         default="",
         metavar="INDEX",
@@ -1099,11 +1104,14 @@ def run_command(
     log: Path,
     timeout: float,
     observe: Callable[[], None] | None = None,
+    *,
+    env: dict[str, str] | None = None,
 ) -> int:
     log.parent.mkdir(parents=True, exist_ok=True)
     stream = log.open("w", encoding="utf-8")
     options: dict[str, object] = {
         "cwd": ROOT,
+        "env": env,
         "stdin": subprocess.DEVNULL,
         "stdout": stream,
         "stderr": subprocess.STDOUT,
@@ -1135,6 +1143,35 @@ def _tail_text(text: str, limit: int = 1200) -> str:
     if len(text) <= limit:
         return text
     return text[-limit:]
+
+
+def regression_preflight(root: Path, timeout: float) -> Path:
+    browser = "ui/tests/test_browser_crud_e2e.py"
+    tests = [
+        "tests/test_flow_graph.py",
+        "tests/test_workflow_yaml.py",
+        "tests/test_worker_supervisor.py",
+        "tests/test_merge_queue_contract.py",
+        "tests/test_workspace_merge.py",
+        "ui/tests/test_task_run_service.py",
+        "ui/tests/test_chat_service.py",
+        f"{browser}::test_guided_task_creation_runs_and_shows_result_in_narrow_window",
+        f"{browser}::test_tasks_board_project_filter_is_local_and_parent_matches_child_project",
+        f"{browser}::test_task_info_tabs_render_canonical_runtime_output_and_history",
+        f"{browser}::test_browser_workflow_settings_manager_and_prompt_crud",
+        f"{browser}::test_workflow_settings_common_desktop_viewports_do_not_overflow",
+        f"{browser}::test_project_chat_keeps_native_goal_in_chat_and_queues_explicit_runner_request",
+        f"{browser}::test_global_settings_and_project_chat_composer_browser_contract",
+    ]
+    log = root / "regression-preflight.log"
+    env = dict(os.environ, AI_TASK_RUNNER_BROWSER_REQUIRED="1")
+    code = run_command(
+        [sys.executable, "-m", "pytest", "-q", "--tb=short", *tests], log, timeout, env=env,
+    )
+    if code != 0:
+        detail = _tail_text(log.read_text(encoding="utf-8", errors="replace"), limit=5000)
+        raise RuntimeError(f"Runner, Git and browser regression preflight exited {code}; log: {log}\n{detail}")
+    return log
 
 
 def semantic_probe_timeout(settings: Settings) -> float:
@@ -7697,6 +7734,12 @@ def main() -> int:
         flush=True,
     )
 
+    regression_log = None
+    if args.regression_preflight:
+        print("START regression-preflight · Runner, Git and headless UI", flush=True)
+        regression_log = regression_preflight(run_root, min(args.run_timeout, 1800))
+        print(f"PASS regression-preflight · {regression_log}", flush=True)
+
     stage_probe_live: dict[str, object] = {}
     dryrun_results: list[dict[str, object]] = []
     review_error_policy: dict[str, object] = {}
@@ -8006,6 +8049,7 @@ def main() -> int:
             "name": PROBE_ORDER[start_probe],
         },
         "protected_file_probe": probe_enabled("file-protection", start_probe),
+        "regression_preflight_log": str(regression_log) if regression_log else None,
         "runner_ownership_preflight": probe_enabled("ownership-lock", start_probe),
         "windows_orphan_cleanup_preflight": (
             os.name == "nt" and probe_enabled("windows-orphan-cleanup", start_probe)

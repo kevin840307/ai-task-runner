@@ -90,6 +90,8 @@ After the short live gate passes:
 tool\qwen_live_reliability_24h.bat
 ```
 
+The 24-hour batch first runs the Runner, Git delivery, Chat, and headless browser regression tests. Install the CI test dependencies and Playwright Chromium before running it. The browser checks cover questions and tool activity, task creation, the Tasks board, result history, and Workflow settings on narrow screens. The preflight log is saved as `regression-preflight.log` in the run directory.
+
 For a native Windows run without Docker, append `--soak-sandbox-every 0`. The 24-hour gate still requires the API retry, timeout, task-list restart, AI validation, and concurrent worktree delivery checks.
 
 Acceptance requires the full wall-clock duration and evidence that there is:

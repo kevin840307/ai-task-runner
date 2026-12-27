@@ -1862,6 +1862,17 @@ def test_merge_validation_source_fail_counts_once_and_starts_recovery(tmp_path: 
 def test_merge_validation_technical_error_retries_without_conflict_recovery(
     tmp_path: Path, monkeypatch, restart: bool,
 ):
+    import time
+
+    initial_time = time.time()
+    resumed_at = None
+
+    def retry_clock():
+        if resumed_at is None:
+            return initial_time
+        return initial_time + time.monotonic() - resumed_at
+
+    monkeypatch.setattr(task_run_service, "time", SimpleNamespace(time=retry_clock, sleep=time.sleep))
     monkeypatch.setattr(task_run_service, "MERGE_RETRY_INITIAL_SECONDS", 0.5)
     repo = _repo(tmp_path)
     tasks = TaskService(workflow_requirements=lambda *_: {"exists": True})
@@ -1896,6 +1907,7 @@ def test_merge_validation_technical_error_retries_without_conflict_recovery(
     assert len(attempts) == 1
 
     service._auto_watch = True
+    resumed_at = time.monotonic()
     service.recover([repo])
     _wait_for_task(service, repo, task["task_id"], lambda row: (
         row["run"]["workspace_result"].get("merge_retry", {}).get("delay") == 1.0

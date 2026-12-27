@@ -94,6 +94,8 @@ tool\qwen_live_reliability_24h.bat --start-probe 29
 tool\qwen_live_reliability_24h.bat
 ```
 
+24 小時批次檔會先跑 Runner、Git 交付、Chat 和無視窗瀏覽器回歸測試。執行前需安裝 CI 測試依賴與 Playwright Chromium。瀏覽器檢查涵蓋問答、工具活動、建立任務、Tasks 看板、結果與紀錄，以及窄視窗的 Workflow 設定。前置測試紀錄存於執行目錄的 `regression-preflight.log`。
+
 在原生 Windows 上執行且不使用 Docker 時，加上 `--soak-sandbox-every 0`。24 小時驗收仍須通過 API 重試、逾時、任務清單重啟、AI 驗證，以及並行 Worktree 交付。
 
 24H 必須有完整 wall-clock evidence，並確認：

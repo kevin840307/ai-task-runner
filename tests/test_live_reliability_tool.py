@@ -1046,6 +1046,7 @@ def test_live_reliability_bat_files_run_matrix_smoke(name: str, hours: str, yaml
     assert f"--hours {hours}" in text
     assert "--high-density --require-transient" in text
     assert f"--single-process-yaml-items {yaml_items}" in text
+    assert ("--regression-preflight" in text) == (hours == "24")
     assert "--example-smoke-matrix-project" in text
     assert "runner\\assets\\workflows\\file.yaml" in text
     assert "runner\\assets\\workflows\\mixed.yaml" in text
