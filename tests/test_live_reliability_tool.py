@@ -84,6 +84,28 @@ def test_live_endpoint_uses_and_restores_the_qwen_home_profile(tmp_path, monkeyp
     assert path.read_text(encoding="utf-8") == original
 
 
+def test_live_endpoint_routes_and_restores_qwen_configured_only_through_environment(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    settings_path = profile / "settings.json"
+    monkeypatch.setenv("QWEN_HOME", str(profile))
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1")
+
+    with live.qwen_test_endpoint(False, 8088):
+        assert os.environ["OPENAI_BASE_URL"] == "http://127.0.0.1:8088/v1"
+        assert not settings_path.exists()
+        with pytest.raises(RuntimeError, match="interrupted"):
+            with live.qwen_test_endpoint(False, 8089, max_retries=0):
+                assert os.environ["OPENAI_BASE_URL"] == "http://127.0.0.1:8089/v1"
+                settings = json.loads(settings_path.read_text(encoding="utf-8"))
+                assert settings["model"]["generationConfig"]["maxRetries"] == 0
+                raise RuntimeError("interrupted")
+
+        assert os.environ["OPENAI_BASE_URL"] == "http://127.0.0.1:8088/v1"
+        assert not settings_path.exists()
+
+    assert os.environ["OPENAI_BASE_URL"] == "http://127.0.0.1:8080/v1"
+
+
 def settings(tmp_path: Path) -> live.Settings:
     return live.Settings(
         workspace=tmp_path,

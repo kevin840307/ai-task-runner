@@ -5756,22 +5756,35 @@ def qwen_test_endpoint(
     port: int = 8080,
     max_retries: int | None = None,
 ):
-    """Temporarily point the active Qwen profile at the test server."""
+    """Temporarily route Qwen's local profile and environment to the test server."""
     path = qwen_user_settings_path()
-    if not path.is_file():
-        yield
-        return
-    original = path.read_bytes()
+    original = path.read_bytes() if path.is_file() else None
+    base_url = os.environ.get("OPENAI_BASE_URL")
+    mapped_url = _map_test_urls(base_url, sandbox, port)
+    redirect_env = isinstance(mapped_url, str) and mapped_url != base_url
+    env_retry_override = redirect_env and max_retries is not None
+    profile_written = False
     try:
-        settings = json.loads(original.decode("utf-8-sig"))
-        _atomic_write(path, json.dumps(
-            _map_test_urls(settings, sandbox, port, max_retries),
-            ensure_ascii=False,
-            indent=2,
-        ).encode("utf-8"))
+        if redirect_env:
+            os.environ["OPENAI_BASE_URL"] = mapped_url
+        if original is not None or env_retry_override:
+            settings = json.loads(original.decode("utf-8-sig")) if original is not None else {}
+            mapped = _map_test_urls(settings, sandbox, port, max_retries)
+            if env_retry_override:
+                model = mapped.setdefault("model", {})
+                model.setdefault("generationConfig", {})["maxRetries"] = max_retries
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, json.dumps(mapped, ensure_ascii=False, indent=2).encode("utf-8"))
+            profile_written = True
         yield
     finally:
-        _atomic_write(path, original)
+        if redirect_env:
+            os.environ["OPENAI_BASE_URL"] = base_url
+        if profile_written:
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write(path, original)
 
 
 def _map_test_urls(
