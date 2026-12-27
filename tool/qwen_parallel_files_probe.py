@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import runpy
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import product
@@ -58,9 +60,15 @@ def _check_disjoint_file(project: Path, item: str) -> None:
             if bubble_sort(values) != sorted(original) or values != original:
                 raise ValueError(f"Bubble sort returned a wrong result or modified the input {original}")
     else:
-        output = subprocess.check_output([sys.executable, str(source)], encoding="utf-8", timeout=10, **process_launch_options())
-        if output != "Hello, world!\n":
-            raise ValueError(f"Unexpected greeting: {output!r}")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            try:
+                runpy.run_path(str(source), run_name="__main__")
+            except SystemExit as exc:
+                if exc.code not in (None, 0):
+                    raise ValueError(f"Greeting exited with code {exc.code}") from exc
+        if output.getvalue() != "Hello, world!\n":
+            raise ValueError(f"Unexpected greeting: {output.getvalue()!r}")
 
 
 def _check_added_function(project: Path, item: str) -> None:
@@ -116,6 +124,25 @@ CASES = {
 }
 
 
+DELIVERABLE_CHECK_TIMEOUT = 10
+
+
+def _check_deliverables(project: Path, variant: str, checked: list[str]) -> None:
+    command = [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "check-deliverables", variant, *checked]
+    try:
+        result = subprocess.run(command, cwd=project, capture_output=True, encoding="utf-8", errors="replace",
+                                timeout=DELIVERABLE_CHECK_TIMEOUT, **process_launch_options())
+    except subprocess.TimeoutExpired:
+        names = ", ".join(checked)
+        raise ValueError(
+            f"Deliverable checks for {names} exceeded {DELIVERABLE_CHECK_TIMEOUT} seconds. "
+            "Check that the submitted code terminates on all inputs, including duplicates."
+        ) from None
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()
+        raise ValueError(detail[-1] if detail else f"Deliverable checks exited with code {result.returncode}")
+
+
 def _merge_checks(evidence: Path) -> list[dict]:
     log = evidence / "merge-checks.jsonl"
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.is_file() else []
@@ -159,10 +186,8 @@ def _fixture_stage(action: str, item: str, target: str, probe: str, variant: str
         if name == item or name in previous_tasks or (
             merged and not case.conflict_file and (project / filename).is_file()
         ):
-            case.check(project, name)
             checked.append(name)
-    if case.finalize is not None and set(checked) == set(case.tasks):
-        case.finalize(project)
+    _check_deliverables(project, variant, checked)
     print(f"PASS {', '.join(checked)}")
     if merged:
         with (evidence / "merge-checks.jsonl").open("a", encoding="utf-8") as log:
@@ -328,8 +353,8 @@ def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) ->
         )
         if overlap <= 0:
             raise RuntimeError("Qwen CLI processes did not overlap")
+        _check_deliverables(project, variant, list(case.tasks))
         for item, row in zip(case.tasks, started, strict=True):
-            case.check(project, item)
             ui.task_runs.cleanup(project, row["task_id"], request_id=f"cleanup-{item}")
         report = {"variant": variant, "tasks": len(case.tasks), "files": files, "merge_commits": commits,
                   "merge_checks": checks, "recoveries": recoveries,
@@ -349,6 +374,14 @@ def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) ->
 if __name__ == "__main__":
     if sys.argv[1] == "fixture":
         _fixture_stage(*sys.argv[2:])
+    elif sys.argv[1] == "check-deliverables":
+        case = CASES[sys.argv[2]]
+        checked = sys.argv[3:]
+        project = Path.cwd()
+        for name in checked:
+            case.check(project, name)
+        if case.finalize is not None and set(checked) == set(case.tasks):
+            case.finalize(project)
     else:
         variant = sys.argv[4] if len(sys.argv) > 4 else "disjoint"
         print(json.dumps(run_probe(Path(sys.argv[1]).resolve(), float(sys.argv[2]), sys.argv[3], variant=variant)))

@@ -3161,6 +3161,21 @@ def test_qwen_overlap_evidence_keeps_attempts_before_success(tmp_path):
     assert _qwen_intervals(tmp_path, "qwen.cmd") == [(1, 5), (6, 8)]
 
 
+def test_parallel_delivery_reports_nonterminating_code_as_validation_failure(tmp_path, monkeypatch):
+    from tool import qwen_parallel_files_probe as probe
+
+    (tmp_path / "bubble_sort.py").write_text(
+        "def bubble_sort(values):\n"
+        "    while len(set(values)) != len(values):\n"
+        "        pass\n"
+        "    return values.copy()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(probe, "DELIVERABLE_CHECK_TIMEOUT", 2)
+    with pytest.raises(ValueError, match="sorting exceeded 2 seconds"):
+        probe._check_deliverables(tmp_path, "disjoint", ["sorting"])
+
+
 def test_same_function_validates_both_changes_together(tmp_path, monkeypatch):
     from tool import qwen_parallel_files_probe as probe
 
