@@ -45,7 +45,7 @@ def test_supervisor_resumes_after_abnormal_worker_exit(tmp_path, monkeypatch, wo
     workers = iter([FakeWorker(worker_exit, 101), FakeWorker(0, 102)])
     calls = []
 
-    def fake_popen(command, env):
+    def fake_popen(command, env, **_launch_options):
         worker = next(workers)
         calls.append((command, env.copy(), worker.pid))
         return worker
@@ -89,7 +89,7 @@ def test_supervisor_keyboard_interrupt_cleans_owned_children(tmp_path, monkeypat
 
     worker = InterruptedWorker(0, 101)
     monkeypatch.delenv(supervisor_module.WORKER_ENV, raising=False)
-    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env: worker)
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env, **_launch_options: worker)
     monkeypatch.setattr(
         supervisor_module,
         "cleanup_orphans",
@@ -115,7 +115,7 @@ def test_supervisor_does_not_restart_without_saved_state(tmp_path, monkeypatch):
     monkeypatch.setattr(
         supervisor_module.subprocess,
         "Popen",
-        lambda command, env: calls.append(command) or FakeWorker(9, 101),
+        lambda command, env, **_launch_options: calls.append(command) or FakeWorker(9, 101),
     )
     monkeypatch.setattr(
         supervisor_module,
@@ -279,7 +279,7 @@ def test_supervisor_writes_and_removes_runtime_process_marker(tmp_path, monkeypa
     worker = FakeWorker(0, 4242)
     seen = {}
 
-    def fake_popen(command, env):
+    def fake_popen(command, env, **_launch_options):
         return worker
 
     original_wait = worker.wait
@@ -322,7 +322,7 @@ def test_supervisor_runtime_marker_tracks_restarted_worker(tmp_path, monkeypatch
     workers = iter([FakeWorker(9, 101), FakeWorker(0, 202)])
     seen = []
 
-    def fake_popen(command, env):
+    def fake_popen(command, env, **_launch_options):
         worker = next(workers)
         original_wait = worker.wait
 
@@ -377,7 +377,7 @@ def test_supervisor_stop_request_terminates_worker_and_cleans_children(tmp_path,
 
     worker = RunningWorker()
     monkeypatch.delenv(supervisor_module.WORKER_ENV, raising=False)
-    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env: worker)
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env, **_launch_options: worker)
     monkeypatch.setattr(supervisor_module.time, "sleep", lambda _: None)
     monkeypatch.setattr(
         supervisor_module,
@@ -410,7 +410,7 @@ def test_supervisor_clears_stale_stop_request_before_new_run(tmp_path, monkeypat
     worker = FakeWorker(0, 77)
 
     monkeypatch.delenv(supervisor_module.WORKER_ENV, raising=False)
-    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env: worker)
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env, **_launch_options: worker)
 
     result = supervisor_module.supervise_cli(
         [],
@@ -464,7 +464,7 @@ def test_supervisor_reclaims_stale_project_work_dir_lock(tmp_path, monkeypatch):
     worker = FakeWorker(0, 202)
     monkeypatch.delenv(supervisor_module.WORKER_ENV, raising=False)
     monkeypatch.setattr(supervisor_module, "_owner_pid_alive", lambda pid: False)
-    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env: worker)
+    monkeypatch.setattr(supervisor_module.subprocess, "Popen", lambda command, env, **_launch_options: worker)
 
     result = supervisor_module.supervise_cli(
         [],
@@ -624,7 +624,7 @@ def test_supervisor_keeps_restarting_after_same_state_crashes_until_success(tmp_
     monkeypatch.setattr(
         supervisor_module.subprocess,
         "Popen",
-        lambda command, env: calls.append(command) or next(workers),
+        lambda command, env, **_launch_options: calls.append(command) or next(workers),
     )
     monkeypatch.setattr(supervisor_module.time, "sleep", lambda _: None)
     monkeypatch.setattr(supervisor_module, "cleanup_orphans", lambda *args: None)
@@ -743,7 +743,7 @@ def test_supervisor_passes_heartbeat_path_to_worker_environment(tmp_path, monkey
     seen = {}
     worker = FakeWorker(0, 8080)
 
-    def fake_popen(command, env):
+    def fake_popen(command, env, **_launch_options):
         seen.update(env)
         return worker
 
@@ -780,7 +780,7 @@ def test_supervisor_recovers_hung_worker_from_durable_state(tmp_path, monkeypatc
     commands = []
     waits = iter(["hung", 0])
 
-    def fake_popen(command, env):
+    def fake_popen(command, env, **_launch_options):
         commands.append(list(command))
         return next(workers)
 
@@ -823,7 +823,7 @@ def test_supervisor_does_not_resume_semantic_stop_with_saved_state(tmp_path, mon
     request = _request(tmp_path)
     calls = []
 
-    def fake_popen(command, env):
+    def fake_popen(command, env, **_launch_options):
         calls.append(list(command))
         return FakeWorker(supervisor_module.WORKER_FAILURE_EXIT_CODE, 101)
 
