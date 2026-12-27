@@ -90,6 +90,8 @@ After the short live gate passes:
 tool\qwen_live_reliability_24h.bat
 ```
 
+For a native Windows run without Docker, append `--soak-sandbox-every 0`. The 24-hour gate still requires the API retry, timeout, task-list restart, AI validation, and concurrent worktree delivery checks.
+
 Acceptance requires the full wall-clock duration and evidence that there is:
 
 - no stuck ownership lock;

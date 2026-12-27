@@ -733,6 +733,7 @@ def test_dense_coverage_requires_every_mixed_probe_and_transient_http_class():
         elapsed_seconds=1800,
     )
     live.require_dense_coverage(complete)
+    live.require_dense_coverage(replace(complete, sandbox_runs=0), require_sandbox=False)
 
     with pytest.raises(RuntimeError, match="sandbox"):
         live.require_dense_coverage(
@@ -995,6 +996,23 @@ def test_example_smoke_probe_uses_case_name_for_copy(
     project = live.example_smoke_probe(settings(tmp_path), tmp_path, source, name="case-a")
 
     assert project == tmp_path / "case-a"
+
+
+@pytest.mark.parametrize(("flags", "expected"), [
+    ([], (30, 600, 600, 0)),
+    (["--high-density"], (5, 180, 180, 7)),
+    (["--high-density", "--pause", "30", "--agent-timeout", "600",
+      "--planning-timeout", "600", "--soak-sandbox-every", "0"], (30, 600, 600, 0)),
+])
+def test_soak_defaults_preserve_explicit_local_options(monkeypatch, flags, expected):
+    monkeypatch.setattr(sys, "argv", ["qwen_live_reliability.py", *flags])
+    args = live.arguments()
+    assert (args.pause, args.agent_timeout, args.planning_timeout, args.soak_sandbox_every) == expected
+    if args.high_density:
+        assert args.soak_transient_api_every == 2
+        assert args.soak_timeout_every > 0
+        assert args.soak_yaml_every > 0
+        assert args.soak_multi_project_every > 0
 
 
 def test_high_density_defaults_cover_all_transient_http_classes_by_run_six():

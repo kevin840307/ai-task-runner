@@ -94,6 +94,8 @@ tool\qwen_live_reliability_24h.bat --start-probe 29
 tool\qwen_live_reliability_24h.bat
 ```
 
+在原生 Windows 上執行且不使用 Docker 時，加上 `--soak-sandbox-every 0`。24 小時驗收仍須通過 API 重試、逾時、任務清單重啟、AI 驗證，以及並行 Worktree 交付。
+
 24H 必須有完整 wall-clock evidence，並確認：
 
 - ownership lock 不會卡死；

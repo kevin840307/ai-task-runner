@@ -395,10 +395,10 @@ class ExampleSmokeCase:
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hours", type=float, default=0)
-    parser.add_argument("--pause", type=float, default=30)
+    parser.add_argument("--pause", type=float)
     parser.add_argument("--run-timeout", type=float, default=14400)
-    parser.add_argument("--agent-timeout", type=float, default=600)
-    parser.add_argument("--planning-timeout", type=float, default=600)
+    parser.add_argument("--agent-timeout", type=float)
+    parser.add_argument("--planning-timeout", type=float)
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
     parser.add_argument(
         "--example-smoke-project",
@@ -461,7 +461,6 @@ def arguments() -> argparse.Namespace:
     parser.add_argument(
         "--soak-sandbox-every",
         type=int,
-        default=0,
         help="run every Nth soak task with Qwen sandbox enabled; 0 disables",
     )
     parser.add_argument(
@@ -530,7 +529,27 @@ def arguments() -> argparse.Namespace:
         action="store_true",
         help="print ordered reliability probe indices/names and exit",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.pause is None:
+        args.pause = 5 if args.high_density else 30
+    if args.agent_timeout is None:
+        args.agent_timeout = 180 if args.high_density else 600
+    if args.planning_timeout is None:
+        args.planning_timeout = args.agent_timeout if args.high_density else 600
+    if args.soak_sandbox_every is None:
+        args.soak_sandbox_every = 7 if args.high_density else 0
+    if args.high_density:
+        if args.soak_final_ai_every == 0:
+            args.soak_final_ai_every = 8
+        if args.soak_transient_api_every == 0:
+            args.soak_transient_api_every = 2
+        if args.soak_timeout_every == 0:
+            args.soak_timeout_every = 6
+        if args.soak_yaml_every == 0:
+            args.soak_yaml_every = 7
+        if args.soak_multi_project_every == 0:
+            args.soak_multi_project_every = 4
+    return args
 
 
 def source_revision(root: Path = ROOT) -> tuple[str, bool | None]:
@@ -5530,18 +5549,19 @@ def require_resource_bounds(result: SoakResult) -> None:
         raise RuntimeError("soak resource bounds failed: " + "; ".join(failures))
 
 
-def require_dense_coverage(result: SoakResult) -> None:
+def require_dense_coverage(result: SoakResult, *, require_sandbox: bool = True) -> None:
     missing = [
         name for name, count in (
             ("mixed Final AI", result.mixed_validations),
             ("transient API", result.transient_recoveries),
             ("timeout", result.timeout_probes),
             ("YAML List", result.yaml_runs),
-            ("sandbox", result.sandbox_runs),
             ("multi-project Task/worktree/merge/recovery", result.multi_project_runs),
         )
         if count < 1
     ]
+    if require_sandbox and result.sandbox_runs < 1:
+        missing.append("sandbox")
     missing.extend(
         f"transient API HTTP {status}"
         for status in API_RECOVERY_STATUS_CODES
@@ -7622,25 +7642,6 @@ def main() -> int:
     except ValueError as error:
         raise SystemExit(str(error)) from error
 
-    if args.high_density:
-        if args.pause == 30:
-            args.pause = 5
-        if args.agent_timeout == 600:
-            args.agent_timeout = 180
-        if args.planning_timeout == 600:
-            args.planning_timeout = args.agent_timeout
-        if args.soak_final_ai_every == 0:
-            args.soak_final_ai_every = 8
-        if args.soak_transient_api_every == 0:
-            args.soak_transient_api_every = 2
-        if args.soak_timeout_every == 0:
-            args.soak_timeout_every = 6
-        if args.soak_yaml_every == 0:
-            args.soak_yaml_every = 7
-        if args.soak_sandbox_every == 0:
-            args.soak_sandbox_every = 7
-        if args.soak_multi_project_every == 0:
-            args.soak_multi_project_every = 4
     if (
         args.hours < 0 or args.pause < 0
         or args.run_timeout <= 0
@@ -7982,7 +7983,7 @@ def main() -> int:
             if args.hours:
                 require_resource_bounds(soak_result)
             if args.high_density and args.hours:
-                require_dense_coverage(soak_result)
+                require_dense_coverage(soak_result, require_sandbox=qwen_sandbox_required(settings, args.hours))
             if args.hours:
                 require_long_haul_multi_project_coverage(
                     soak_result,
