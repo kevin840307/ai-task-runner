@@ -22,34 +22,44 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_reliability_children_keep_stdout_without_opening_a_console(tmp_path, monkeypatch):
     monkeypatch.setenv(live.HIDE_CHILD_CONSOLES_ENV, "1")
     log = tmp_path / "console.log"
-    probe = """
-import ctypes
+    # Windows can attach a code page to a headless pseudoconsole.
+    inspect_visibility = (
+        "import ctypes\n"
+        "console_window = ctypes.windll.kernel32.GetConsoleWindow\n"
+        "console_window.restype = ctypes.c_void_p\n"
+        "is_visible = ctypes.windll.user32.IsWindowVisible\n"
+        "is_visible.argtypes = [ctypes.c_void_p]\n"
+        "visible = bool(is_visible(console_window()))\n"
+    )
+    probe = f"""
 from pathlib import Path
 import subprocess
 import sys
 from process_launch import process_launch_options
 from runner.runtime.process_runner import run_process
 
-print(f"harness child console={ctypes.windll.kernel32.GetConsoleCP()}", flush=True)
+inspect_visibility = {inspect_visibility!r}
+exec(inspect_visibility)
+print(f"harness child visible={{visible}}", flush=True)
 subprocess.run(
-    [sys.executable, "-c", "import ctypes, sys; print(f'forwarded console={ctypes.windll.kernel32.GetConsoleCP()}'); print('forwarded stderr', file=sys.stderr, flush=True)"],
+    [sys.executable, "-c", inspect_visibility + "import sys\\nprint(f'forwarded visible={{visible}}')\\nprint('forwarded stderr', file=sys.stderr, flush=True)"],
     check=True,
     **process_launch_options(forward_stdio=True),
 )
 result = run_process(
-    [sys.executable, "-c", "import ctypes; print(ctypes.windll.kernel32.GetConsoleCP())"],
+    [sys.executable, "-c", inspect_visibility + "print(visible)"],
     Path.cwd(),
     timeout=15,
 )
-print(f"runner child console={result.output.strip()}")
+print(f"runner child visible={{result.output.strip()}}")
 raise SystemExit(result.return_code)
 """
     assert live.run_command([sys.executable, "-c", probe], log, timeout=30) == 0
     assert sorted(log.read_text(encoding="utf-8").splitlines()) == sorted([
-        "harness child console=0",
-        "forwarded console=0",
+        "harness child visible=False",
+        "forwarded visible=False",
         "forwarded stderr",
-        "runner child console=0",
+        "runner child visible=False",
     ])
 
 
