@@ -507,6 +507,21 @@ class UIStateTests(unittest.TestCase):
         self.assertTrue(info["resumable"])
         self.assertEqual(info["stage"], "review")
 
+    def test_runtime_reads_completion_published_as_supervisor_exits(self) -> None:
+        runtime = self.project / ".ai-task-runner"
+        state_path = runtime / "state.json"
+        self.write_json(state_path, {"run_id": "run-3", "completed": False, "stage": "review"})
+        self.write_json(runtime / "runner-process.json", {"supervisor_pid": 999999})
+
+        def finish_during_liveness_check(_pid):
+            self.write_json(state_path, {"run_id": "run-3", "completed": True, "stage": "completed"})
+            return False
+
+        with patch.object(self.state, "_pid_alive", side_effect=finish_during_liveness_check):
+            info = self.state.read_runtime(self.project)
+        self.assertTrue(info["completed"])
+        self.assertFalse(info["actions"]["resume"])
+
     def test_malformed_pid_marker_does_not_break_runtime(self) -> None:
         runtime = self.project / ".ai-task-runner"
         self.write_json(runtime / "runner-process.json", {"supervisor_pid": "oops"})
@@ -764,7 +779,7 @@ class UIStateTests(unittest.TestCase):
             row = self.state.projects()[0]
 
         runtime_display.assert_called_once()
-        self.assertEqual(path_key(runtime_display.call_args.args[0]), path_key(self.project))
+        self.assertEqual(path_key(runtime_display.call_args.args[0]), path_key(runtime))
         self.assertEqual(row["runtime_stage"], "execute")
         self.assertEqual(row["runtime_completed_count"], 1)
         self.assertEqual(row["runtime_total"], 2)

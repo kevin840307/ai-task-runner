@@ -511,7 +511,7 @@ class ProjectRuntimeMixin:
             return ">"
         return " "
 
-    def _runtime_display(self, project: Path, work_dir: str = "") -> tuple[Path, Path, dict, dict]:
+    def _runtime_display(self, runtime: Path) -> tuple[Path, dict, dict]:
         """Resolve the Runner-owned runtime currently visible for one Project.
 
         Direct runs use the root runtime. YAML List runs publish only a small
@@ -519,7 +519,6 @@ class ProjectRuntimeMixin:
         durable state under ``script/NNN``. The UI follows that pointer instead
         of inventing a second aggregate workflow state.
         """
-        runtime = self.runtime_dir(project, work_dir)
         script_view = self._read_json(runtime / "console-view.json") or {}
         display_runtime = runtime
         if script_view.get("mode") == "script":
@@ -529,7 +528,7 @@ class ProjectRuntimeMixin:
             if child_root and child_work and Path(child_root).is_absolute() and not work.is_absolute() and ".." not in work.parts:
                 display_runtime = Path(child_root).resolve() / work
         state = self._read_json(display_runtime / "state.json") or {}
-        return runtime, display_runtime, script_view, state
+        return display_runtime, script_view, state
 
     @staticmethod
     def _script_completed(script_view: dict) -> bool:
@@ -545,7 +544,7 @@ class ProjectRuntimeMixin:
     def _project_runtime_summary(self, project: Path, alive_pids: set[int] | None = None) -> dict:
         if not project.is_dir():
             return {"status": "missing", "stage": "", "completed_count": 0, "total": 0}
-        runtime, _, script_view, state = self._runtime_display(project)
+        runtime = self.runtime_dir(project)
         marker = self._read_json(runtime / "runner-process.json") or {}
         pid_value = self._marker_pid(marker.get("supervisor_pid"))
         supervisor_running = bool(pid_value and self._pid_alive(pid_value, alive_pids))
@@ -556,6 +555,7 @@ class ProjectRuntimeMixin:
             and self._active_launch_reservation(project, alive_pids)
         )
         running = supervisor_running or launching
+        _, script_view, state = self._runtime_display(runtime)
         completed = (
             self._script_completed(script_view)
             if script_view.get("mode") == "script"
@@ -791,11 +791,9 @@ class ProjectRuntimeMixin:
         return rows[-max(1, int(limit or 1)):]
 
     def read_runtime(self, project: Path, *, work_dir: str = "") -> dict:
-        runtime, display_runtime, script_view, state = self._runtime_display(project, work_dir)
+        runtime = self.runtime_dir(project, work_dir)
         marker = self._read_json(runtime / "runner-process.json") or {}
         request = {} if work_dir else self._latest_run_request(project)
-        raw_stream = self._read_text(display_runtime / "stream.log", limit=12000)
-        stream = self._display_stream(raw_stream)
         supervisor_pid = self._marker_pid(marker.get("supervisor_pid"))
         supervisor_running = bool(supervisor_pid and self._pid_alive(supervisor_pid))
         if supervisor_running:
@@ -811,6 +809,11 @@ class ProjectRuntimeMixin:
         pid = supervisor_pid if supervisor_running else worker_pid if orphan_worker_running else (
             launch.get("child_pid") or launch.get("owner_pid") or supervisor_pid
         )
+        # The worker publishes completion before exiting. Read state after the
+        # liveness check so a finished run cannot look interrupted.
+        display_runtime, script_view, state = self._runtime_display(runtime)
+        raw_stream = self._read_text(display_runtime / "stream.log", limit=12000)
+        stream = self._display_stream(raw_stream)
         tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
         console, console_snapshot_exists = self._console_view(display_runtime, state)
         script_mode = script_view.get("mode") == "script"
