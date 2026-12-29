@@ -3138,8 +3138,13 @@ def test_qwen_source_fixture_denies_writes_outside_delivery_files(tmp_path, monk
     profile = tmp_path / "probe-profile"
     with fixture_write_guard(profile, worktrees, filenames):
         settings = json.loads((profile / "settings.json").read_text(encoding="utf-8"))
-        assert settings["tools"]["exclude"] == ["web_search", "run_shell_command"]
-        assert settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] == "block"
+        blocked = {"run_shell_command", "enter_worktree", "exit_worktree", "agent", "workflow"}
+        assert set(settings["tools"]["exclude"]) == {"web_search", *blocked}
+        hook = settings["hooks"]["PreToolUse"][0]
+        assert set(hook["matcher"].split("|")) == {"write_file", "edit", *blocked}
+        assert hook["hooks"][0]["onFailure"] == "block"
+        for name in blocked:
+            assert not allowed(dict(payload, tool_name=name), worktrees, filenames)
 
 
 def test_qwen_overlap_evidence_keeps_attempts_before_success(tmp_path):

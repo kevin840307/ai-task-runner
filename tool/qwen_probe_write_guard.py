@@ -12,7 +12,9 @@ from pathlib import Path
 from runner.agent.qwen import qwen_user_settings_path
 
 
-SHELL_TOOL = "run_shell_command"
+# Only Runner owns branch creation and Worktree switching in these fixtures.
+# Qwen's delegation tools can also start their own Worktrees.
+FIXTURE_BLOCKED_TOOLS = ("run_shell_command", "enter_worktree", "exit_worktree", "agent", "workflow")
 
 
 def allowed(payload: dict, worktrees: Path, filenames: frozenset[str]) -> bool:
@@ -60,7 +62,7 @@ def fixture_write_guard(profile: Path, worktrees: Path, filenames: frozenset[str
     source = qwen_user_settings_path()
     settings = json.loads(source.read_text(encoding="utf-8-sig")) if source.is_file() else {}
     tools = settings.setdefault("tools", {})
-    tools["exclude"] = list(dict.fromkeys([*(tools.get("exclude") or []), SHELL_TOOL]))
+    tools["exclude"] = list(dict.fromkeys([*(tools.get("exclude") or []), *FIXTURE_BLOCKED_TOOLS]))
     previous_home = os.environ.get("QWEN_HOME")
     profile.mkdir()
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -68,7 +70,7 @@ def fixture_write_guard(profile: Path, worktrees: Path, filenames: frozenset[str
         settings.setdefault("security", {})["allowedHttpHookUrls"] = [url]
         settings["hooks"] = {
             "PreToolUse": [{
-                "matcher": f"write_file|edit|{SHELL_TOOL}",
+                "matcher": "|".join(("write_file", "edit", *FIXTURE_BLOCKED_TOOLS)),
                 "hooks": [{"type": "http", "url": url, "onFailure": "block"}],
             }],
         }
