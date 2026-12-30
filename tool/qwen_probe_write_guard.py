@@ -17,7 +17,9 @@ from runner.agent.qwen import qwen_user_settings_path
 FIXTURE_BLOCKED_TOOLS = ("run_shell_command", "enter_worktree", "exit_worktree", "agent", "workflow")
 
 
-def allowed(payload: dict, worktrees: Path, filenames: frozenset[str]) -> bool:
+def allowed(
+    payload: dict, worktrees: Path, filenames: frozenset[str], task_files: dict[Path, str] | None = None,
+) -> bool:
     if payload.get("tool_name") not in {"write_file", "edit"}:
         return False
     cwd = payload.get("cwd")
@@ -26,11 +28,15 @@ def allowed(payload: dict, worktrees: Path, filenames: frozenset[str]) -> bool:
         return False
     root = Path(cwd).resolve()
     target = (root / file_path).resolve()
-    return root.parent == worktrees.resolve() and target.parent == root and target.name in filenames
+    if root.parent != worktrees.resolve() or target.parent != root:
+        return False
+    return target.name == task_files.get(root) if task_files is not None else target.name in filenames
 
 
 @contextmanager
-def fixture_write_guard(profile: Path, worktrees: Path, filenames: frozenset[str]):
+def fixture_write_guard(
+    profile: Path, worktrees: Path, filenames: frozenset[str], *, task_files: dict[Path, str] | None = None,
+):
     tally = {"allowed": 0, "denied": 0}
     lock = threading.Lock()
 
@@ -38,7 +44,8 @@ def fixture_write_guard(profile: Path, worktrees: Path, filenames: frozenset[str
         def do_POST(self):
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                permitted = 0 < size <= 1024 * 1024 and allowed(json.loads(self.rfile.read(size)), worktrees, filenames)
+                payload = json.loads(self.rfile.read(size)) if 0 < size <= 1024 * 1024 else {}
+                permitted = allowed(payload, worktrees, filenames, task_files)
             except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
                 permitted = False
             decision = "allow" if permitted else "deny"
@@ -47,7 +54,7 @@ def fixture_write_guard(profile: Path, worktrees: Path, filenames: frozenset[str
             output = json.dumps({"hookSpecificOutput": {
                 "permissionDecision": decision,
                 "permissionDecisionReason": (
-                    "Use write_file or edit only at the Worktree root for: " + ", ".join(sorted(filenames))
+                    "Use write_file or edit only on the file requested for this Worktree, at its root."
                 ),
             }}).encode("utf-8")
             self.send_response(200)

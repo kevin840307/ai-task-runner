@@ -3131,6 +3131,12 @@ def test_qwen_source_fixture_denies_writes_outside_delivery_files(tmp_path, monk
         assert not allowed(dict(payload, tool_input={"file_path": path}), worktrees, filenames)
     assert not allowed(dict(payload, tool_name="run_shell_command"), worktrees, filenames)
 
+    files = filenames | {"bubble_sort.py"}
+    claimed = {worktree.resolve(): "hello.py"}
+    assert allowed(dict(payload, tool_input={"file_path": "hello.py"}), worktrees, files, claimed)
+    assert not allowed(dict(payload, tool_input={"file_path": "bubble_sort.py"}), worktrees, files, claimed)
+    assert not allowed(dict(payload, tool_input={"file_path": "hello.py"}), worktrees, files, {})
+
     previous_profile = tmp_path / "previous-profile"
     previous_profile.mkdir()
     (previous_profile / "settings.json").write_text('{"tools":{"exclude":["web_search"]}}', encoding="utf-8")

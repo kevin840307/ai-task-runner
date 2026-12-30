@@ -245,8 +245,12 @@ def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "
     root.mkdir(parents=True, exist_ok=False)
     project = root / "project"
     filenames = frozenset(filename for filename, _ in CASES[variant].tasks.values())
-    with fixture_write_guard(root / "qwen-profile", root / ".worktrees" / project.name, filenames) as writes:
-        report = _run_fixture(root, timeout, qwen_command, variant)
+    # Shared-file cases also need to authorize the same file in later recovery Worktrees.
+    task_files = {} if len(filenames) > 1 else None
+    with fixture_write_guard(
+        root / "qwen-profile", root / ".worktrees" / project.name, filenames, task_files=task_files,
+    ) as writes:
+        report = _run_fixture(root, timeout, qwen_command, variant, task_files)
     if not writes["allowed"]:
         raise RuntimeError("Qwen did not use the fixture's write guard")
     report["guarded_writes"] = writes
@@ -254,7 +258,9 @@ def run_probe(root: Path, timeout: float, qwen_command: str, *, variant: str = "
     return report
 
 
-def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) -> dict:
+def _run_fixture(
+    root: Path, timeout: float, qwen_command: str, variant: str, task_files: dict[Path, str] | None,
+) -> dict:
     from ui.server import UIState
 
     case = CASES[variant]
@@ -305,6 +311,11 @@ def _run_fixture(root: Path, timeout: float, qwen_command: str, variant: str) ->
         if (len({ws["worktree_path"] for ws in workspaces}) != len(case.tasks)
                 or any(ws["task_base_sha"] != base_sha for ws in workspaces)):
             raise RuntimeError("Tasks did not start in distinct Worktrees from one base")
+        if task_files is not None:
+            task_files.update(
+                (Path(ws["project_root"]).resolve(), case.tasks[item][0])
+                for item, ws in zip(case.tasks, workspaces, strict=True)
+            )
         _wait_for(lambda: all((root / f"ready-{item}").is_file() for item in case.tasks),
                   deadline, "Concurrent Tasks did not reach the shared start")
         (root / "start").touch()
